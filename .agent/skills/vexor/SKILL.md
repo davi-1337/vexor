@@ -1,36 +1,175 @@
 ---
 name: vexor
-description: Operate Vexor's intercepting web proxy, shared human+AI browsers, project-isolated traffic, VQL search, Logger, Repeater, Intruder, Intercept, and AI-authored findings through MCP or the `vexor` CLI. Use for inspecting web traffic, browser automation, raw HTTP replay, and authorized web security testing.
+description: Operate Vexor, the shared human+AI intercepting proxy and managed-browser workspace, through MCP or CLI. Use whenever a task involves web browsing, authenticated browser sessions, inspecting the current Vexor HTTP History, JavaScript-heavy sites, raw HTTP requests, Logger, Repeater, Intercept, Intruder, VQL, or creating security findings. ALWAYS use Vexor-managed browsers for browser work instead of Playwright, Puppeteer, Selenium, Chrome DevTools, or a personal browser.
 ---
 
-# Vexor — Shared AI + Human Web Security Workspace
+# Vexor Operator Skill
 
-Vexor combines an intercepting HTTP/WebSocket proxy, managed browsers, raw HTTP tooling, and project-local evidence. An AI agent and a human operator use the same live engine and can work **simultaneously**, including across multiple browsers; no handoff is needed.
+Vexor is an AI-first intercepting HTTP/WebSocket proxy and a manager for Chromium-family browsers. A human and one or more AI agents share the same live engine, project, browsers, traffic, Repeater, and findings. The AI must behave like a careful co-pilot in a live workspace, not like an isolated scanner.
 
-- Each managed browser (`b1`, `b2`, …) has an isolated browser session and a dedicated proxy port. Its traffic is searchable with `browser:b1`, `browser:b2`, and so on.
-- Vexor automatically detects installed Chrome, Chromium, Brave, and Edge executables. An explicit executable path is optional.
-- Projects isolate flows, findings, Repeater tabs, settings, and browser profiles. A profile name is relative to the active project; an absolute `data_dir` selects an explicit directory.
-- The desktop UI and `vexor serve` share the live API recorded in `~/.vexor/api.json`. MCP and CLI calls attach to that engine, or MCP starts an embedded engine when none is running.
+This skill is intentionally operational. Read the sections relevant to the task, then use the linked references for exact tool schemas, workflows, troubleshooting, VQL, and CLI/REST details.
 
-Only test systems and data you are authorized to assess.
+## Mandatory rules
 
-## 1. Connect and select a project
+These rules override convenient alternatives.
 
-Check the engine with `vexor status` or `vexor_status` (`{}`). Start the desktop UI with `vexor gui`, a daemon with `vexor serve`, or configure `vexor mcp` as an MCP stdio server.
+1. **Always use a Vexor-managed browser for browser work.** If the task requires browsing, logging in, interacting with a web UI, executing page JavaScript, testing an XSS/CSRF/OAuth flow, observing browser traffic, or using an authenticated session, use the `vexor_browser_*` tools. Do not silently switch to Playwright, Puppeteer, Selenium, a raw remote-debugging Chrome, `open`, or the user's personal browser. Vexor browsers are the only browsers whose traffic is attributed to the active project and captured by its proxy.
+2. **Reuse the live session before starting another engine.** The user normally has Vexor open. `vexor_status` is the first call. MCP attaches to the running GUI/daemon through `~/.vexor/api.json`. Do not start a second daemon, change `VEXOR_HOME`, or create a separate embedded session unless the user explicitly wants one.
+3. **Check the active project before collecting or writing evidence.** Projects isolate flows, findings, Repeater tabs, settings, and browser profiles. A project switch closes active browsers by design. Never switch projects casually, and never create a finding in the wrong project.
+4. **Prefer an existing browser for the same role/profile.** Call `vexor_browser_list` before `vexor_browser_launch`. Reuse a running browser if it matches the intended identity/profile. Do not open duplicate browsers or stop a browser the human may be using.
+5. **Human and AI share control simultaneously.** There is no human/AI control mode and no handoff tool. The human can use the live viewport while the AI calls browser tools. Do not close tabs, navigate away, submit destructive forms, or stop a browser while a human may be working unless the task requires it; coordinate first for risky actions.
+6. **Evidence is project-local and must be reproducible.** Capture the exact flow IDs that prove the behavior. Create findings only after verification, and only with confirmed `flow_ids`.
+7. **Logger is the default for raw one-off requests.** Use `vexor_http_send` for probes and verification. It records the exchange in HTTP History with `source=logger` and creates no Repeater tab. Use Repeater only for important persistent work.
+8. **No passive scanner exists.** Findings are authored by the AI/operator after verification, never generated automatically from ordinary traffic. Missing headers or a single suspicious response are leads, not findings.
+9. **Do not invent tools or parameters.** The current MCP catalog has browser, project, traffic, Logger, Repeater, findings, intercept, Intruder, decode, compare, scope, and match/replace tools. If a tool is missing, call `tools/list` or the CLI and report the mismatch. Never use the removed `vexor_browser_control` or obsolete `force` arguments.
+10. **Stay authorized and non-destructive.** Test only explicitly authorized targets. Avoid denial-of-service, destructive writes, mass exploitation, credential theft, or exfiltration. Do not place real secrets or customer data into findings.
+11. **Keep outputs focused.** Search history with narrow VQL and small limits before fetching full bodies. Do not dump thousands of flows or screenshots into the conversation.
+12. **Do not leak the API token or CA private material.** `~/.vexor/api.json` contains a bearer token. Use it in local clients; never print it into reports, findings, commits, or chat.
 
-Before collecting evidence, identify and select the intended project:
+## Make Vexor usable first
 
-1. `vexor_projects_list` with `{}` returns the active project, available projects, and projects root.
-2. `vexor_project_switch` with `{ "name": "acme" }` switches the shared engine to that project.
-3. Use `vexor_project_delete` with `{ "name": "old-project" }` only when project deletion is explicitly intended.
+The current live engine, when present, has an API record in `~/.vexor/api.json` and usually looks like this:
 
-Do not mix evidence from different projects. Re-check the active project after a switch before creating findings.
+```json
+{
+  "addr": "127.0.0.1:<port>",
+  "token": "<local bearer token>",
+  "pid": 12345,
+  "project": "current-project",
+  "ca_cert": "/Users/<user>/.vexor/mitmproxy/mitmproxy-ca-cert.pem"
+}
+```
 
-## 2. Use shared browsers
+Do not print the token. The CLI and MCP client read this file automatically.
 
-### Detect and launch
+### First calls for every new task
 
-Call `vexor_browser_detect` with `{}` to list detected executables and profiles available in the active project. Then launch with automatic detection:
+1. `vexor_status` with `{}`.
+2. Confirm `proxy.running` is true, note the active `project`, available browsers, and total flows.
+3. `vexor_projects_list` if the task needs a different project, but switch only with explicit intent.
+4. `vexor_browser_list`; reuse an appropriate browser. If none matches, `vexor_browser_detect`, then `vexor_browser_launch`.
+5. Set scope early: `vexor_scope_set` with include/exclude domains for the authorized target.
+6. If the browser is blank or not on the target, `vexor_browser_navigate` or open a new tab.
+7. Run `vexor_browser_snapshot` before clicking. Use the returned selectors, not guesses.
+8. After actions, verify traffic with `vexor_flows_search` and inspect the exact flow with `vexor_flow_get`.
+
+A healthy live check might return:
+
+- project `att` or another active project;
+- `proxy.running: true` on `127.0.0.1:8080` or another port;
+- one or more managed browsers with IDs such as `b2`;
+- browser proxy port separate from the main proxy port;
+- flows with `browser: "b2"` for browser traffic;
+- findings array available (possibly empty).
+
+If the engine is not running, ask/start `vexor serve` or `vexor gui`; if an MCP client has a stale catalog, restart that MCP server. See [references/troubleshooting.md](references/troubleshooting.md).
+
+## Mental model
+
+```text
+Human / AI
+   |  MCP or CLI
+   v
+VexorEngine (one live project at a time)
+   |-- SQLite: project flows, history, findings, Repeater state
+   |-- mitmproxy: shared proxy + per-browser proxy ports
+   |-- BrowserManager: Chromium-family browsers, profiles, CDP
+   |-- Intercept queue, Intruder jobs, Logger, Site Map
+```
+
+- Browser traffic is tagged with its browser ID (`browser:b1`, `browser:b2`).
+- Browser profiles are usually project-relative names such as `user-a` or `admin`, stored under the active project's `browsers/` directory. An absolute `data_dir` is an explicit external profile.
+- Changing a browser profile relaunches that browser with the same ID and dedicated proxy port.
+- Switching projects stops all active browsers, reloads settings/flows/Repeater/findings, and can restart the proxy if its bind changed.
+- Logger and Repeater exchanges are recorded in the same HTTP History but have different `source` values.
+- Human UI actions and AI MCP actions operate on the same state. There is no hidden AI-only copy.
+
+## Tool catalog: choose the right surface
+
+Always inspect the live schema with `tools/list` or [references/mcp-tools.md](references/mcp-tools.md). The current 41-tool catalog is grouped below.
+
+### Session, projects, proxy
+
+| Tool | Use |
+|---|---|
+| `vexor_status` | First check: project, proxy, browsers, pending intercepts, total flows |
+| `vexor_projects_list` | List project names and active project |
+| `vexor_project_switch` | Change the active project; closes browsers |
+| `vexor_project_delete` | Destructive; only with explicit confirmation |
+| `vexor_proxy_control` | Start/stop proxy when explicitly needed |
+| `vexor_logs_list` | Engine/proxy/browser diagnostics |
+
+### Managed browsers
+
+| Tool | Use |
+|---|---|
+| `vexor_browser_list` | Recover IDs, tabs, ports, profiles, headless state |
+| `vexor_browser_detect` | Discover Chrome/Chromium/Brave/Edge executables and project profiles |
+| `vexor_browser_launch` | Launch/reuse a role-specific browser; auto-detect executable |
+| `vexor_browser_navigate` | Navigate the active tab |
+| `vexor_browser_snapshot` | Mandatory DOM/selector/coordinate inspection |
+| `vexor_browser_click` | Click selector or viewport coordinates |
+| `vexor_browser_type` | Fill input; optionally clear/submit |
+| `vexor_browser_eval` | Page JavaScript; use sparingly and purposefully |
+| `vexor_browser_screenshot` | Visual proof when DOM/state is ambiguous |
+| `vexor_browser_cookies` | Inspect browser cookies for the current page/context |
+| `vexor_browser_tabs` | new, activate, close |
+| `vexor_browser_change_data_dir` | Switch project profile/custom dir; same browser ID |
+| `vexor_browser_stop` | Close a browser; coordinate if the human is using it |
+
+### Traffic and history
+
+| Tool | Use |
+|---|---|
+| `vexor_flows_search` | VQL query over HTTP/WS history with limit/offset/scope |
+| `vexor_flow_get` | Full raw/decoded request and response, headers, cURL |
+| `vexor_flow_ws_messages` | WebSocket frames for a captured WS flow |
+| `vexor_flow_annotate` | Tags, notes, and highlight on a flow |
+| `vexor_sitemap` | Host/path inventory |
+| `vexor_scope_set` | Include/exclude scope for target work |
+| `vexor_match_replace_set` | Wire-level rewrite rules; use with caution |
+
+### Logger, Repeater, Intercept, Intruder
+
+| Tool | Use |
+|---|---|
+| `vexor_http_send` | Ad-hoc raw HTTP request; source=logger; no tab |
+| `vexor_repeater_create` | Persistent Repeater tab for important reusable work |
+| `vexor_repeater_send` | Send via an existing tab and capture history |
+| `vexor_repeater_tabs` | List persistent tabs and their histories |
+| `vexor_intercept_toggle` | Pause requests/responses |
+| `vexor_intercept_list` | Inspect queued intercepted traffic |
+| `vexor_intercept_resolve` | Forward/drop, optionally with edited request/response |
+| `vexor_intruder_start` | Parameterized batch attack |
+| `vexor_intruder_status` | Poll job/results |
+
+### Findings and utility
+
+| Tool | Use |
+|---|---|
+| `vexor_findings_list` | Read existing project reports |
+| `vexor_findings_create` | Create a verified report with evidence flow IDs |
+| `vexor_findings_update` | Replace a report's complete content |
+| `vexor_findings_delete` | Destructive; only on explicit intent |
+| `vexor_decode` | Smart/JWT/URL/Base64/hex/hash transforms |
+| `vexor_compare` | Line diff between responses/payloads |
+
+Detailed arguments, return shapes, and gotchas: [references/mcp-tools.md](references/mcp-tools.md). CLI and REST equivalents: [references/cli-and-api.md](references/cli-and-api.md). VQL: [references/vql.md](references/vql.md). End-to-end playbooks: [references/workflows.md](references/workflows.md).
+
+## Browser operating procedure
+
+This is the most important part of the skill. If a task involves a browser, use this loop.
+
+### 1. Decide whether to reuse or launch
+
+Call `vexor_browser_list`.
+
+- If a browser is already running with the right user/profile and is not visibly busy, reuse its ID.
+- If the user needs to log in or interact, prefer an existing visible browser and leave the live viewport available.
+- If a different identity is needed, launch a separate browser with a distinct `data_dir` such as `user-a`, `user-b`, or `admin`. Never reuse one profile for two identities in the same test.
+- If no compatible executable exists, call `vexor_browser_detect`, then either select one of the detected paths or report that no Chromium-family browser is available.
+
+Launch example:
 
 ```json
 {
@@ -39,113 +178,247 @@ Call `vexor_browser_detect` with `{}` to list detected executables and profiles 
   "url": "https://target.example.com/login",
   "width": 1440,
   "height": 1000,
-  "headless": true
+  "headless": false
 }
 ```
 
-Pass this object to `vexor_browser_launch`. `data_dir: "user-a"` is a project-relative profile name. Use an absolute path such as `/work/profiles/user-a` only for an external profile. To override detection, add `"executable": "/absolute/path/to/browser"`. Omit `headless` or set it to `false` when a visible browser is desired. The response contains the browser ID, tabs, proxy port, and effective data directory.
+Call `vexor_browser_launch` with that object.
 
-Launch additional browsers for other roles, for example `User B` with `data_dir: "user-b"`. The human can interact in the desktop UI while the AI calls tools on the same browsers. Keep role and profile attribution clear in notes and reports.
+- Omit `executable` to auto-detect.
+- `data_dir` relative to the project is preferred. Use an absolute path only for an intentional external profile.
+- `headless: false` when the human must see or interact; `true` for automation-only work.
+- The response contains `browser.id`, `proxy_port`, `data_dir`, tabs, and executable. Record the browser ID.
 
-### Inspect and act
+### 2. Inspect before acting
 
-For a returned ID such as `b1`:
-
-1. `vexor_browser_snapshot` — `{ "id": "b1" }` returns the active page URL, title, text, and interactive elements with selectors and coordinates.
-2. `vexor_browser_click` — `{ "id": "b1", "selector": "button[type=submit]" }`, or supply numeric `x` and `y` instead of `selector`.
-3. `vexor_browser_type` — `{ "id": "b1", "selector": "input[name=email]", "text": "alice@example.com", "clear": true, "submit": false }`.
-4. `vexor_browser_navigate` — `{ "id": "b1", "url": "https://target.example.com/account" }`.
-5. `vexor_browser_eval` — `{ "id": "b1", "expression": "document.title" }` for page JavaScript.
-6. `vexor_browser_screenshot` and `vexor_browser_cookies` — `{ "id": "b1" }` for visual state and cookies.
-
-Manage tabs with `vexor_browser_tabs`:
-
-```json
-{ "id": "b1", "action": "new", "url": "https://target.example.com/settings" }
-{ "id": "b1", "action": "activate", "tab_id": "TAB_ID" }
-{ "id": "b1", "action": "close", "tab_id": "TAB_ID" }
-```
-
-Use `vexor_browser_list` to recover browser and tab IDs, `vexor_browser_change_data_dir` with `{ "id": "b1", "data_dir": "other-profile" }` to change profiles while retaining proxy routing, and `vexor_browser_stop` with `{ "id": "b1" }` when finished.
-
-## 3. Search traffic and read diagnostics
-
-Set authorized scope early with `vexor_scope_set`:
-
-```json
-{ "include": ["*.target.example.com"], "exclude": ["telemetry.target.example.com"] }
-```
-
-Use VQL to slice history instead of dumping every flow. See [references/vql.md](references/vql.md) for all fields and operators.
-
-```text
-browser:b1 -ext:png -ext:js -ext:css -ext:woff2
-host:api.target.example.com (method:POST or method:PUT) mime:json
-source:logger path:/v1/account
-resp:"access_token" or respheader:"set-cookie"
-```
-
-Core sequence:
-
-1. `vexor_flows_search` — `{ "query": "browser:b1 method:POST", "limit": 50, "offset": 0, "scope_only": true }`.
-2. `vexor_flow_get` — `{ "id": 42 }` returns the complete request, decoded response, metadata, and cURL representation.
-3. `vexor_flow_ws_messages` — `{ "id": 42 }` for WebSocket frames.
-4. `vexor_flow_annotate` — `{ "id": 42, "tags": ["idor", "verified"], "notes": "User B read User A object", "highlight": "red" }`.
-5. `vexor_sitemap` — `{ "scope_only": true }` to inventory captured hosts and endpoints.
-
-`vexor_logs_list` with `{}` gives the AI access to Vexor application logs. Use these for browser-launch, proxy, connection, and request-processing diagnostics; logs are separate from captured HTTP history.
-
-CLI traffic equivalents include `vexor flows 'browser:b1 method:POST' --limit 50`, `vexor flow 42`, and `vexor flow 42 --curl`.
-
-## 4. Choose Logger or Repeater deliberately
-
-Both tools send byte-exact raw HTTP/1.x requests outside browser restrictions. A target is `{ "host": "api.target.example.com", "port": 443, "tls": true }`. Optional send settings are `timeout_ms`, `update_content_length`, `sni`, and `max_response_bytes`.
-
-### Logger: ad-hoc requests
-
-Use `vexor_http_send` for one-off probes, verification requests, and requests that do not need a persistent workspace tab:
+Call `vexor_browser_snapshot` with `{ "id": "b2" }`. Expect:
 
 ```json
 {
+  "url": "https://target.example.com/login",
+  "title": "Login Screen",
+  "text": "visible page text excerpt",
+  "elements": [
+    {
+      "ref": "e1",
+      "selector": "#userID",
+      "tag": "input",
+      "type": "email",
+      "name": "userID",
+      "text": "",
+      "x": 640,
+      "y": 338
+    }
+  ]
+}
+```
+
+Use the returned `selector` when available. Fall back to `x`/`y` only when no stable selector exists. Coordinates are CSS viewport pixels. Do not guess selectors from memory after the page changes; take a fresh snapshot.
+
+### 3. Interact in small verified steps
+
+- Navigate: `vexor_browser_navigate` with `{ "id": "b2", "url": "https://target.example.com/account" }`.
+- Click: `vexor_browser_click` with `{ "id": "b2", "selector": "#login" }` or `{ "id": "b2", "x": 640, "y": 338 }`.
+- Type: `vexor_browser_type` with `{ "id": "b2", "selector": "#userID", "text": "alice@example.com", "clear": true, "submit": false }`.
+- Submit buttons can be clicked separately or via `submit: true` on the input.
+- Tabs: `vexor_browser_tabs` supports `new`, `activate`, and `close`; `url` applies to new tabs; `tab_id` is required for activate/close.
+- Evaluate JavaScript only for a clear purpose, for example reading page state, invoking a known UI action, or checking `document.location.href`.
+- Cookies: `vexor_browser_cookies` returns browser cookies; do not expose secrets in chat or reports.
+
+After each navigation or asynchronous action:
+
+1. Wait briefly using a small client-side delay or repeated controlled checks; do not busy-loop thousands of times.
+2. Take a fresh snapshot and compare URL/title/text.
+3. If DOM is ambiguous, take a screenshot and inspect the returned image.
+4. Check HTTP History for the expected request.
+
+### 4. Verify the browser is actually instrumented
+
+Browser actions must generate traffic in the project. Query:
+
+```text
+vexor_flows_search
+{ "query": "browser:b2", "limit": 5, "offset": 0, "scope_only": false }
+```
+
+If no browser-tagged flows exist:
+
+- Confirm the browser is running in `vexor_browser_list`.
+- Confirm its `proxy_port` and `data_dir`; it must be managed by Vexor.
+- Confirm the proxy is running in `vexor_status`.
+- Check `vexor_logs_list` for startup or TLS errors.
+- Do not fall back to a non-Vexor browser; diagnose the managed browser.
+
+### 5. Finish safely
+
+- Close tabs only when they belong to your task.
+- Stop a browser with `vexor_browser_stop` only when you launched it or the user agrees.
+- Do not close the human's active login session.
+- Annotate important flows with `vexor_flow_annotate` before creating findings.
+- Keep browser/profile attribution in notes so evidence remains understandable.
+
+## Inspecting HTTP History correctly
+
+Never begin with an unrestricted dump. Use VQL and pagination.
+
+Recommended sequence:
+
+1. Set scope.
+2. Run a narrow search.
+3. Read the summary fields.
+4. Fetch one or a few flows fully.
+5. Inspect request/response bodies and headers.
+6. Annotate confirmed evidence.
+7. Link exact flow IDs to findings.
+
+Example queries:
+
+```text
+browser:b2 status:2xx -ext:png -ext:jpg -ext:css -ext:js -ext:woff2 -ext:svg
+host:api.target.example.com method:POST mime:json
+source:logger path:/v1/account
+resp:"access_token" or respheader:"set-cookie"
+has:params (method:PUT or method:POST)
+error:true
+```
+
+Tool calls:
+
+```json
+{ "query": "browser:b2 host:api.target.example.com status:2xx", "limit": 20, "offset": 0, "scope_only": true }
+```
+
+Then inspect the chosen result:
+
+```json
+{ "id": 2255 }
+```
+
+`vexor_flow_get` returns the flow metadata plus:
+
+- `req_raw`: HTTP/1.1-style raw request;
+- `resp_raw`: decoded response with headers;
+- `req_body_decoded`;
+- `resp_body_decoded`;
+- `curl`: a ready-to-use cURL rendering.
+
+Use `vexor_flow_ws_messages` for WebSocket frames. Use `vexor_sitemap` to inventory hosts and paths, but remember the sitemap is not proof of a vulnerability.
+
+Do not treat traffic from other projects as evidence. Confirm `vexor_status.project` before creating a finding.
+
+## Logger versus Repeater
+
+Both send byte-exact HTTP/1.1 requests through Vexor's raw client. The difference is persistence and intent.
+
+### Logger: default for probes
+
+Use `vexor_http_send` for:
+
+- one-off requests;
+- verifying a browser observation;
+- testing a header/cookie/body mutation;
+- checking authorization with a captured token;
+- quick reproducible evidence that does not need a persistent tab.
+
+Payload:
+
+```json
+{
+  "target": { "host": "api.target.example.com", "port": 443, "tls": true },
+  "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer USER_B_TOKEN\r\nAccept: application/json\r\n\r\n",
+  "options": { "timeout_ms": 30000, "update_content_length": true, "max_response_bytes": 67108864 }
+}
+```
+
+The response includes `entry` and `resp_raw`; `entry.flow_id` is the evidence flow ID. Search it later with `source:logger`.
+
+Logger records the exchange and never creates a Repeater tab. Do not create a Repeater tab just to make a request.
+
+### Repeater: only for important reusable work
+
+Create a tab only for requests that deserve persistent human/AI iteration:
+
+- a baseline/mutated request pair at the core of an authorization or tenant-isolation hypothesis;
+- a security-sensitive state transition;
+- a verified exploit chain that needs byte-level modifications;
+- an unusual endpoint requiring repeated header/body iteration.
+
+Do not create tabs for static assets, ordinary navigation, routine probes, or broad fuzzing.
+
+Create from a captured flow:
+
+```json
+{ "name": "Cross-user account read", "from_flow": 42 }
+```
+
+Or create a custom tab with `target`, `raw_request`, and optional `options`.
+
+Send with the returned tab ID:
+
+```json
+{
+  "tab_id": "TAB_ID",
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer USER_B_TOKEN\r\n\r\n",
   "options": { "timeout_ms": 30000, "update_content_length": true }
 }
 ```
 
-Every ad-hoc send is recorded in HTTP history with `source=logger`; it **never creates a Repeater tab**. Find the resulting evidence with `vexor_flows_search` using `source:logger`, then inspect its flow ID.
+List saved tabs with `vexor_repeater_tabs`. Keep tab names meaningful; they are project artifacts.
 
-### Repeater: selective persistent requests
+### Raw request checklist
 
-Use Repeater only for important requests that merit continued, reusable work. Good candidates include:
+- Start with `METHOD /path?query HTTP/1.1\r\n`.
+- Include `Host:`; use the authority with a port when it is not default.
+- Use CRLF line endings in JSON as `\r\n`.
+- Include required `Authorization`, `Cookie`, `Content-Type`, `Accept`, and CSRF headers from the captured flow.
+- Include the body exactly; let `update_content_length` recalculate unless testing a malformed length.
+- Match `target.tls` and port to the URL scheme.
+- Use `options.sni` when TLS SNI must differ from the target host.
+- Raw Repeater is HTTP/1.1; do not claim it reproduces HTTP/2-specific framing.
 
-- an authentication, account-change, payment, or other security-sensitive state transition;
-- a clean baseline and mutated pair for an authorization or tenant-isolation hypothesis;
-- a request central to a verified exploit chain or a subtle race/replay investigation;
-- an unusual endpoint that requires repeated byte-level iteration.
+Full details: [references/mcp-tools.md](references/mcp-tools.md).
 
-Do not create tabs for static assets, ordinary navigation, broad fuzzing, or routine one-off probes. Logger already preserves those in history.
+## Findings: verified reports only
 
-Create a tab from a captured request with `vexor_repeater_create`:
+Findings are the project's submission-ready security records. They are not scanner alerts and not a place for speculative notes.
 
-```json
-{ "name": "Cross-user account read", "from_flow": 42 }
+### Verification standard
+
+Create a finding only after you have:
+
+1. Identified a concrete security behavior.
+2. Reproduced it.
+3. Captured the exact request/response evidence as flow IDs.
+4. Confirmed the impact and affected identity/object.
+5. Removed noise, duplicates, and unrelated flows.
+
+For IDOR/BOLA, confirm with separate profiles/tokens controlled by different users. A missing authorization check on your own object is not enough.
+
+### Required content
+
+The generated markdown has exactly:
+
+```markdown
+## Summary
+...
+
+## Steps to Reproduce
+...
+
+## Impact
+...
 ```
 
-Alternatively provide `name`, `target`, `raw_request`, and optional `options` instead of `from_flow`. The response returns the persistent tab and its ID. Send subsequent mutations with `vexor_repeater_send`, including that `tab_id`, `target`, and complete `raw_request`; optional `options` match Logger. Use `vexor_repeater_tabs` with `{}` to list saved tabs and their histories.
+Keep each section concise and complete. Do not add unrelated sections inside the report body.
 
-## 5. Verify, then author findings
+- **Summary**: what is vulnerable, where, and why.
+- **Steps to Reproduce**: numbered actions, exact endpoint/parameters/identity, observed result, evidence flow IDs.
+- **Impact**: concrete attacker consequence, scope, and affected data/actions.
 
-Findings are AI-authored security reports, not automated alerts. Create one **only after verification** of a concrete security issue. A suspicious response, missing header, or untested hypothesis is not enough.
+Metadata (`severity`, `title`, `host`, `path`, `flow_ids`) is separate.
 
-Verification sequence for an authorization issue:
-
-1. Capture the same object request as User A and User B in separate browser profiles.
-2. Inspect the relevant flows with `vexor_flow_get` and confirm identity, object ownership, and baseline behavior.
-3. Replay User B's credentials against User A's object with `vexor_http_send`, or use a deliberately created Repeater tab for repeated mutations.
-4. Confirm the response actually exposes or changes User A's data. Use `vexor_compare` when a response diff helps, and collect the resulting `source:logger` or Repeater flow IDs.
-5. Link one or more confirmed evidence flows in `flow_ids`; never attach an arbitrary or merely related flow.
-6. Create the report with `vexor_findings_create`:
+### Create
 
 ```json
 {
@@ -153,23 +426,124 @@ Verification sequence for an authorization issue:
   "title": "User B can read User A account records",
   "host": "api.target.example.com",
   "path": "/v1/account/123",
-  "summary": "The account endpoint authorizes requests by session validity but does not verify that the requested account belongs to the caller.",
-  "steps_to_reproduce": "1. Authenticate as User B.\n2. Send GET /v1/account/123 with User B's session token, where account 123 belongs to User A.\n3. Observe User A's private account data in the 200 response. Evidence: flows 42 and 57.",
+  "summary": "The account endpoint authorizes by session validity but does not verify object ownership.",
+  "steps_to_reproduce": "1. Authenticate as User B.\n2. Send GET /v1/account/123 with User B's session, where 123 belongs to User A.\n3. Observe User A's private record in the 200 response. Evidence: flows 42 and 57.",
   "impact": "Any authenticated user can read other users' private account records by changing the account ID.",
   "flow_ids": [42, 57]
 }
 ```
 
-The generated report contains **exactly** these sections: `Summary`, `Steps to Reproduce`, and `Impact`. Put the vulnerability and affected endpoint in Summary, reproducible actions and observed results in Steps to Reproduce, and concrete security consequences in Impact. Keep each concise but complete; do not add other sections.
+Call `vexor_findings_create`. Use one or more confirmed flow IDs; ideally include baseline and exploit requests. The response includes `finding` and `markdown`.
 
-Use `vexor_findings_list` to review project findings. `vexor_findings_update` requires `id` plus the complete finding fields and confirmed `flow_ids`; use it to correct a report without losing evidence. Use `vexor_findings_delete` with `{ "id": 1 }` only when removal is intended.
+### Review, update, delete
 
-## 6. Other focused tools
+- `vexor_findings_list` reads current project findings.
+- `vexor_findings_update` requires `id` **and the complete set of finding fields**, including confirmed `flow_ids`. It replaces the report; fetch the existing finding first if you only want to change one field.
+- `vexor_findings_delete` is destructive and requires explicit intent.
 
-- `vexor_intercept_toggle`, `vexor_intercept_list`, and `vexor_intercept_resolve` pause, inspect, edit, forward, or drop live requests and responses.
-- `vexor_intruder_start` runs parameterized `sniper`, `battering_ram`, `pitchfork`, or `cluster_bomb` jobs; poll with `vexor_intruder_status`.
-- `vexor_decode` handles smart decoding, URL/Base64/JWT transforms, and hashes.
-- `vexor_match_replace_set` configures on-wire match-and-replace rules.
-- `vexor_proxy_control` starts or stops the proxy engine when explicitly required.
+Never invent flow IDs. Never attach a flow you have not inspected. Never create a finding merely because a passive observation looks suspicious. If something is only a lead, annotate a flow with `vexor_flow_annotate` and continue verification.
 
-A complete assessment therefore follows: select project → set scope → detect and launch role-specific browsers → map and filter flows → verify with Logger or selective Repeater → retain confirmed flow IDs → create concise findings.
+## Intercept and Intruder caution
+
+### Intercept
+
+`vexor_intercept_toggle` can pause live requests/responses. A human may be waiting on a request. Before enabling interception:
+
+- confirm the human is not mid-navigation on a critical flow;
+- state which requests/responses you are pausing;
+- resolve queued items promptly with `vexor_intercept_resolve` (`forward` or `drop`);
+- inspect `vexor_intercept_list` before editing.
+
+Use edits only when the task requires on-wire modification; preserve headers and body integrity.
+
+### Intruder
+
+Use `vexor_intruder_start` only for authorized, bounded parameter testing. Provide a clear target, template, `§marker§` payload sets, attack type, concurrency, and optional grep. Do not launch large jobs without resource limits. Poll with `vexor_intruder_status`; inspect relevant flows afterward.
+
+## Project and browser profile model
+
+- The active project is authoritative for flows, findings, Repeater, scope, and profiles.
+- A project name is a folder under `~/.vexor/projects/<name>/`.
+- `data_dir` relative values resolve inside the active project's `browsers/` directory.
+- Multiple browsers can use different profiles concurrently; this is how to test multiple roles.
+- `vexor_browser_change_data_dir` relaunches a browser with a new profile and preserves its ID and dedicated proxy port. It may lose the current tab or login state.
+- `vexor_project_switch` stops all browsers. Do not use it as a casual filter; use VQL for filtering within a project.
+- Findings created in project A do not exist in project B.
+
+## Quick CLI fallback
+
+If MCP is unavailable but the Vexor API is live, the `vexor` CLI is a valid local client. It attaches through `~/.vexor/api.json`:
+
+```bash
+vexor status
+vexor browser list
+vexor browser detect
+vexor browser snapshot b2
+vexor browser screenshot b2 /tmp/page.png
+vexor flows 'browser:b2 status:2xx' --limit 20 --json
+vexor flow 2255 --json
+vexor http https://api.example.com request.http
+vexor repeater https://api.example.com request.http --save --name "Important request"
+vexor findings
+vexor logs
+```
+
+CLI is a fallback for diagnostics and simple calls, not a reason to abandon the Vexor browser. More: [references/cli-and-api.md](references/cli-and-api.md).
+
+## Debugging: first checks
+
+When something seems broken, run:
+
+```text
+vexor_status {}
+vexor_projects_list {}
+vexor_browser_list {}
+vexor_browser_detect {}
+vexor_logs_list {}
+vexor_flows_search {"query":"browser:b2","limit":5,"offset":0,"scope_only":false}
+```
+
+Then read [references/troubleshooting.md](references/troubleshooting.md). Key distinctions:
+
+- No browser traffic: check the managed browser's proxy port, proxy state, and browser ID.
+- TLS handshake errors in logs: external clients may not trust the Vexor CA; managed Chrome is launched with certificate-ignore behavior. Do not confuse this with browser failure.
+- No flows match: VQL, scope, browser ID, source, status, and pagination can all hide results.
+- `flow_get` has no response: the flow may be pending, errored, a WebSocket, or a failed tunnel; inspect `flow.error` and WS frames.
+- Browser launch fails: use `vexor_browser_detect`, check profiles, logs, and whether another Chrome process holds the data dir.
+- MCP tool missing or 404: the running binary is older than the client/docs, or the MCP client has a stale catalog; restart the client and Vexor, then call `tools/list`.
+- Project unexpectedly changed: `vexor_status`, then decide; do not create findings across projects.
+
+## Workflow selection
+
+Use the right playbook rather than improvising:
+
+- First connection, browser reuse, login, tabs, screenshots: [references/workflows.md](references/workflows.md#browser-and-session-workflows)
+- Authenticated API capture and Logger verification: [references/workflows.md](references/workflows.md#api-and-logger-workflows)
+- IDOR/BOLA with two profiles and findings: [references/workflows.md](references/workflows.md#multi-role-idorbola-workflow)
+- Repeater persistence: [references/workflows.md](references/workflows.md#repeater-workflow)
+- WebSocket inspection: [references/workflows.md](references/workflows.md#websocket-workflow)
+- Intercept/Intruder: [references/workflows.md](references/workflows.md#intercept-and-intruder-workflows)
+- Finding quality gate: [references/workflows.md](references/workflows.md#finding-quality-gate)
+- Exact MCP arguments and returns: [references/mcp-tools.md](references/mcp-tools.md)
+- VQL fields and operators: [references/vql.md](references/vql.md)
+- Live diagnostics: [references/troubleshooting.md](references/troubleshooting.md)
+- REST/CLI: [references/cli-and-api.md](references/cli-and-api.md)
+
+## Completion checklist
+
+Before finishing a Vexor task:
+
+- [ ] Confirmed the active project with `vexor_status`.
+- [ ] Used a Vexor-managed browser for browser work.
+- [ ] Reused an appropriate existing browser/profile where possible.
+- [ ] Set or respected authorized scope.
+- [ ] Inspected a snapshot before interacting.
+- [ ] Verified expected traffic appears in HTTP History with the correct `browser:<id>`.
+- [ ] Used Logger for ad-hoc raw requests and Repeater only for important persistent work.
+- [ ] Inspected exact flow content before citing it.
+- [ ] Annotated confirmed evidence.
+- [ ] Created findings only with verified behavior and valid evidence `flow_ids`.
+- [ ] Left the human's browser/session usable and did not close their tabs without need.
+- [ ] Reported any live-engine limitation or stale-tool mismatch instead of silently falling back to another browser.
+
+Follow these rules and use the linked playbooks. The goal is not merely to call tools; it is to leave a human with reproducible, project-isolated evidence and an intact live session.

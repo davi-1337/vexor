@@ -358,10 +358,10 @@ impl VexorApp {
                 }
             }
             if new_repeater && self.tab == MainTab::Repeater {
-                let tab = self.engine.repeater_new_tab(None);
+                let collection = self.repeater_state.active_collection();
+                let tab = self.engine.repeater_new_tab_in_collection(None, collection);
                 self.repeater_state.sync_from_engine(&self.engine);
-                self.repeater_state.selected_tab = Some(tab.id);
-                self.repeater_state.history_cursor = None;
+                self.repeater_state.select(&tab.id);
             }
             if focus_address && self.tab == MainTab::Browsers {
                 self.browsers_state.focus_address_bar = true;

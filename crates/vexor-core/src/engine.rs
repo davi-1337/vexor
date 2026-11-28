@@ -801,7 +801,26 @@ impl VexorEngine {
     }
 
     pub fn repeater_new_tab(&self, name: Option<String>) -> RepeaterTab {
-        let tab = self.repeater.lock().new_tab(name).clone();
+        self.repeater_new_tab_in_collection(name, crate::repeater::DEFAULT_COLLECTION.to_string())
+    }
+
+    pub fn repeater_new_tab_in_collection(&self, name: Option<String>, collection: String) -> RepeaterTab {
+        let collection = collection.trim();
+        let collection = if collection.is_empty() {
+            crate::repeater::DEFAULT_COLLECTION.to_string()
+        } else {
+            collection.to_string()
+        };
+        let mut st = self.repeater.lock();
+        let idx = st.tabs.len() + 1;
+        let mut tab = RepeaterTab::blank(idx);
+        if let Some(name) = name {
+            tab.name = name;
+        }
+        tab.collection = collection;
+        tab.history.reserve(8);
+        st.tabs.push(tab.clone());
+        drop(st);
         self.save_repeater();
         tab
     }
@@ -816,6 +835,7 @@ impl VexorEngine {
         let tab = RepeaterTab {
             id: uuid::Uuid::new_v4().to_string(),
             name,
+            collection: crate::repeater::DEFAULT_COLLECTION.to_string(),
             target,
             request_raw: raw_request,
             options: options.unwrap_or_default(),

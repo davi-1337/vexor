@@ -396,6 +396,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
                     let tab = vexor_core::repeater::RepeaterTab {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: format!("{} {}", item.request.method, item.request.path_only()),
+                        collection: vexor_core::repeater::DEFAULT_COLLECTION.to_string(),
                         target: Target::from_request(&item.request),
                         request_raw: String::from_utf8_lossy(&item.request.to_raw()).to_string(),
                         options: Default::default(),
@@ -641,32 +642,39 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             .selected_flow_id
             .and_then(|id| rows.iter().position(|flow| flow.id == id));
         let mut new_sort: Option<(FlowSort, bool)> = None;
-        let table_max_height = (ui.available_height() - 44.0).max(140.0);
+        let table_max_height = (ui.available_height() - 56.0).max(140.0);
+        let table_width = (ui.available_width() + 500.0).max(1700.0);
 
-        let mut table = TableBuilder::new(ui)
-            .id_salt("http_history")
-            .striped(true)
-            .resizable(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .auto_shrink([false, false])
-            .max_scroll_height(table_max_height)
-            .column(Column::initial(44.0).at_least(36.0)) // #
-            .column(Column::initial(52.0).at_least(40.0)) // Browser/Src
-            .column(Column::initial(58.0).at_least(45.0)) // Method
-            .column(Column::initial(150.0).at_least(80.0)) // Host
-            .column(Column::initial(50.0).at_least(42.0)) // Status
-            .column(Column::initial(60.0).at_least(46.0)) // Req Content-Length
-            .column(Column::initial(64.0).at_least(48.0)) // Resp Content-Length
-            .column(Column::initial(58.0).at_least(40.0)) // MIME
-            .column(Column::initial(60.0).at_least(44.0)) // Time
-            .column(Column::initial(110.0).at_least(60.0)) // Title / Tags
-            .column(Column::remainder().at_least(120.0)); // Path
-        if app.proxy_state.scroll_to_selected {
-            if let Some(row) = selected_row {
-                table = table.scroll_to_row(row, Some(egui::Align::Center));
-            }
-        }
+        ScrollArea::horizontal()
+            .id_salt("http_history_hscroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(table_width);
+                let mut table = TableBuilder::new(ui)
+                    .id_salt("http_history")
+                    .striped(true)
+                    .resizable(true)
+                    .sense(egui::Sense::click())
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .auto_shrink([false, false])
+                    .max_scroll_height(table_max_height)
+                    .column(Column::initial(44.0).at_least(36.0)) // #
+                    .column(Column::initial(52.0).at_least(40.0)) // Browser/Src
+                    .column(Column::initial(58.0).at_least(45.0)) // Method
+                    .column(Column::initial(150.0).at_least(80.0)) // Host
+                    .column(Column::initial(50.0).at_least(42.0)) // Status
+                    .column(Column::initial(60.0).at_least(46.0)) // Req Content-Length
+                    .column(Column::initial(64.0).at_least(48.0)) // Resp Content-Length
+                    .column(Column::initial(58.0).at_least(40.0)) // MIME
+                    .column(Column::initial(60.0).at_least(44.0)) // Time
+                    .column(Column::initial(110.0).at_least(60.0)) // Title / Tags
+                    .column(Column::remainder().at_least(700.0)); // Path
+                if app.proxy_state.scroll_to_selected {
+                    if let Some(row) = selected_row {
+                        table = table.scroll_to_row(row, Some(egui::Align::Center));
+                    }
+                }
         table
             .header(26.0, |mut header| {
                 for column in HISTORY_COLUMNS {
@@ -886,6 +894,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                         f.duration_ms.map(|d| format!("{d:.0}")).unwrap_or_else(|| "-".into()),
                     ));
                 });
+            });
             });
 
         app.proxy_state.scroll_to_selected = false;

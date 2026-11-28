@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use crate::http_raw::{SendOptions, Target, WireProtocol};
 use crate::model::{now, Flow, FlowId, HttpResponse};
 
+pub const DEFAULT_COLLECTION: &str = "Default";
+
+fn default_collection() -> String {
+    DEFAULT_COLLECTION.to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepeaterEntry {
     pub id: String,
@@ -24,6 +30,8 @@ pub struct RepeaterEntry {
 pub struct RepeaterTab {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_collection")]
+    pub collection: String,
     pub target: Target,
     pub request_raw: String,
     pub options: SendOptions,
@@ -35,6 +43,7 @@ impl RepeaterTab {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("Tab {idx}"),
+            collection: default_collection(),
             target: Target::new("example.com", 443, true),
             request_raw: "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Vexor/0.1\r\nAccept: */*\r\n\r\n".into(),
             options: SendOptions::default(),
@@ -48,6 +57,7 @@ impl RepeaterTab {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name,
+            collection: default_collection(),
             target: Target::from_request(req),
             request_raw: String::from_utf8_lossy(&req.to_raw()).to_string(),
             options: SendOptions::default(),
@@ -65,6 +75,14 @@ impl RepeaterState {
     pub fn ensure_non_empty(&mut self) {
         if self.tabs.is_empty() {
             self.tabs.push(RepeaterTab::blank(1));
+        }
+        for tab in &mut self.tabs {
+            let collection = tab.collection.trim();
+            if collection.is_empty() {
+                tab.collection = default_collection();
+            } else if collection.len() != tab.collection.len() {
+                tab.collection = collection.to_string();
+            }
         }
     }
 

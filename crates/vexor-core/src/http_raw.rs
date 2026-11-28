@@ -1,0 +1,452 @@
+//! Byte-exact HTTP/1.x client used by Repeater and Intruder.
+//!
+//! Requests are written to the socket exactly as given (optionally fixing
+//! line endings and `Content-Length`), which makes it suitable for request
+//! smuggling, malformed-header and parser-differential testing.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::model::{header_get, Headers, HttpRequest, HttpResponse};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+}
+
+impl Target {
+    pub fn new(host: impl Into<String>, port: u16, tls: bool) -> Self {
+        Target { host: host.into(), port, tls }
+    }
+
+    pub fn from_request(r: &HttpRequest) -> Self {
+        Target { host: r.host.clone(), port: r.port, tls: r.is_tls() }
+    }
+
+    /// Parses `https://host:port` / `host:port` / `host` (defaults to https).
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let (tls, rest) = if let Some(r) = s.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix("http://") {
+            (false, r)
+        } else {
+            (true, s)
+        };
+        let rest = rest.split('/').next().unwrap_or(rest);
+        if rest.is_empty() {
+            bail!("empty target");
+        }
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => match p.parse::<u16>() {
+                Ok(p) => (h.trim_matches(['[', ']']).to_string(), p),
+                Err(_) => (rest.to_string(), if tls { 443 } else { 80 }),
+            },
+            _ => (rest.to_string(), if tls { 443 } else { 80 }),
+        };
+        Ok(Target { host, port, tls })
+    }
+
+    pub fn url_base(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        let default = (self.tls && self.port == 443) || (!self.tls && self.port == 80);
+        if default {
+            format!("{scheme}://{}", self.host)
+        } else {
+            format!("{scheme}://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.url_base())
+    }
+}
+
+fn split_head(raw: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(p) = find(raw, b"\r\n\r\n") {
+        (&raw[..p], &raw[p + 4..])
+    } else if let Some(p) = find(raw, b"\n\n") {
+        (&raw[..p], &raw[p + 2..])
+    } else {
+        (raw, &[])
+    }
+}
+
+pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parses an editor-style raw request into a structured request.
+pub fn parse_request(raw: &[u8], target: &Target) -> Result<HttpRequest> {
+    let (head, body) = split_head(raw);
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.lines();
+    let first = lines.next().ok_or_else(|| anyhow!("empty request"))?.trim();
+    let mut parts = first.splitn(3, ' ');
+    let method = parts.next().filter(|m| !m.is_empty()).ok_or_else(|| anyhow!("missing method"))?;
+    let mut path = parts.next().unwrap_or("/").to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1").trim().to_string();
+    let mut headers: Headers = Vec::new();
+    for l in lines {
+        let l = l.trim_end_matches('\r');
+        if l.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim_start().to_string()));
+        }
+    }
+    // absolute-form request line
+    let mut tgt = target.clone();
+    if path.starts_with("http://") || path.starts_with("https://") {
+        if let Ok(u) = url::Url::parse(&path) {
+            tgt = Target {
+                host: u.host_str().unwrap_or(&tgt.host).to_string(),
+                port: u.port_or_known_default().unwrap_or(tgt.port),
+                tls: u.scheme() == "https",
+            };
+            path = format!("{}{}", u.path(), u.query().map(|q| format!("?{q}")).unwrap_or_default());
+        }
+    }
+    Ok(HttpRequest {
+        scheme: if tgt.tls { "https".into() } else { "http".into() },
+        host: tgt.host,
+        port: tgt.port,
+        method: method.to_string(),
+        path,
+        http_version: version,
+        headers,
+        body: body.to_vec(),
+    })
+}
+
+/// Normalizes the head to CRLF and (optionally) recomputes `Content-Length`.
+pub fn prepare(raw: &[u8], update_content_length: bool) -> Vec<u8> {
+    let (head, body) = split_head(raw);
+    let head = String::from_utf8_lossy(head);
+    let mut lines: Vec<String> = head.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    if update_content_length {
+        let chunked = lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+        if !chunked {
+            let method = lines.first().and_then(|l| l.split(' ').next()).unwrap_or("").to_ascii_uppercase();
+            let idx = lines.iter().position(|l| l.to_ascii_lowercase().starts_with("content-length:"));
+            let needs = !body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH");
+            match (idx, needs) {
+                (Some(i), _) => lines[i] = format!("Content-Length: {}", body.len()),
+                (None, true) => lines.push(format!("Content-Length: {}", body.len())),
+                _ => {}
+            }
+        }
+    }
+    let mut out = lines.join("\r\n").into_bytes();
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendOptions {
+    pub timeout_ms: u64,
+    pub update_content_length: bool,
+    /// Override SNI (defaults to the target host).
+    pub sni: Option<String>,
+    pub max_response_bytes: usize,
+}
+
+impl Default for SendOptions {
+    fn default() -> Self {
+        SendOptions { timeout_ms: 30_000, update_content_length: true, sni: None, max_response_bytes: 64 * 1024 * 1024 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RawExchange {
+    pub target: Target,
+    #[serde(with = "crate::model::b64")]
+    pub request_bytes: Vec<u8>,
+    pub response: HttpResponse,
+    pub elapsed_ms: f64,
+    pub ttfb_ms: f64,
+}
+
+#[derive(Debug)]
+struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Arc::new(cfg)
+    })
+    .clone()
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+/// Sends raw request bytes to `target` and reads one response.
+pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<RawExchange> {
+    let bytes = prepare(raw, opts.update_content_length);
+    let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
+    let timeout = Duration::from_millis(opts.timeout_ms.max(100));
+    let start = Instant::now();
+    let fut = async {
+        let tcp = TcpStream::connect((target.host.as_str(), target.port))
+            .await
+            .with_context(|| format!("connect {}:{}", target.host, target.port))?;
+        tcp.set_nodelay(true).ok();
+        let mut io: Box<dyn Io> = if target.tls {
+            let sni = opts.sni.clone().unwrap_or_else(|| target.host.clone());
+            let name = rustls::pki_types::ServerName::try_from(sni.clone())
+                .map_err(|_| anyhow!("invalid SNI {sni}"))?;
+            let conn = tokio_rustls::TlsConnector::from(tls_config())
+                .connect(name, tcp)
+                .await
+                .context("TLS handshake")?;
+            Box::new(conn)
+        } else {
+            Box::new(tcp)
+        };
+        io.write_all(&bytes).await?;
+        io.flush().await?;
+        read_response(&mut io, is_head, opts.max_response_bytes, start).await
+    };
+    let (response, ttfb) = tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| anyhow!("timed out after {} ms", timeout.as_millis()))??;
+    Ok(RawExchange {
+        target: target.clone(),
+        request_bytes: bytes,
+        response,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        ttfb_ms: ttfb,
+    })
+}
+
+async fn read_response(io: &mut Box<dyn Io>, is_head: bool, max: usize, start: Instant) -> Result<(HttpResponse, f64)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut tmp = vec![0u8; 32 * 1024];
+    let mut ttfb = None;
+    loop {
+        // parse head
+        let mut hdrs = [httparse::EMPTY_HEADER; 256];
+        let mut resp = httparse::Response::new(&mut hdrs);
+        match resp.parse(&buf) {
+            Ok(httparse::Status::Complete(n)) => {
+                let status = resp.code.unwrap_or(0);
+                let reason = resp.reason.unwrap_or("").to_string();
+                let version = format!("HTTP/1.{}", resp.version.unwrap_or(1));
+                let headers: Headers = resp
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).to_string()))
+                    .collect();
+                if (100..200).contains(&status) && status != 101 {
+                    buf.drain(..n);
+                    continue;
+                }
+                let mut body: Vec<u8> = buf[n..].to_vec();
+                let no_body = is_head || status == 204 || status == 304 || status == 101;
+                let chunked = header_get(&headers, "transfer-encoding")
+                    .map(|v| v.to_ascii_lowercase().contains("chunked"))
+                    .unwrap_or(false);
+                let clen = header_get(&headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+                if !no_body {
+                    if chunked {
+                        body = read_chunked(io, body, max).await?;
+                    } else if let Some(len) = clen {
+                        while body.len() < len.min(max) {
+                            let k = io.read(&mut tmp).await?;
+                            if k == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&tmp[..k]);
+                        }
+                        body.truncate(len.min(max));
+                    } else {
+                        loop {
+                            let k = match io.read(&mut tmp).await {
+                                Ok(k) => k,
+                                Err(_) => 0,
+                            };
+                            if k == 0 || body.len() >= max {
+                                break;
+                            }
+                            body.extend_from_slice(&tmp[..k]);
+                        }
+                    }
+                } else {
+                    body.clear();
+                }
+                let ttfb = ttfb.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.0);
+                return Ok((HttpResponse { status, reason, http_version: version, headers, body }, ttfb));
+            }
+            Ok(httparse::Status::Partial) => {}
+            Err(e) => {
+                if !buf.is_empty() {
+                    bail!("invalid HTTP response: {e}: {:?}", String::from_utf8_lossy(&buf[..buf.len().min(200)]));
+                }
+            }
+        }
+        let k = io.read(&mut tmp).await?;
+        if ttfb.is_none() {
+            ttfb = Some(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        if k == 0 {
+            if buf.is_empty() {
+                bail!("connection closed without response");
+            }
+            bail!("connection closed mid-response");
+        }
+        buf.extend_from_slice(&tmp[..k]);
+        if buf.len() > 1024 * 1024 && find(&buf, b"\r\n\r\n").is_none() {
+            bail!("response head too large");
+        }
+    }
+}
+
+async fn read_chunked(io: &mut Box<dyn Io>, mut pending: Vec<u8>, max: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut tmp = vec![0u8; 32 * 1024];
+    async fn fill(io: &mut Box<dyn Io>, pending: &mut Vec<u8>, tmp: &mut [u8]) -> Result<bool> {
+        let k = io.read(tmp).await?;
+        if k == 0 {
+            return Ok(false);
+        }
+        pending.extend_from_slice(&tmp[..k]);
+        Ok(true)
+    }
+    loop {
+        let line_end = loop {
+            if let Some(p) = find(&pending, b"\r\n") {
+                break p;
+            }
+            if !fill(io, &mut pending, &mut tmp).await? {
+                return Ok(out);
+            }
+        };
+        let size_line = String::from_utf8_lossy(&pending[..line_end]).to_string();
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("0").trim(), 16)
+            .map_err(|_| anyhow!("bad chunk size {size_line:?}"))?;
+        pending.drain(..line_end + 2);
+        if size == 0 {
+            // trailers until empty line; best effort
+            return Ok(out);
+        }
+        while pending.len() < size + 2 {
+            if !fill(io, &mut pending, &mut tmp).await? {
+                out.extend_from_slice(&pending[..pending.len().min(size)]);
+                return Ok(out);
+            }
+        }
+        out.extend_from_slice(&pending[..size]);
+        pending.drain(..size + 2);
+        if out.len() > max {
+            return Ok(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_fixes_length_and_crlf() {
+        let raw = b"POST /x HTTP/1.1\nHost: a\nContent-Length: 1\n\nhello";
+        let out = prepare(raw, true);
+        assert_eq!(out, b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello");
+    }
+
+    #[test]
+    fn parse_absolute_form() {
+        let r = parse_request(b"GET http://foo.com:8080/a?b HTTP/1.1\r\n\r\n", &Target::new("x", 443, true)).unwrap();
+        assert_eq!(r.host, "foo.com");
+        assert_eq!(r.port, 8080);
+        assert_eq!(r.path, "/a?b");
+        assert!(!r.is_tls());
+    }
+
+    #[test]
+    fn target_parse() {
+        assert_eq!(Target::parse("https://a.com").unwrap(), Target::new("a.com", 443, true));
+        assert_eq!(Target::parse("http://a.com:8080/x").unwrap(), Target::new("a.com", 8080, false));
+        assert_eq!(Target::parse("a.com:8443").unwrap(), Target::new("a.com", 8443, true));
+    }
+
+    #[tokio::test]
+    async fn roundtrip_local_server() {
+        use tokio::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0u8; 1024];
+            let _ = s.read(&mut b).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let ex = send(&Target::new("127.0.0.1", port, false), b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", &SendOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(ex.response.status, 200);
+        assert_eq!(ex.response.body, b"hello world");
+    }
+}

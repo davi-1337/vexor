@@ -12,8 +12,13 @@ use vexor_core::VexorEngine;
 use vexor_server::to_curl;
 
 use crate::app::VexorApp;
-use crate::theme::{highlight_bg, method_color, pill, status_color, ACCENT_CYAN, AMBER, GREEN, RED, TEXT_MUTED};
-use crate::widgets::{render_request_viewer, render_response_viewer, BodyView};
+use crate::icons::{icon_nav_tab, Icon};
+use crate::theme::{
+    highlight_bg, is_dark, method_color, method_color_for, mime_color, mini_badge, pill,
+    source_color, status_color, status_color_for, text_muted, ACCENT_CYAN, AMBER, GREEN, RED,
+    TEXT_MUTED,
+};
+use crate::widgets::{http_code_editor, render_request_viewer, render_response_viewer, BodyView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxySubTab {
@@ -178,32 +183,53 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let pending = app.proxy_state.intercept_items.len();
-                let ilabel = if pending > 0 {
-                    format!("Intercept ({pending})")
-                } else {
-                    "Intercept".into()
-                };
-                if ui.selectable_value(&mut app.proxy_state.subtab, ProxySubTab::Intercept, ilabel).clicked() {
+                let p_badge = (pending > 0).then(|| pending.to_string());
+                let h_badge = (app.proxy_state.total_flows > 0).then(|| app.proxy_state.total_flows.to_string());
+                let m_badge = (!app.proxy_state.mr_rules.is_empty()).then(|| app.proxy_state.mr_rules.len().to_string());
+
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::Intercept,
+                    Icon::Intercept,
+                    "Intercept",
+                    p_badge.as_deref().map(|s| (s, AMBER)),
+                    "Pause, inspect, and edit live traffic",
+                ) {
+                    app.proxy_state.subtab = ProxySubTab::Intercept;
                     app.proxy_state.sync_intercept(&app.engine);
                 }
-                if ui
-                    .selectable_value(
-                        &mut app.proxy_state.subtab,
-                        ProxySubTab::History,
-                        format!("HTTP History ({})", app.proxy_state.total_flows),
-                    )
-                    .clicked()
-                {
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::History,
+                    Icon::History,
+                    "HTTP History",
+                    h_badge.as_deref().map(|s| (s, crate::theme::accent(ui))),
+                    "Captured HTTP & WebSocket flows",
+                ) {
+                    app.proxy_state.subtab = ProxySubTab::History;
                     app.proxy_state.refresh_flows(&app.engine);
                 }
-                if ui.selectable_value(&mut app.proxy_state.subtab, ProxySubTab::SiteMap, "Site Map").clicked() {
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::SiteMap,
+                    Icon::SiteMap,
+                    "Site Map",
+                    None,
+                    "Hierarchical tree of hosts and endpoints",
+                ) {
+                    app.proxy_state.subtab = ProxySubTab::SiteMap;
                     app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
                 }
-                ui.selectable_value(
-                    &mut app.proxy_state.subtab,
-                    ProxySubTab::MatchReplace,
-                    format!("Match & Replace ({})", app.proxy_state.mr_rules.len()),
-                );
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::MatchReplace,
+                    Icon::Replace,
+                    "Match & Replace",
+                    m_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
+                    "Wire-level request/response rewrite rules",
+                ) {
+                    app.proxy_state.subtab = ProxySubTab::MatchReplace;
+                }
             });
         });
 
@@ -352,13 +378,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
         });
 
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add(
-                TextEdit::multiline(&mut app.proxy_state.intercept_raw_edit)
-                    .font(egui::TextStyle::Monospace)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(28),
-            );
+            http_code_editor(ui, &mut app.proxy_state.intercept_raw_edit, 28);
         });
     });
 }
@@ -582,6 +602,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
 
         let rows = &app.proxy_state.flows;
         let selected_id = app.proxy_state.selected_flow_id;
+        let dark = is_dark(ui);
 
         TableBuilder::new(ui)
             .striped(true)
@@ -618,27 +639,49 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
 
                     row.col(|ui| {
                         cell_paint(ui);
-                        if ui.selectable_label(selected_id == Some(f.id), format!("{}", f.id)).clicked() {
+                        if ui
+                            .selectable_label(selected_id == Some(f.id), RichText::new(format!("{}", f.id)).monospace().color(text_muted(ui)))
+                            .clicked()
+                        {
                             click_select = Some(f.id);
                         }
                     });
                     row.col(|ui| {
                         cell_paint(ui);
                         let src_txt = f.browser.as_deref().unwrap_or_else(|| f.source.as_str());
-                        let col = if f.browser.is_some() { ACCENT_CYAN } else { TEXT_MUTED };
-                        ui.label(RichText::new(src_txt).color(col).small().monospace());
+                        let col = source_color(f.source.as_str(), f.browser.is_some(), dark);
+                        if f.browser.is_some() || f.source.as_str() != "proxy" {
+                            mini_badge(ui, src_txt, col);
+                        } else {
+                            ui.label(RichText::new(src_txt).color(col).small().monospace());
+                        }
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        ui.label(RichText::new(&f.method).color(method_color(&f.method)).strong().monospace());
+                        mini_badge(ui, &f.method, method_color_for(&f.method, dark));
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        ui.label(RichText::new(&f.host).monospace());
+                        let scheme_col = if f.scheme == "https" { GREEN } else { AMBER };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.label(RichText::new(if f.scheme == "https" { "●" } else { "○" }).color(scheme_col).size(9.0));
+                            ui.label(RichText::new(&f.host).monospace().strong());
+                        });
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        let r = ui.selectable_label(selected_id == Some(f.id), RichText::new(&f.path).monospace());
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::FontId::monospace(12.2);
+                        let path_col = ui.visuals().text_color();
+                        let query_col = if dark { Color32::from_rgb(251, 146, 60) } else { Color32::from_rgb(194, 65, 12) };
+                        if let Some((base, q)) = f.path.split_once('?') {
+                            job.append(base, 0.0, egui::TextFormat { font_id: font.clone(), color: path_col, ..Default::default() });
+                            job.append(&format!("?{q}"), 0.0, egui::TextFormat { font_id: font, color: query_col, ..Default::default() });
+                        } else {
+                            job.append(&f.path, 0.0, egui::TextFormat { font_id: font, color: path_col, ..Default::default() });
+                        }
+                        let r = ui.selectable_label(selected_id == Some(f.id), job);
                         if r.clicked() {
                             click_select = Some(f.id);
                         }
@@ -687,22 +730,27 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        let st = f.status.map(|s| s.to_string()).unwrap_or_else(|| "…".into());
-                        ui.label(RichText::new(st).color(status_color(f.status)).strong().monospace());
+                        if let Some(code) = f.status {
+                            mini_badge(ui, &code.to_string(), status_color_for(Some(code), dark));
+                        } else {
+                            ui.label(RichText::new("…").color(text_muted(ui)).monospace());
+                        }
                     });
                     row.col(|ui| {
                         cell_paint(ui);
                         let l = f.resp_len.map(|n| format!("{n}")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(l).monospace().color(TEXT_MUTED));
+                        ui.label(RichText::new(l).monospace().color(text_muted(ui)));
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        ui.label(RichText::new(&f.mime_kind).small().color(TEXT_MUTED));
+                        if !f.mime_kind.is_empty() {
+                            mini_badge(ui, &f.mime_kind, mime_color(&f.mime_kind, dark));
+                        }
                     });
                     row.col(|ui| {
                         cell_paint(ui);
                         let ms = f.duration_ms.map(|d| format!("{d:.0}ms")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(ms).small().monospace().color(TEXT_MUTED));
+                        ui.label(RichText::new(ms).small().monospace().color(text_muted(ui)));
                     });
                     row.col(|ui| {
                         cell_paint(ui);
@@ -710,7 +758,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                         if !f.tags.is_empty() {
                             info = format!("[{}] {info}", f.tags.join(","));
                         }
-                        ui.label(RichText::new(info).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(info).small().color(text_muted(ui)));
                     });
                 });
             });

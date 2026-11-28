@@ -6,7 +6,7 @@ use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
 use crate::theme::{pill, GREEN, RED, TEXT_MUTED};
-use crate::widgets::{render_response_viewer, BodyView};
+use crate::widgets::{http_code_editor, render_response_viewer, BodyView};
 
 pub struct RepeaterTabState {
     pub tabs: Vec<RepeaterTab>,
@@ -187,13 +187,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     .id_salt("repeater_req_scroll")
                     .auto_shrink([false, false])
                     .show(&mut cols[0], |ui| {
-                        let r = ui.add(
-                            TextEdit::multiline(&mut tab.request_raw)
-                                .font(egui::TextStyle::Monospace)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(34),
-                        );
+                        let r = http_code_editor(ui, &mut tab.request_raw, 34);
                         if r.lost_focus() {
                             save_tab = true;
                         }

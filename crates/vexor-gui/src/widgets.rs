@@ -1,10 +1,13 @@
-//! Reusable Request & Response inspector widgets (Raw, Pretty, Headers, Params, Hex).
+//! Reusable syntax-highlighted, line-numbered Request & Response inspector widgets
+//! and live syntax-highlighted HTTP editor for Repeater / Intercept.
 
-use egui::{RichText, ScrollArea, TextEdit, Ui};
+use egui::{Color32, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui};
 use vexor_core::codec::{hexdump, parse_query, pretty_json};
 use vexor_core::model::{HttpRequest, HttpResponse};
 
-use crate::theme::{status_color, TEXT_MUTED};
+use crate::icons::{inline_icon, Icon};
+use crate::syntax::{highlight_http, SyntaxColors};
+use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BodyView {
@@ -22,6 +25,100 @@ pub enum InspectorAction {
     SendToComparerRight(String),
 }
 
+/// Editable multiline HTTP code editor with live Burp/Caido syntax highlighting.
+pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Response {
+    let dark = is_dark(ui);
+    let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
+        let job = highlight_http(string, dark, wrap_width);
+        ui.fonts(|f| f.layout_job(job))
+    };
+    ui.add(
+        TextEdit::multiline(text)
+            .font(egui::TextStyle::Monospace)
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .desired_rows(rows)
+            .layouter(&mut layouter),
+    )
+}
+
+/// Read-only, line-numbered, syntax-highlighted HTTP viewer.
+fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
+    let dark = is_dark(ui);
+    let mut display = if raw_text.len() > 256 * 1024 {
+        let mut s = raw_text[..256 * 1024].to_string();
+        s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
+        s
+    } else {
+        raw_text.to_string()
+    };
+
+    let line_count = display.lines().count().max(1);
+    let gutter_text: String = (1..=line_count).map(|n| format!("{n:>4}\n")).collect();
+
+    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let code_bg = ui.visuals().extreme_bg_color;
+    let gutter_bg = if dark {
+        Color32::from_rgb(13, 16, 24)
+    } else {
+        Color32::from_rgb(241, 244, 249)
+    };
+    let gutter_fg = text_muted(ui);
+
+    egui::Frame::none()
+        .fill(code_bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(egui::Margin::same(0.0))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                // Line number gutter
+                egui::Frame::none()
+                    .fill(gutter_bg)
+                    .inner_margin(egui::Margin::symmetric(6.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(gutter_text.trim_end()).monospace().size(12.5).color(gutter_fg));
+                    });
+
+                // Syntax-highlighted selectable code pane
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
+                            let job = highlight_http(string, dark, wrap_width);
+                            ui.fonts(|f| f.layout_job(job))
+                        };
+                        ui.add(
+                            TextEdit::multiline(&mut display)
+                                .font(egui::TextStyle::Monospace)
+                                .frame(false)
+                                .desired_width(f32::INFINITY)
+                                .interactive(true)
+                                .layouter(&mut layouter),
+                        );
+                    });
+            });
+        });
+}
+
+fn plain_code_pane(ui: &mut Ui, text: &mut String) {
+    let slice = if text.len() > 256 * 1024 {
+        let mut s = text[..256 * 1024].to_string();
+        s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
+        *text = s;
+        text
+    } else {
+        text
+    };
+    ui.add(
+        TextEdit::multiline(slice)
+            .font(egui::TextStyle::Monospace)
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .interactive(true),
+    );
+}
+
 pub fn render_request_viewer(
     ui: &mut Ui,
     id_salt: &str,
@@ -29,8 +126,13 @@ pub fn render_request_viewer(
     view: &mut BodyView,
 ) -> Option<InspectorAction> {
     let mut act = None;
+    let dark = is_dark(ui);
+    let sc = SyntaxColors::for_theme(dark);
+
     ui.horizontal(|ui| {
+        inline_icon(ui, Icon::ArrowRight, 13.0, method_color_for(&req.method, dark));
         ui.strong("Request");
+        mini_badge(ui, &req.method, method_color_for(&req.method, dark));
         ui.separator();
         ui.selectable_value(view, BodyView::Pretty, "Pretty");
         ui.selectable_value(view, BodyView::Raw, "Raw");
@@ -57,8 +159,8 @@ pub fn render_request_viewer(
         .auto_shrink([false, false])
         .show(ui, |ui| match *view {
             BodyView::Raw => {
-                let mut s = String::from_utf8_lossy(&req.to_raw()).to_string();
-                code_box(ui, &mut s);
+                let s = String::from_utf8_lossy(&req.to_raw()).to_string();
+                highlighted_http_pane(ui, &s);
             }
             BodyView::Pretty => {
                 let decoded = req.decoded_body();
@@ -71,17 +173,23 @@ pub fn render_request_viewer(
                     head.push('\n');
                     head.push_str(&pretty_body);
                 }
-                code_box(ui, &mut head);
+                highlighted_http_pane(ui, &head);
             }
             BodyView::Headers => {
                 egui::Grid::new(format!("req_hdrs_{id_salt}"))
                     .striped(true)
                     .num_columns(2)
-                    .spacing([12.0, 4.0])
+                    .spacing([14.0, 5.0])
                     .show(ui, |ui| {
                         for (k, v) in &req.headers {
-                            ui.label(RichText::new(k).monospace().strong());
-                            ui.label(RichText::new(v).monospace());
+                            let kl = k.to_ascii_lowercase();
+                            let col = if matches!(kl.as_str(), "cookie" | "authorization" | "x-api-key" | "origin") {
+                                sc.header_sec
+                            } else {
+                                sc.header_name
+                            };
+                            ui.label(RichText::new(k).monospace().strong().color(col));
+                            ui.label(RichText::new(v).monospace().color(sc.text));
                             ui.end_row();
                         }
                     });
@@ -99,23 +207,23 @@ pub fn render_request_viewer(
                     vec![]
                 };
                 if qparams.is_empty() && bparams.is_empty() {
-                    ui.label(RichText::new("No query or URL-encoded form parameters.").color(TEXT_MUTED));
+                    ui.label(RichText::new("No query or URL-encoded form parameters.").color(text_muted(ui)));
                 } else {
                     egui::Grid::new(format!("req_params_{id_salt}"))
                         .striped(true)
                         .num_columns(3)
-                        .spacing([12.0, 4.0])
+                        .spacing([14.0, 5.0])
                         .show(ui, |ui| {
                             for (k, v) in qparams {
-                                ui.label(RichText::new("query").color(TEXT_MUTED).small());
-                                ui.label(RichText::new(k).monospace().strong());
-                                ui.label(RichText::new(v).monospace());
+                                mini_badge(ui, "query", sc.param_key);
+                                ui.label(RichText::new(k).monospace().strong().color(sc.param_key));
+                                ui.label(RichText::new(v).monospace().color(sc.param_val));
                                 ui.end_row();
                             }
                             for (k, v) in bparams {
-                                ui.label(RichText::new("body").color(TEXT_MUTED).small());
-                                ui.label(RichText::new(k).monospace().strong());
-                                ui.label(RichText::new(v).monospace());
+                                mini_badge(ui, "body", sc.json_num);
+                                ui.label(RichText::new(k).monospace().strong().color(sc.param_key));
+                                ui.label(RichText::new(v).monospace().color(sc.param_val));
                                 ui.end_row();
                             }
                         });
@@ -123,7 +231,7 @@ pub fn render_request_viewer(
             }
             BodyView::Hex => {
                 let mut h = hexdump(&req.to_raw(), 32 * 1024);
-                code_box(ui, &mut h);
+                plain_code_pane(ui, &mut h);
             }
         });
     act
@@ -136,11 +244,14 @@ pub fn render_response_viewer(
     view: &mut BodyView,
 ) -> Option<InspectorAction> {
     let mut act = None;
+    let dark = is_dark(ui);
+    let sc = SyntaxColors::for_theme(dark);
+
     ui.horizontal(|ui| {
         ui.strong("Response");
         if let Some(r) = resp {
-            crate::theme::pill(ui, &format!("{} {}", r.status, r.reason), status_color(Some(r.status)));
-            ui.label(RichText::new(format!("{} B", r.body.len())).color(TEXT_MUTED).small());
+            pill(ui, &format!("{} {}", r.status, r.reason), status_color_for(Some(r.status), dark));
+            ui.label(RichText::new(format!("{} B", r.body.len())).color(text_muted(ui)).small());
         }
         ui.separator();
         ui.selectable_value(view, BodyView::Pretty, "Pretty");
@@ -168,7 +279,7 @@ pub fn render_response_viewer(
     ui.separator();
 
     let Some(r) = resp else {
-        ui.label(RichText::new("Awaiting response...").color(TEXT_MUTED));
+        ui.label(RichText::new("Awaiting response...").color(text_muted(ui)));
         return None;
     };
 
@@ -177,8 +288,8 @@ pub fn render_response_viewer(
         .auto_shrink([false, false])
         .show(ui, |ui| match *view {
             BodyView::Raw => {
-                let mut s = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-                code_box(ui, &mut s);
+                let s = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
+                highlighted_http_pane(ui, &s);
             }
             BodyView::Pretty => {
                 let decoded = r.decoded_body();
@@ -191,43 +302,31 @@ pub fn render_response_viewer(
                     text.push('\n');
                     text.push_str(&pretty_body);
                 }
-                code_box(ui, &mut text);
+                highlighted_http_pane(ui, &text);
             }
             BodyView::Headers | BodyView::Params => {
                 egui::Grid::new(format!("resp_hdrs_{id_salt}"))
                     .striped(true)
                     .num_columns(2)
-                    .spacing([12.0, 4.0])
+                    .spacing([14.0, 5.0])
                     .show(ui, |ui| {
                         for (k, v) in &r.headers {
-                            ui.label(RichText::new(k).monospace().strong());
-                            ui.label(RichText::new(v).monospace());
+                            let kl = k.to_ascii_lowercase();
+                            let col = if matches!(kl.as_str(), "set-cookie" | "access-control-allow-origin" | "content-security-policy") {
+                                sc.header_sec
+                            } else {
+                                sc.header_name
+                            };
+                            ui.label(RichText::new(k).monospace().strong().color(col));
+                            ui.label(RichText::new(v).monospace().color(sc.text));
                             ui.end_row();
                         }
                     });
             }
             BodyView::Hex => {
                 let mut h = hexdump(&r.decoded_body(), 32 * 1024);
-                code_box(ui, &mut h);
+                plain_code_pane(ui, &mut h);
             }
         });
     act
-}
-
-fn code_box(ui: &mut Ui, text: &mut String) {
-    let slice = if text.len() > 256 * 1024 {
-        let mut s = text[..256 * 1024].to_string();
-        s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
-        *text = s;
-        text
-    } else {
-        text
-    };
-    ui.add(
-        TextEdit::multiline(slice)
-            .font(egui::TextStyle::Monospace)
-            .code_editor()
-            .desired_width(f32::INFINITY)
-            .interactive(true),
-    );
 }

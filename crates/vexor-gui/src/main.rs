@@ -1,6 +1,8 @@
 //! Vexor Desktop App entry point (macOS, Linux, Windows).
 
 mod app;
+mod icons;
+mod syntax;
 mod tabs;
 mod theme;
 mod widgets;
@@ -39,6 +41,7 @@ fn main() -> Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title(format!("Vexor — [{}]", engine.paths().project))
+        .with_icon(icons::window_icon())
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 640.0]);
 

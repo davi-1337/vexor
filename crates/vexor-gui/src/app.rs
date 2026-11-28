@@ -10,6 +10,7 @@ use vexor_core::events::{Event, Frame, ProxyStatus};
 use vexor_core::model::FlowId;
 use vexor_core::VexorEngine;
 
+use crate::icons::{draw_logo, icon_nav_tab, inline_icon, Icon};
 use crate::tabs::{
     browsers::BrowsersTabState,
     intruder::IntruderTabState,
@@ -17,7 +18,7 @@ use crate::tabs::{
     repeater::RepeaterTabState,
     tools::ToolsState,
 };
-use crate::theme::{accent, text_muted, ThemePreset, ThemeSettings, ACCENT_CYAN, AMBER, GREEN, RED};
+use crate::theme::{accent, is_dark, text_muted, ThemePreset, ThemeSettings, ACCENT_CYAN, AMBER, GREEN, PURPLE, RED};
 use crate::widgets::InspectorAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,25 +345,20 @@ impl eframe::App for VexorApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let accent_color = accent(ui);
-                    egui::Frame::none()
-                        .fill(egui::Color32::from_rgba_unmultiplied(accent_color.r(), accent_color.g(), accent_color.b(), 24))
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            egui::Color32::from_rgba_unmultiplied(accent_color.r(), accent_color.g(), accent_color.b(), 120),
-                        ))
-                        .rounding(egui::Rounding::same(7.0))
-                        .inner_margin(egui::Margin::symmetric(9.0, 3.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("◆ VEXOR").color(accent_color).strong().size(16.0));
-                        });
-                    ui.label(RichText::new("AI-NATIVE PROXY").small().strong().color(text_muted(ui)));
+                    draw_logo(ui, 26.0).on_hover_text("Vexor — AI-Native Intercepting Web Proxy");
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new("VEXOR").color(accent_color).strong().size(15.0));
+                        ui.label(RichText::new("WEB PROXY").size(9.0).strong().color(text_muted(ui)));
+                    });
                     ui.separator();
 
+                    inline_icon(ui, Icon::Project, 14.0, accent_color);
                     ui.label(RichText::new("PROJECT").small().strong().color(text_muted(ui)));
                     let mut selected_project = None;
                     egui::ComboBox::from_id_salt("active_project")
                         .selected_text(RichText::new(self.engine.project_name()).strong())
-                        .width(180.0)
+                        .width(170.0)
                         .show_ui(ui, |ui| {
                             for project in &self.projects {
                                 let active = project.name == self.engine.project_name();
@@ -380,11 +376,11 @@ impl eframe::App for VexorApp {
 
                     let create_response = ui.add(
                         egui::TextEdit::singleline(&mut self.new_project)
-                            .hint_text("new project")
+                            .hint_text("new project...")
                             .desired_width(115.0),
                     );
                     let create_enter = create_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("＋ Create").clicked() || create_enter {
+                    if ui.button("+ New").clicked() || create_enter {
                         let name = self.new_project.trim().to_string();
                         if !name.is_empty() {
                             self.switch_project(name);
@@ -394,13 +390,13 @@ impl eframe::App for VexorApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.proxy_status.running {
-                            if ui.button("Stop Proxy").clicked() {
+                            if ui.button("Stop").clicked() {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move { eng.stop_proxy().await });
                             }
                             crate::theme::pill(ui, &format!("● {}", self.proxy_status.listen), GREEN);
                         } else {
-                            if ui.button(RichText::new("Start Proxy").color(GREEN)).clicked() {
+                            if ui.button(RichText::new("Start Proxy").color(GREEN).strong()).clicked() {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move {
                                     if let Err(e) = eng.start_proxy().await {
@@ -408,19 +404,37 @@ impl eframe::App for VexorApp {
                                     }
                                 });
                             }
-                            crate::theme::pill(ui, "○ Proxy stopped", RED);
+                            crate::theme::pill(ui, "○ Proxy offline", RED);
                         }
 
                         ui.separator();
-                        if self.theme_settings.preset == ThemePreset::Custom && ui.small_button("Customize").clicked() {
+
+                        // Quick Light <-> Dark icon toggle
+                        let dark_now = is_dark(ui);
+                        let (t_rect, t_resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                        if t_resp.hovered() {
+                            ui.painter().rect_filled(t_rect, egui::Rounding::same(6.0), ui.visuals().widgets.hovered.bg_fill);
+                        }
+                        crate::icons::paint_icon(
+                            ui.painter(),
+                            t_rect.shrink(5.0),
+                            if dark_now { Icon::Sun } else { Icon::Moon },
+                            if dark_now { AMBER } else { accent_color },
+                        );
+                        if t_resp.on_hover_text("Toggle Light / Dark theme").clicked() {
+                            self.theme_settings.preset = if dark_now { ThemePreset::Light } else { ThemePreset::Dark };
+                            self.apply_theme(ctx);
+                        }
+
+                        if self.theme_settings.preset == ThemePreset::Custom && ui.small_button("Colors").clicked() {
                             self.theme_editor_open = true;
                         }
                         let mut selected_theme = None;
                         egui::ComboBox::from_id_salt("theme_preset")
                             .selected_text(self.theme_settings.preset.label())
-                            .width(82.0)
+                            .width(86.0)
                             .show_ui(ui, |ui| {
-                                for preset in [ThemePreset::Light, ThemePreset::Dark, ThemePreset::Custom] {
+                                for preset in [ThemePreset::Light, ThemePreset::Dark, ThemePreset::Midnight, ThemePreset::Custom] {
                                     if ui.selectable_value(&mut self.theme_settings.preset, preset, preset.label()).changed() {
                                         selected_theme = Some(preset);
                                     }
@@ -441,46 +455,47 @@ impl eframe::App for VexorApp {
                     let browsers_cnt = self.browsers_state.browsers.len();
                     let findings_cnt = self.tools.findings.len();
                     let repeater_cnt = self.repeater_state.tabs.len();
-                    let proxy_label = if intercept_pending > 0 { format!("Proxy · {intercept_pending}") } else { "Proxy".into() };
-                    let repeater_label = if repeater_cnt > 0 { format!("Repeater · {repeater_cnt}") } else { "Repeater".into() };
-                    let browsers_label = if browsers_cnt > 0 { format!("Browsers · {browsers_cnt}") } else { "Browsers".into() };
-                    let findings_label = if findings_cnt > 0 { format!("Findings · {findings_cnt}") } else { "Findings".into() };
 
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Proxy, proxy_label, "HTTP history, Intercept, Site Map · Ctrl/Cmd+1") {
+                    let p_badge = (intercept_pending > 0).then(|| intercept_pending.to_string());
+                    let r_badge = (repeater_cnt > 0).then(|| repeater_cnt.to_string());
+                    let b_badge = (browsers_cnt > 0).then(|| browsers_cnt.to_string());
+                    let f_badge = (findings_cnt > 0).then(|| findings_cnt.to_string());
+
+                    if icon_nav_tab(ui, self.tab == MainTab::Proxy, Icon::Proxy, "Proxy", p_badge.as_deref().map(|s| (s, AMBER)), "HTTP history, Intercept, Site Map · Ctrl/Cmd+1") {
                         self.tab = MainTab::Proxy;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Repeater, repeater_label, "Persistent raw HTTP requests · Ctrl/Cmd+2") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Repeater, Icon::Repeater, "Repeater", r_badge.as_deref().map(|s| (s, PURPLE)), "Persistent raw HTTP requests · Ctrl/Cmd+2") {
                         self.tab = MainTab::Repeater;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Intruder, "Intruder", "Parameterized batch testing · Ctrl/Cmd+3") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Intruder, Icon::Intruder, "Intruder", None, "Parameterized batch testing · Ctrl/Cmd+3") {
                         self.tab = MainTab::Intruder;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Browsers, browsers_label, "Shared human + AI browsers · Ctrl/Cmd+4") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Browsers, Icon::Browsers, "Browsers", b_badge.as_deref().map(|s| (s, ACCENT_CYAN)), "Shared human + AI browsers · Ctrl/Cmd+4") {
                         self.tab = MainTab::Browsers;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Findings, findings_label, "AI-authored security reports · Ctrl/Cmd+5") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Findings, Icon::Findings, "Findings", f_badge.as_deref().map(|s| (s, RED)), "AI-authored security reports · Ctrl/Cmd+5") {
                         self.tab = MainTab::Findings;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Decoder, "Decoder", "Decode and transform payloads · Ctrl/Cmd+6") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Decoder, Icon::Decoder, "Decoder", None, "Decode and transform payloads · Ctrl/Cmd+6") {
                         self.tab = MainTab::Decoder;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Comparer, "Comparer", "Compare payloads and responses · Ctrl/Cmd+7") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Comparer, Icon::Comparer, "Comparer", None, "Compare payloads and responses · Ctrl/Cmd+7") {
                         self.tab = MainTab::Comparer;
                     }
-                    if crate::theme::nav_tab(ui, self.tab == MainTab::Settings, "Settings", "Scope, proxy, browser defaults, logs · Ctrl/Cmd+8") {
+                    if icon_nav_tab(ui, self.tab == MainTab::Settings, Icon::Settings, "Settings", None, "Scope, proxy, browser defaults, logs · Ctrl/Cmd+8") {
                         self.tab = MainTab::Settings;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if browsers_cnt > 0 {
-                            crate::theme::pill(ui, &format!("{browsers_cnt} shared browser(s)"), ACCENT_CYAN);
+                            crate::theme::pill(ui, &format!("{browsers_cnt} browser(s)"), ACCENT_CYAN);
                         }
                         let settings = self.engine.settings();
                         let intercept_on = settings.intercept_requests || settings.intercept_responses;
                         let btn_text = if intercept_on {
-                            if intercept_pending > 0 { format!("Intercept ON · {intercept_pending}") } else { "Intercept ON".into() }
+                            if intercept_pending > 0 { format!("⏸ Intercept ON · {intercept_pending}") } else { "⏸ Intercept ON".into() }
                         } else {
-                            "Intercept OFF".into()
+                            "▶ Forwarding".into()
                         };
                         let normal_text = ui.visuals().text_color();
                         let btn = egui::Button::new(

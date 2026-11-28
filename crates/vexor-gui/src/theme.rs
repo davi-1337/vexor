@@ -1,4 +1,5 @@
-//! Burp/Caido-inspired light, dark, and custom visual themes.
+//! Burp/Caido-inspired Light (default), Dark, Midnight, and Custom visual themes,
+//! plus high-contrast badges for HTTP methods, status codes, MIME types, and sources.
 
 use std::path::Path;
 
@@ -6,19 +7,20 @@ use egui::{Color32, Context, FontFamily, FontId, Rounding, Stroke, Style, TextSt
 use serde::{Deserialize, Serialize};
 use vexor_core::model::Severity;
 
-pub const BG_DARK: Color32 = Color32::from_rgb(13, 15, 20);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
-pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-pub const RED: Color32 = Color32::from_rgb(239, 68, 68);
-pub const PURPLE: Color32 = Color32::from_rgb(168, 85, 247);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 152, 173);
+pub const BG_DARK: Color32 = Color32::from_rgb(13, 16, 23);
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(14, 165, 233);
+pub const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
+pub const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
+pub const RED: Color32 = Color32::from_rgb(220, 38, 38);
+pub const PURPLE: Color32 = Color32::from_rgb(147, 51, 234);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 134, 158);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreset {
     Light,
     Dark,
+    Midnight,
     Custom,
 }
 
@@ -27,6 +29,7 @@ impl ThemePreset {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
+            Self::Midnight => "Midnight",
             Self::Custom => "Custom",
         }
     }
@@ -44,10 +47,10 @@ pub struct CustomTheme {
 impl Default for CustomTheme {
     fn default() -> Self {
         Self {
-            accent: [216, 88, 22],
-            background: [246, 248, 252],
-            panel: [255, 255, 255],
-            text: [23, 29, 40],
+            accent: [232, 93, 26],      // Vibrant Burp/Vexor orange
+            background: [245, 247, 251], // Clean bright snow-slate
+            panel: [255, 255, 255],      // Pure crisp white panels
+            text: [20, 26, 38],          // Deep ink
         }
     }
 }
@@ -61,7 +64,10 @@ pub struct ThemeSettings {
 
 impl Default for ThemeSettings {
     fn default() -> Self {
-        Self { preset: ThemePreset::Light, custom: CustomTheme::default() }
+        Self {
+            preset: ThemePreset::Light,
+            custom: CustomTheme::default(),
+        }
     }
 }
 
@@ -92,40 +98,29 @@ pub fn text_muted(ui: &egui::Ui) -> Color32 {
     ui.visuals().weak_text_color()
 }
 
-pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: impl Into<String>, tooltip: &str) -> bool {
-    let accent = accent(ui);
-    let fill = if selected {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
-    } else {
-        Stroke::new(1.0_f32, Color32::TRANSPARENT)
-    };
-    let text = if selected { accent } else { ui.visuals().text_color() };
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(text).strong())
-            .fill(fill)
-            .stroke(stroke)
-            .min_size(egui::vec2(0.0, 28.0)),
-    )
-    .on_hover_text(tooltip)
-    .clicked()
+pub fn is_dark(ui: &egui::Ui) -> bool {
+    ui.visuals().dark_mode
 }
 
 pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
-    let custom = CustomTheme::default();
     let (dark, palette) = match settings.preset {
-        ThemePreset::Light => (false, custom),
+        ThemePreset::Light => (false, CustomTheme::default()),
         ThemePreset::Dark => (
             true,
             CustomTheme {
                 accent: [247, 146, 55],
-                background: [14, 16, 22],
-                panel: [20, 23, 30],
-                text: [232, 236, 245],
+                background: [13, 16, 23],
+                panel: [20, 24, 34],
+                text: [232, 237, 246],
+            },
+        ),
+        ThemePreset::Midnight => (
+            true,
+            CustomTheme {
+                accent: [56, 189, 248],
+                background: [12, 17, 30],
+                panel: [18, 25, 43],
+                text: [226, 236, 250],
             },
         ),
         ThemePreset::Custom => {
@@ -140,11 +135,11 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     let background = rgb(palette.background);
     let panel = rgb(palette.panel);
     let text = rgb(palette.text);
-    let border = if dark { Color32::from_rgb(45, 51, 66) } else { Color32::from_rgb(220, 225, 234) };
-    let code = if dark { Color32::from_rgb(16, 19, 26) } else { Color32::from_rgb(240, 243, 248) };
-    let widget = if dark { Color32::from_rgb(28, 32, 43) } else { Color32::from_rgb(248, 250, 253) };
-    let hovered = if dark { Color32::from_rgb(39, 45, 60) } else { Color32::from_rgb(235, 239, 246) };
-    let striped = if dark { Color32::from_rgb(24, 27, 36) } else { Color32::from_rgb(249, 250, 253) };
+    let border = if dark { Color32::from_rgb(42, 49, 66) } else { Color32::from_rgb(218, 224, 235) };
+    let code = if dark { Color32::from_rgb(16, 20, 29) } else { Color32::from_rgb(250, 251, 254) };
+    let widget = if dark { Color32::from_rgb(27, 32, 44) } else { Color32::from_rgb(248, 250, 253) };
+    let hovered = if dark { Color32::from_rgb(38, 45, 62) } else { Color32::from_rgb(236, 241, 249) };
+    let striped = if dark { Color32::from_rgb(22, 26, 36) } else { Color32::from_rgb(248, 250, 253) };
 
     let mut style: Style = (*ctx.style()).clone();
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
@@ -154,7 +149,11 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     visuals.extreme_bg_color = code;
     visuals.faint_bg_color = striped;
     visuals.hyperlink_color = accent;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55);
+    visuals.selection.bg_fill = if dark {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+    } else {
+        Color32::from_rgb(219, 234, 254) // Crisp Burp-style selection blue
+    };
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
     visuals.widgets.noninteractive.bg_fill = panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
@@ -176,13 +175,13 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(11.0, 5.5);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.menu_margin = egui::Margin::same(6.0);
     style.text_styles.insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Button, FontId::new(12.5, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
-    style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Heading, FontId::new(16.5, FontFamily::Proportional));
     ctx.set_style(style);
 }
 
@@ -194,57 +193,133 @@ pub fn color_picker(ui: &mut egui::Ui, label: &str, value: &mut [u8; 3]) -> bool
     .inner
 }
 
+pub fn method_color_for(method: &str, dark: bool) -> Color32 {
+    if dark {
+        match method {
+            "GET" => Color32::from_rgb(96, 165, 250),
+            "POST" => Color32::from_rgb(74, 222, 128),
+            "PUT" | "PATCH" => Color32::from_rgb(251, 191, 36),
+            "DELETE" => Color32::from_rgb(248, 113, 113),
+            "OPTIONS" | "HEAD" => Color32::from_rgb(192, 132, 252),
+            _ => TEXT_MUTED,
+        }
+    } else {
+        match method {
+            "GET" => Color32::from_rgb(29, 78, 216),
+            "POST" => Color32::from_rgb(21, 128, 61),
+            "PUT" | "PATCH" => Color32::from_rgb(180, 83, 9),
+            "DELETE" => Color32::from_rgb(185, 28, 28),
+            "OPTIONS" | "HEAD" => Color32::from_rgb(126, 34, 206),
+            _ => TEXT_MUTED,
+        }
+    }
+}
+
 pub fn method_color(method: &str) -> Color32 {
-    match method {
-        "GET" => Color32::from_rgb(96, 165, 250),
-        "POST" => GREEN,
-        "PUT" | "PATCH" => AMBER,
-        "DELETE" => RED,
-        "OPTIONS" | "HEAD" => PURPLE,
-        _ => TEXT_MUTED,
+    method_color_for(method, true)
+}
+
+pub fn status_color_for(status: Option<u16>, dark: bool) -> Color32 {
+    if dark {
+        match status {
+            Some(200..=299) => Color32::from_rgb(74, 222, 128),
+            Some(300..=399) => Color32::from_rgb(56, 189, 248),
+            Some(400..=499) => Color32::from_rgb(251, 191, 36),
+            Some(500..=599) => Color32::from_rgb(248, 113, 113),
+            _ => TEXT_MUTED,
+        }
+    } else {
+        match status {
+            Some(200..=299) => Color32::from_rgb(21, 128, 61),
+            Some(300..=399) => Color32::from_rgb(2, 132, 199),
+            Some(400..=499) => Color32::from_rgb(180, 83, 9),
+            Some(500..=599) => Color32::from_rgb(185, 28, 28),
+            _ => TEXT_MUTED,
+        }
     }
 }
 
 pub fn status_color(status: Option<u16>) -> Color32 {
-    match status {
-        Some(200..=299) => GREEN,
-        Some(300..=399) => ACCENT_CYAN,
-        Some(400..=499) => AMBER,
-        Some(500..=599) => RED,
-        Some(_) => TEXT_MUTED,
-        None => TEXT_MUTED,
+    status_color_for(status, true)
+}
+
+pub fn mime_color(mime_kind: &str, dark: bool) -> Color32 {
+    if dark {
+        match mime_kind {
+            "JSON" => Color32::from_rgb(251, 191, 36),
+            "HTML" => Color32::from_rgb(56, 189, 248),
+            "script" => Color32::from_rgb(192, 132, 252),
+            "XML" => Color32::from_rgb(45, 212, 191),
+            "CSS" => Color32::from_rgb(244, 114, 182),
+            _ => TEXT_MUTED,
+        }
+    } else {
+        match mime_kind {
+            "JSON" => Color32::from_rgb(180, 83, 9),
+            "HTML" => Color32::from_rgb(3, 105, 161),
+            "script" => Color32::from_rgb(126, 34, 206),
+            "XML" => Color32::from_rgb(15, 118, 110),
+            "CSS" => Color32::from_rgb(190, 24, 93),
+            _ => TEXT_MUTED,
+        }
+    }
+}
+
+pub fn source_color(source: &str, is_browser: bool, dark: bool) -> Color32 {
+    if is_browser {
+        return if dark { Color32::from_rgb(56, 189, 248) } else { Color32::from_rgb(2, 132, 199) };
+    }
+    match source {
+        "repeater" => if dark { Color32::from_rgb(192, 132, 252) } else { Color32::from_rgb(126, 34, 206) },
+        "intruder" => if dark { Color32::from_rgb(251, 146, 60) } else { Color32::from_rgb(194, 65, 12) },
+        "logger" => if dark { Color32::from_rgb(129, 140, 248) } else { Color32::from_rgb(67, 56, 202) },
+        _ => TEXT_MUTED,
     }
 }
 
 pub fn severity_color(sev: Severity) -> Color32 {
     match sev {
-        Severity::Critical => Color32::from_rgb(244, 63, 94),
+        Severity::Critical => Color32::from_rgb(225, 29, 72),
         Severity::High => RED,
         Severity::Medium => AMBER,
-        Severity::Low => Color32::from_rgb(250, 204, 21),
+        Severity::Low => Color32::from_rgb(202, 138, 4),
         Severity::Info => ACCENT_CYAN,
     }
 }
 
 pub fn highlight_bg(name: Option<&str>) -> Option<Color32> {
     match name? {
-        "red" => Some(Color32::from_rgba_unmultiplied(239, 68, 68, 42)),
-        "orange" => Some(Color32::from_rgba_unmultiplied(245, 130, 32, 42)),
-        "yellow" => Some(Color32::from_rgba_unmultiplied(250, 204, 21, 36)),
-        "green" => Some(Color32::from_rgba_unmultiplied(34, 197, 94, 40)),
-        "blue" => Some(Color32::from_rgba_unmultiplied(56, 189, 248, 40)),
-        "purple" => Some(Color32::from_rgba_unmultiplied(168, 85, 247, 42)),
+        "red" => Some(Color32::from_rgba_unmultiplied(239, 68, 68, 38)),
+        "orange" => Some(Color32::from_rgba_unmultiplied(245, 130, 32, 38)),
+        "yellow" => Some(Color32::from_rgba_unmultiplied(250, 204, 21, 34)),
+        "green" => Some(Color32::from_rgba_unmultiplied(34, 197, 94, 34)),
+        "blue" => Some(Color32::from_rgba_unmultiplied(56, 189, 248, 34)),
+        "purple" => Some(Color32::from_rgba_unmultiplied(168, 85, 247, 36)),
         _ => None,
     }
 }
 
 pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let alpha_bg = if ui.visuals().dark_mode { 36 } else { 26 };
+    let alpha_stroke = if ui.visuals().dark_mode { 130 } else { 110 };
     egui::Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 140)))
-        .rounding(Rounding::same(4.0))
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_bg))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_stroke)))
+        .rounding(Rounding::same(5.0))
         .inner_margin(egui::Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(color).size(11.5).strong());
+        });
+}
+
+/// Compact table pill for HTTP methods, status codes, MIME types, and sources.
+pub fn mini_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let alpha_bg = if ui.visuals().dark_mode { 34 } else { 24 };
+    egui::Frame::none()
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha_bg))
+        .rounding(Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(color).size(11.0).monospace().strong());
         });
 }

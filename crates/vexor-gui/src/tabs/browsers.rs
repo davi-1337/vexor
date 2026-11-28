@@ -3,6 +3,7 @@
 //! input, traffic inspection, and JS/DOM tooling.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use egui::{Color32, Context, Key, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit};
 use vexor_core::browser::{BrowserInfo, DetectedBrowser, LaunchBrowserOptions, MouseKind};
@@ -33,6 +34,12 @@ pub struct BrowsersTabState {
     pub show_drawer: bool,
     profile_root: PathBuf,
     refresh_profiles: bool,
+    // Viewport pointer / click-streak state
+    pressed_mask: i32,
+    last_device_pos: Option<(f32, f32)>,
+    last_click_at: Option<Instant>,
+    last_click_pos: Option<(f32, f32)>,
+    click_streak: i32,
 }
 
 impl BrowsersTabState {
@@ -59,6 +66,11 @@ impl BrowsersTabState {
             show_drawer: true,
             profile_root: engine.paths().browsers_dir(),
             refresh_profiles: false,
+            pressed_mask: 0,
+            last_device_pos: None,
+            last_click_at: None,
+            last_click_pos: None,
+            click_streak: 0,
         }
     }
 
@@ -479,31 +491,56 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 );
             });
 
-        // Interactive Screencast Canvas
-        let avail = ui.available_size();
+        // Interactive Screencast Canvas (pixel-accurate aspect-ratio mapping)
+        let avail_rect = ui.available_rect_before_wrap();
         if let Some(tex) = app.browser_textures.get(&browser.id) {
             let dw = tex.device_width.max(1.0);
             let dh = tex.device_height.max(1.0);
-            let scale = (avail.x / dw).min(avail.y / dh).max(0.05);
+            let scale = (avail_rect.width() / dw).min(avail_rect.height() / dh).max(0.05);
             let draw_size = egui::vec2(dw * scale, dh * scale);
+            let img_rect = Rect::from_center_size(avail_rect.center(), draw_size);
 
-            ui.centered_and_justified(|ui| {
-                let (rect, resp) = ui.allocate_exact_size(draw_size, Sense::click_and_drag());
-                ui.painter().rect_filled(rect, 2.0, BG_DARK);
-                ui.painter().image(
-                    tex.handle.id(),
-                    rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    2.0,
-                    Stroke::new(1.5_f32, if resp.has_focus() { crate::theme::accent(ui) } else { ui.visuals().widgets.noninteractive.bg_stroke.color }),
-                );
+            // Reserve space and interact on the exact image rectangle (no centered_and_justified stretching!)
+            ui.allocate_rect(avail_rect, Sense::hover());
+            let resp = ui.interact(
+                img_rect,
+                ui.id().with(("browser_canvas", &browser.id)),
+                Sense::click_and_drag(),
+            );
 
-                handle_human_canvas_input(&app.engine, &browser.id, ui, rect, &resp, dw, dh);
-            });
+            ui.painter().rect_filled(avail_rect, 2.0, BG_DARK);
+            ui.painter().image(
+                tex.handle.id(),
+                img_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().rect_stroke(
+                img_rect,
+                2.0,
+                Stroke::new(
+                    1.5_f32,
+                    if resp.has_focus() {
+                        crate::theme::accent(ui)
+                    } else {
+                        ui.visuals().widgets.noninteractive.bg_stroke.color
+                    },
+                ),
+            );
+
+            let eng = app.engine.clone();
+            let rt = app.rt.clone();
+            handle_human_canvas_input(
+                &eng,
+                &rt,
+                &browser.id,
+                &mut app.browsers_state,
+                ui,
+                img_rect,
+                &resp,
+                dw,
+                dh,
+            );
         } else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new("Waiting for initial CDP screencast frame...").color(TEXT_MUTED));
@@ -512,9 +549,12 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_human_canvas_input(
     engine: &VexorEngine,
+    rt: &tokio::runtime::Runtime,
     browser_id: &str,
+    state: &mut BrowsersTabState,
     ui: &mut egui::Ui,
     rect: Rect,
     resp: &egui::Response,
@@ -524,30 +564,148 @@ fn handle_human_canvas_input(
     let to_device = |p: Pos2| -> (f32, f32) {
         let nx = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
         let ny = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-        (nx * dw, ny * dh)
+        ((nx * dw).round(), (ny * dh).round())
     };
 
-    if resp.clicked() || resp.drag_started() {
-        resp.request_focus();
-    }
+    let cdp_mods = ui.input(|i| {
+        let m = i.modifiers;
+        let mut bits = 0;
+        if m.alt {
+            bits |= 1;
+        }
+        if m.ctrl {
+            bits |= 2;
+        }
+        if m.mac_cmd {
+            bits |= 4;
+        }
+        if m.shift {
+            bits |= 8;
+        }
+        bits
+    });
 
-    if let Some(pos) = resp.hover_pos() {
-        let (x, y) = to_device(pos);
-        if ui.input(|i| i.pointer.delta().length_sq() > 0.0) {
-            let _ = engine.browser_mouse(browser_id, MouseKind::Move, x, y, "none", 0, 0.0, 0.0);
-        }
-        for (btn, name) in [(PointerButton::Primary, "left"), (PointerButton::Secondary, "right")] {
-            if ui.input(|i| i.pointer.button_pressed(btn)) {
-                resp.request_focus();
-                let _ = engine.browser_mouse(browser_id, MouseKind::Down, x, y, name, 1, 0.0, 0.0);
+    let pointer_pos = ui.input(|i| i.pointer.latest_pos());
+    let in_rect = pointer_pos.map(|p| rect.contains(p)).unwrap_or(false);
+    let dragging_or_hover = in_rect || state.pressed_mask != 0 || resp.dragged();
+
+    if dragging_or_hover {
+        if let Some(pos) = pointer_pos {
+            let (x, y) = to_device(pos);
+
+            // Track live pointer movement (including drag-to-select with buttons bitmask!)
+            if state.last_device_pos != Some((x, y)) {
+                state.last_device_pos = Some((x, y));
+                let active_btn = if (state.pressed_mask & 1) != 0 {
+                    "left"
+                } else if (state.pressed_mask & 2) != 0 {
+                    "right"
+                } else if (state.pressed_mask & 4) != 0 {
+                    "middle"
+                } else {
+                    "none"
+                };
+                let _ = engine.browser_mouse(
+                    browser_id,
+                    MouseKind::Move,
+                    x,
+                    y,
+                    active_btn,
+                    state.pressed_mask,
+                    0,
+                    0.0,
+                    0.0,
+                    cdp_mods,
+                );
             }
-            if ui.input(|i| i.pointer.button_released(btn)) {
-                let _ = engine.browser_mouse(browser_id, MouseKind::Up, x, y, name, 1, 0.0, 0.0);
+
+            // Mouse button press & release
+            for (btn, name, bit) in [
+                (PointerButton::Primary, "left", 1),
+                (PointerButton::Secondary, "right", 2),
+                (PointerButton::Middle, "middle", 4),
+            ] {
+                if in_rect && ui.input(|i| i.pointer.button_pressed(btn)) {
+                    resp.request_focus();
+                    let _ = engine.browser_bring_to_front(browser_id);
+
+                    // Compute single / double / triple click count
+                    let now = Instant::now();
+                    let is_streak = state
+                        .last_click_at
+                        .map(|t| now.duration_since(t).as_millis() < 420)
+                        .unwrap_or(false)
+                        && state
+                            .last_click_pos
+                            .map(|(lx, ly)| (lx - x).hypot(ly - y) < 8.0)
+                            .unwrap_or(false);
+                    state.click_streak = if is_streak { (state.click_streak % 3) + 1 } else { 1 };
+                    state.last_click_at = Some(now);
+                    state.last_click_pos = Some((x, y));
+                    state.pressed_mask |= bit;
+
+                    // Sync hover position right before press so hit-test is exact
+                    let _ = engine.browser_mouse(
+                        browser_id,
+                        MouseKind::Move,
+                        x,
+                        y,
+                        "none",
+                        state.pressed_mask & !bit,
+                        0,
+                        0.0,
+                        0.0,
+                        cdp_mods,
+                    );
+                    let _ = engine.browser_mouse(
+                        browser_id,
+                        MouseKind::Down,
+                        x,
+                        y,
+                        name,
+                        state.pressed_mask,
+                        state.click_streak,
+                        0.0,
+                        0.0,
+                        cdp_mods,
+                    );
+                }
+
+                if (state.pressed_mask & bit) != 0 && ui.input(|i| i.pointer.button_released(btn)) {
+                    state.pressed_mask &= !bit;
+                    let _ = engine.browser_mouse(
+                        browser_id,
+                        MouseKind::Up,
+                        x,
+                        y,
+                        name,
+                        state.pressed_mask,
+                        state.click_streak.max(1),
+                        0.0,
+                        0.0,
+                        cdp_mods,
+                    );
+                }
             }
-        }
-        let scroll = ui.input(|i| i.raw_scroll_delta);
-        if scroll.length_sq() > 0.0 {
-            let _ = engine.browser_mouse(browser_id, MouseKind::Wheel, x, y, "none", 0, -scroll.x, -scroll.y);
+
+            // Smooth trackpad & mouse wheel scrolling
+            if in_rect {
+                let scroll = ui.input(|i| i.smooth_scroll_delta);
+                if scroll.length_sq() > 0.01 {
+                    let _ = engine.browser_mouse(
+                        browser_id,
+                        MouseKind::Wheel,
+                        x,
+                        y,
+                        "none",
+                        state.pressed_mask,
+                        0,
+                        -scroll.x * 2.0,
+                        -scroll.y * 2.0,
+                        cdp_mods,
+                    );
+                }
+            }
         }
     }
 
@@ -558,7 +716,48 @@ fn handle_human_canvas_input(
                 egui::Event::Text(text) => {
                     let _ = engine.browser_key(browser_id, "char", "", "", Some(&text), 0);
                 }
+                egui::Event::Paste(text) => {
+                    let _ = engine.browser_key(browser_id, "char", "", "", Some(&text), 0);
+                }
+                egui::Event::Copy => {
+                    let bid = browser_id.to_string();
+                    let browsers = engine.browsers.clone();
+                    if let Ok(val) = rt.block_on(async move {
+                        browsers.eval(&bid, "window.getSelection ? window.getSelection().toString() : ''").await
+                    }) {
+                        if let Some(sel) = val.as_str().filter(|s| !s.is_empty()) {
+                            ui.ctx().copy_text(sel.to_string());
+                        }
+                    }
+                }
+                egui::Event::Cut => {
+                    let bid = browser_id.to_string();
+                    let browsers = engine.browsers.clone();
+                    if let Ok(val) = rt.block_on(async move {
+                        browsers.eval(&bid, "window.getSelection ? window.getSelection().toString() : ''").await
+                    }) {
+                        if let Some(sel) = val.as_str().filter(|s| !s.is_empty()) {
+                            ui.ctx().copy_text(sel.to_string());
+                        }
+                    }
+                    let _ = engine.browser_key(browser_id, "keyDown", "Backspace", "Backspace", None, 0);
+                    let _ = engine.browser_key(browser_id, "keyUp", "Backspace", "Backspace", None, 0);
+                }
                 egui::Event::Key { key, pressed, modifiers, .. } => {
+                    if pressed && modifiers.command {
+                        match key {
+                            Key::A => {
+                                let _ = engine.browser_edit_command(browser_id, "selectAll");
+                                continue;
+                            }
+                            Key::Z => {
+                                let cmd = if modifiers.shift { "redo" } else { "undo" };
+                                let _ = engine.browser_edit_command(browser_id, cmd);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(cdp_key) = map_egui_key(key) {
                         let kind = if pressed { "keyDown" } else { "keyUp" };
                         let mut mods = 0;

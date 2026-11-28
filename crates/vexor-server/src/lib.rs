@@ -742,12 +742,16 @@ struct MouseReq {
     y: f32,
     #[serde(default = "default_btn")]
     button: String,
+    #[serde(default)]
+    buttons: i32,
     #[serde(default = "default_clicks")]
     click_count: i32,
     #[serde(default)]
     delta_x: f32,
     #[serde(default)]
     delta_y: f32,
+    #[serde(default)]
+    modifiers: i32,
 }
 fn default_btn() -> String {
     "left".into()
@@ -757,8 +761,18 @@ fn default_clicks() -> i32 {
 }
 
 async fn browser_mouse(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<MouseReq>) -> ApiResult<Value> {
-    s.engine
-        .browser_mouse(&id, b.kind, b.x, b.y, &b.button, b.click_count, b.delta_x, b.delta_y)?;
+    s.engine.browser_mouse(
+        &id,
+        b.kind,
+        b.x,
+        b.y,
+        &b.button,
+        b.buttons,
+        b.click_count,
+        b.delta_x,
+        b.delta_y,
+        b.modifiers,
+    )?;
     Ok(Json(json!({ "ok": true })))
 }
 

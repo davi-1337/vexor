@@ -572,6 +572,7 @@ impl BrowserManager {
         };
         let _ = cdp.call("Page.enable", json!({}), Some(&sid)).await;
         let _ = cdp.call("Runtime.enable", json!({}), Some(&sid)).await;
+        let _ = cdp.call("Page.bringToFront", json!({}), Some(&sid)).await;
         let _ = cdp
             .call(
                 "Emulation.setDeviceMetricsOverride",
@@ -814,9 +815,11 @@ impl BrowserManager {
         x: f32,
         y: f32,
         button: &str,
+        buttons: i32,
         click_count: i32,
         delta_x: f32,
         delta_y: f32,
+        modifiers: i32,
     ) -> Result<()> {
         let (cdp, sid) = self.session_for(id)?;
         let cdp_type = match kind {
@@ -830,13 +833,22 @@ impl BrowserManager {
             "x": x,
             "y": y,
             "button": button,
+            "buttons": buttons,
             "clickCount": click_count,
+            "modifiers": modifiers,
+            "pointerType": "mouse",
         });
         if matches!(kind, MouseKind::Wheel) {
             params["deltaX"] = json!(delta_x);
             params["deltaY"] = json!(delta_y);
         }
         cdp.send("Input.dispatchMouseEvent", params, Some(&sid));
+        Ok(())
+    }
+
+    pub fn bring_to_front(&self, id: &str) -> Result<()> {
+        let (cdp, sid) = self.session_for(id)?;
+        cdp.send("Page.bringToFront", json!({}), Some(&sid));
         Ok(())
     }
 
@@ -862,6 +874,20 @@ impl BrowserManager {
             params["text"] = json!(t);
         }
         cdp.send("Input.dispatchKeyEvent", params, Some(&sid));
+        Ok(())
+    }
+
+    pub fn dispatch_edit_command(&self, id: &str, command: &str) -> Result<()> {
+        let (cdp, sid) = self.session_for(id)?;
+        cdp.send(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "commands": [command],
+            }),
+            Some(&sid),
+        );
+        cdp.send("Input.dispatchKeyEvent", json!({ "type": "keyUp" }), Some(&sid));
         Ok(())
     }
 

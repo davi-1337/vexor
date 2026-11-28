@@ -1050,11 +1050,22 @@ impl VexorEngine {
         x: f32,
         y: f32,
         button: &str,
+        buttons: i32,
         click_count: i32,
         delta_x: f32,
         delta_y: f32,
+        modifiers: i32,
     ) -> Result<()> {
-        self.browsers.dispatch_mouse(id, kind, x, y, button, click_count, delta_x, delta_y)
+        self.browsers
+            .dispatch_mouse(id, kind, x, y, button, buttons, click_count, delta_x, delta_y, modifiers)
+    }
+
+    pub fn browser_bring_to_front(&self, id: &str) -> Result<()> {
+        self.browsers.bring_to_front(id)
+    }
+
+    pub fn browser_edit_command(&self, id: &str, command: &str) -> Result<()> {
+        self.browsers.dispatch_edit_command(id, command)
     }
 
     pub fn browser_key(&self, id: &str, kind: &str, key: &str, code: &str, text: Option<&str>, modifiers: i32) -> Result<()> {

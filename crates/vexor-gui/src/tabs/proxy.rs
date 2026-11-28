@@ -46,13 +46,13 @@ const HISTORY_COLUMNS: [HistoryColumn; 11] = [
     HistoryColumn { sort: FlowSort::Source, default_desc: false },
     HistoryColumn { sort: FlowSort::Method, default_desc: false },
     HistoryColumn { sort: FlowSort::Host, default_desc: false },
-    HistoryColumn { sort: FlowSort::Path, default_desc: false },
     HistoryColumn { sort: FlowSort::Status, default_desc: true },
     HistoryColumn { sort: FlowSort::RequestLength, default_desc: true },
     HistoryColumn { sort: FlowSort::Length, default_desc: true },
     HistoryColumn { sort: FlowSort::Mime, default_desc: false },
     HistoryColumn { sort: FlowSort::Time, default_desc: true },
     HistoryColumn { sort: FlowSort::Title, default_desc: false },
+    HistoryColumn { sort: FlowSort::Path, default_desc: false },
 ];
 
 pub struct ProxyTabState {
@@ -655,13 +655,13 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             .column(Column::initial(52.0).at_least(40.0)) // Browser/Src
             .column(Column::initial(58.0).at_least(45.0)) // Method
             .column(Column::initial(150.0).at_least(80.0)) // Host
-            .column(Column::remainder().at_least(120.0)) // Path
             .column(Column::initial(50.0).at_least(42.0)) // Status
             .column(Column::initial(60.0).at_least(46.0)) // Req Content-Length
             .column(Column::initial(64.0).at_least(48.0)) // Resp Content-Length
             .column(Column::initial(58.0).at_least(40.0)) // MIME
             .column(Column::initial(60.0).at_least(44.0)) // Time
-            .column(Column::initial(110.0).at_least(60.0)); // Title / Tags
+            .column(Column::initial(110.0).at_least(60.0)) // Title / Tags
+            .column(Column::remainder().at_least(120.0)); // Path
         if app.proxy_state.scroll_to_selected {
             if let Some(row) = selected_row {
                 table = table.scroll_to_row(row, Some(egui::Align::Center));
@@ -753,6 +753,63 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                     });
                     row.col(|ui| {
                         cell_paint(ui);
+                        if let Some(code) = f.status {
+                            mini_badge(ui, &code.to_string(), status_color_for(Some(code), dark));
+                        } else {
+                            ui.label(RichText::new("…").color(text_muted(ui)).monospace());
+                        }
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let suspicious = f.req_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
+                            || f.req_transfer_encoding.is_some();
+                        let value = f.req_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
+                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
+                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
+                            "Request Content-Length: {}\nRequest body: {} B\nTransfer-Encoding: {}\nHTTP version: {}\nScheme: {}",
+                            f.req_content_length.as_deref().unwrap_or("(missing)"),
+                            f.req_len,
+                            f.req_transfer_encoding.as_deref().unwrap_or("(none)"),
+                            f.http_version,
+                            f.scheme,
+                        ));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let suspicious = f.resp_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
+                            || f.resp_transfer_encoding.is_some();
+                        let value = f.resp_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
+                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
+                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
+                            "Response Content-Length: {}\nResponse body: {} B\nTransfer-Encoding: {}\nContent-Encoding: {}\nMIME: {}",
+                            f.resp_content_length.as_deref().unwrap_or("(missing)"),
+                            f.resp_len.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                            f.resp_transfer_encoding.as_deref().unwrap_or("(none)"),
+                            f.resp_content_encoding.as_deref().unwrap_or("(none)"),
+                            f.mime.as_deref().unwrap_or("(unknown)"),
+                        ));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        if !f.mime_kind.is_empty() {
+                            mini_badge(ui, &f.mime_kind, mime_color(&f.mime_kind, dark));
+                        }
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let ms = f.duration_ms.map(|d| format!("{d:.0}ms")).unwrap_or_else(|| "-".into());
+                        ui.label(RichText::new(ms).small().monospace().color(text_muted(ui)));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let mut info = f.title.clone().unwrap_or_default();
+                        if !f.tags.is_empty() {
+                            info = format!("[{}] {info}", f.tags.join(","));
+                        }
+                        ui.label(RichText::new(info).small().color(text_muted(ui)));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
                         let mut job = egui::text::LayoutJob::default();
                         let font = egui::FontId::monospace(12.2);
                         let path_col = ui.visuals().text_color();
@@ -809,63 +866,6 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                                 ui.close_menu();
                             }
                         });
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        if let Some(code) = f.status {
-                            mini_badge(ui, &code.to_string(), status_color_for(Some(code), dark));
-                        } else {
-                            ui.label(RichText::new("…").color(text_muted(ui)).monospace());
-                        }
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        let suspicious = f.req_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
-                            || f.req_transfer_encoding.is_some();
-                        let value = f.req_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
-                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
-                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
-                            "Request Content-Length: {}\nRequest body: {} B\nTransfer-Encoding: {}\nHTTP version: {}\nScheme: {}",
-                            f.req_content_length.as_deref().unwrap_or("(missing)"),
-                            f.req_len,
-                            f.req_transfer_encoding.as_deref().unwrap_or("(none)"),
-                            f.http_version,
-                            f.scheme,
-                        ));
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        let suspicious = f.resp_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
-                            || f.resp_transfer_encoding.is_some();
-                        let value = f.resp_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
-                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
-                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
-                            "Response Content-Length: {}\nResponse body: {} B\nTransfer-Encoding: {}\nContent-Encoding: {}\nMIME: {}",
-                            f.resp_content_length.as_deref().unwrap_or("(missing)"),
-                            f.resp_len.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
-                            f.resp_transfer_encoding.as_deref().unwrap_or("(none)"),
-                            f.resp_content_encoding.as_deref().unwrap_or("(none)"),
-                            f.mime.as_deref().unwrap_or("(unknown)"),
-                        ));
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        if !f.mime_kind.is_empty() {
-                            mini_badge(ui, &f.mime_kind, mime_color(&f.mime_kind, dark));
-                        }
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        let ms = f.duration_ms.map(|d| format!("{d:.0}ms")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(ms).small().monospace().color(text_muted(ui)));
-                    });
-                    row.col(|ui| {
-                        cell_paint(ui);
-                        let mut info = f.title.clone().unwrap_or_default();
-                        if !f.tags.is_empty() {
-                            info = format!("[{}] {info}", f.tags.join(","));
-                        }
-                        ui.label(RichText::new(info).small().color(text_muted(ui)));
                     });
 
                     let row_response = row.response();

@@ -10,6 +10,7 @@ use crate::model::*;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    reports: Mutex<()>,
 }
 
 const SCHEMA: &str = r#"
@@ -44,18 +45,6 @@ CREATE TABLE IF NOT EXISTS ws_messages (
     content BLOB
 );
 CREATE INDEX IF NOT EXISTS ws_flow ON ws_messages(flow_id);
-CREATE TABLE IF NOT EXISTS findings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL NOT NULL,
-    severity TEXT NOT NULL,
-    rule TEXT NOT NULL,
-    title TEXT NOT NULL,
-    host TEXT NOT NULL,
-    path TEXT NOT NULL,
-    flow_id INTEGER,
-    detail TEXT NOT NULL,
-    evidence TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -155,13 +144,13 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Store { conn: Mutex::new(conn), reports: Mutex::new(()) })
     }
 
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Store { conn: Mutex::new(conn), reports: Mutex::new(()) })
     }
 
     pub fn insert_flow(&self, f: &Flow) -> Result<FlowId> {
@@ -291,45 +280,47 @@ impl Store {
         Ok(out)
     }
 
-    pub fn insert_finding(&self, f: &Finding) -> Result<i64> {
-        let c = self.conn.lock();
-        c.execute(
-            "INSERT INTO findings (ts, severity, rule, title, host, path, flow_id, detail, evidence) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![f.ts, f.severity.as_str(), f.rule, f.title, f.host, f.path, f.flow_id, f.detail, f.evidence],
-        )?;
-        Ok(c.last_insert_rowid())
+    pub fn list_findings(&self) -> Result<Vec<Finding>> {
+        Ok(self.kv_get_json::<Vec<Finding>>("reports").unwrap_or_default())
     }
 
-    pub fn list_findings(&self) -> Result<Vec<Finding>> {
-        let c = self.conn.lock();
-        let mut stmt = c.prepare(
-            "SELECT id, ts, severity, rule, title, host, path, flow_id, detail, evidence FROM findings ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Finding {
-                id: row.get(0)?,
-                ts: row.get(1)?,
-                severity: Severity::parse(&row.get::<_, String>(2)?),
-                rule: row.get(3)?,
-                title: row.get(4)?,
-                host: row.get(5)?,
-                path: row.get(6)?,
-                flow_id: row.get(7)?,
-                detail: row.get(8)?,
-                evidence: row.get(9)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    pub fn save_findings(&self, findings: &[Finding]) -> Result<()> {
+        self.kv_set_json("reports", &findings)
+    }
+
+    pub fn insert_finding(&self, f: &Finding) -> Result<i64> {
+        let _write = self.reports.lock();
+        let mut list = self.list_findings()?;
+        let next_id = list.iter().map(|x| x.id).max().unwrap_or(0) + 1;
+        let mut item = f.clone();
+        item.id = next_id;
+        list.push(item);
+        self.save_findings(&list)?;
+        Ok(next_id)
+    }
+
+    pub fn update_finding(&self, f: &Finding) -> Result<bool> {
+        let _write = self.reports.lock();
+        let mut list = self.list_findings()?;
+        if let Some(slot) = list.iter_mut().find(|x| x.id == f.id) {
+            *slot = f.clone();
+            self.save_findings(&list)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn delete_finding(&self, id: i64) -> Result<()> {
-        self.conn.lock().execute("DELETE FROM findings WHERE id = ?1", params![id])?;
-        Ok(())
+        let _write = self.reports.lock();
+        let mut list = self.list_findings()?;
+        list.retain(|x| x.id != id);
+        self.save_findings(&list)
     }
 
     pub fn clear_findings(&self) -> Result<()> {
-        self.conn.lock().execute("DELETE FROM findings", [])?;
-        Ok(())
+        let _write = self.reports.lock();
+        self.save_findings(&[])
     }
 
     pub fn kv_get(&self, key: &str) -> Result<Option<String>> {

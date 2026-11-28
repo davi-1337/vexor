@@ -5,7 +5,7 @@ use vexor_core::repeater::RepeaterTab;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, ACCENT, GREEN, RED, TEXT_MUTED};
+use crate::theme::{pill, GREEN, RED, TEXT_MUTED};
 use crate::widgets::{render_response_viewer, BodyView};
 
 pub struct RepeaterTabState {
@@ -47,7 +47,7 @@ impl RepeaterTabState {
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     // Sub-header with Repeater tabs
     egui::TopBottomPanel::top("repeater_tabs_bar")
-        .frame(egui::Frame::none().fill(crate::theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
+        .frame(egui::Frame::none().fill(ctx.style().visuals.window_fill).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let mut close_id = None;
@@ -91,7 +91,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 let send_shortcut = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
                 let send_btn = ui.add_enabled(
                     !app.repeater_state.sending,
-                    egui::Button::new(RichText::new("▶ Send").color(egui::Color32::BLACK).strong()).fill(ACCENT),
+                    egui::Button::new(RichText::new("▶ Send").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
                 );
                 if send_btn.clicked() || send_shortcut {
                     trigger_send = true;

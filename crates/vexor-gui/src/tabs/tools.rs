@@ -1,15 +1,71 @@
-//! Decoder, Comparer, Passive Findings, and Settings & Scope tabs.
+//! Decoder, Comparer, Findings, and Settings & Scope tabs.
 
 use egui::{Color32, Context, RichText, ScrollArea, TextEdit};
 use egui_extras::{Column, TableBuilder};
 use vexor_core::codec::{smart_decode, Transform};
 use vexor_core::comparer::{diff_lines, DiffKind, DiffSummary};
 use vexor_core::config::Settings;
-use vexor_core::model::{Finding, Severity};
+use vexor_core::model::{Finding, FlowId, FlowSummary, Severity};
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, severity_color, ACCENT, GREEN, RED, TEXT_MUTED};
+use crate::theme::{pill, severity_color, GREEN, RED, TEXT_MUTED};
+
+#[derive(Clone)]
+struct FindingEditor {
+    id: Option<i64>,
+    severity: Severity,
+    title: String,
+    host: String,
+    path: String,
+    summary: String,
+    steps_to_reproduce: String,
+    impact: String,
+    flow_ids: Vec<FlowId>,
+    flow_to_add: Option<FlowId>,
+    flow_choices: Vec<FlowSummary>,
+}
+
+impl FindingEditor {
+    fn draft(engine: &VexorEngine) -> Self {
+        Self {
+            id: None,
+            severity: Severity::Medium,
+            title: String::new(),
+            host: String::new(),
+            path: String::new(),
+            summary: String::new(),
+            steps_to_reproduce: String::new(),
+            impact: String::new(),
+            flow_ids: Vec::new(),
+            flow_to_add: None,
+            flow_choices: recent_flows(engine),
+        }
+    }
+
+    fn existing(engine: &VexorEngine, finding: &Finding) -> Self {
+        Self {
+            id: Some(finding.id),
+            severity: finding.severity,
+            title: finding.title.clone(),
+            host: finding.host.clone(),
+            path: finding.path.clone(),
+            summary: finding.summary.clone(),
+            steps_to_reproduce: finding.steps_to_reproduce.clone(),
+            impact: finding.impact.clone(),
+            flow_ids: finding.flow_ids.clone(),
+            flow_to_add: None,
+            flow_choices: recent_flows(engine),
+        }
+    }
+}
+
+fn recent_flows(engine: &VexorEngine) -> Vec<FlowSummary> {
+    engine
+        .query_flows("", 1000, 0, false)
+        .map(|(flows, _)| flows)
+        .unwrap_or_default()
+}
 
 pub struct ToolsState {
     // Decoder
@@ -25,6 +81,8 @@ pub struct ToolsState {
     pub findings: Vec<Finding>,
     pub selected_finding: Option<usize>,
     pub findings_min_sev: Option<Severity>,
+    pub findings_filter: String,
+    finding_editor: Option<FindingEditor>,
     // Settings & Scope
     pub settings_buf: Settings,
     pub scope_include_text: String,
@@ -47,6 +105,8 @@ impl ToolsState {
             findings,
             selected_finding: None,
             findings_min_sev: None,
+            findings_filter: String::new(),
+            finding_editor: None,
             scope_include_text: s.scope.include.join("\n"),
             scope_exclude_text: s.scope.exclude.join("\n"),
             ignore_hosts_text: s.ignore_hosts.join("\n"),
@@ -63,7 +123,13 @@ impl ToolsState {
     }
 
     pub fn refresh_findings(&mut self, engine: &VexorEngine) {
+        let selected_id = self
+            .selected_finding
+            .and_then(|idx| self.findings.get(idx))
+            .map(|finding| finding.id);
         self.findings = engine.findings().unwrap_or_default();
+        self.selected_finding = selected_id
+            .and_then(|id| self.findings.iter().position(|finding| finding.id == id));
     }
 
     pub fn run_decoder(&mut self) {
@@ -104,7 +170,7 @@ pub fn show_decoder(app: &mut VexorApp, ctx: &Context) {
 
         ui.horizontal(|ui| {
             if !app.tools.decoder_steps.is_empty() {
-                pill(ui, &app.tools.decoder_steps, ACCENT);
+                pill(ui, &app.tools.decoder_steps, crate::theme::accent(ui));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Copy Output").clicked() {
@@ -150,7 +216,7 @@ pub fn show_comparer(app: &mut VexorApp, ctx: &Context) {
         ui.horizontal(|ui| {
             ui.strong("Response / Payload Comparer");
             if ui
-                .add(egui::Button::new(RichText::new("Compare").color(Color32::BLACK).strong()).fill(ACCENT))
+                .add(egui::Button::new(RichText::new("Compare").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
                 .clicked()
             {
                 app.tools.recompute_diff();
@@ -216,61 +282,318 @@ pub fn show_comparer(app: &mut VexorApp, ctx: &Context) {
 }
 
 pub fn show_findings(app: &mut VexorApp, ctx: &Context) {
-    if let Some(idx) = app.tools.selected_finding {
-        if let Some(f) = app.tools.findings.get(idx).cloned() {
-            egui::TopBottomPanel::bottom("finding_detail_panel")
-                .resizable(true)
-                .default_height(210.0)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        pill(ui, f.severity.as_str().to_uppercase().as_str(), severity_color(f.severity));
-                        ui.strong(&f.title);
-                        ui.label(RichText::new(format!("[{}]", f.rule)).monospace().color(TEXT_MUTED));
-                        if let Some(fid) = f.flow_id {
-                            if ui.button(format!("Jump to Flow #{fid}")).clicked() {
-                                app.jump_to_flow(fid);
+    let selected = app
+        .tools
+        .selected_finding
+        .and_then(|idx| app.tools.findings.get(idx))
+        .cloned();
+
+    if app.tools.finding_editor.is_some() || selected.is_some() {
+        let mut save = false;
+        let mut cancel = false;
+        let mut delete_id = None;
+        let mut edit_finding = None;
+        let mut jump_flow = None;
+        let mut repeater_flow = None;
+
+        egui::TopBottomPanel::bottom("finding_detail_panel")
+            .resizable(true)
+            .default_height(390.0)
+            .show(ctx, |ui| {
+                ScrollArea::vertical().id_salt("finding_report_scroll").show(ui, |ui| {
+                    if let Some(editor) = app.tools.finding_editor.as_mut() {
+                        ui.horizontal(|ui| {
+                            ui.heading(if editor.id.is_some() { "Edit Report" } else { "New Report" });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Cancel").clicked() {
+                                    cancel = true;
+                                }
+                                if ui
+                                    .add(egui::Button::new(RichText::new("Save Report").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
+                                    .clicked()
+                                {
+                                    save = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+
+                        egui::Grid::new("finding_editor_metadata").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                            ui.label("Title:");
+                            ui.add(
+                                TextEdit::singleline(&mut editor.title)
+                                    .hint_text("Short, specific vulnerability title")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.end_row();
+
+                            ui.label("Severity:");
+                            egui::ComboBox::from_id_salt("finding_editor_severity")
+                                .selected_text(editor.severity.as_str())
+                                .show_ui(ui, |ui| {
+                                    for severity in [
+                                        Severity::Info,
+                                        Severity::Low,
+                                        Severity::Medium,
+                                        Severity::High,
+                                        Severity::Critical,
+                                    ] {
+                                        ui.selectable_value(&mut editor.severity, severity, severity.as_str());
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Host:");
+                            ui.add(TextEdit::singleline(&mut editor.host).hint_text("example.com").desired_width(f32::INFINITY));
+                            ui.end_row();
+
+                            ui.label("Path:");
+                            ui.add(TextEdit::singleline(&mut editor.path).hint_text("/vulnerable/endpoint").desired_width(f32::INFINITY));
+                            ui.end_row();
+                        });
+
+                        ui.add_space(8.0);
+                        ui.strong("Summary");
+                        ui.add(
+                            TextEdit::multiline(&mut editor.summary)
+                                .hint_text("What is vulnerable, and why?")
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4),
+                        );
+                        ui.strong("Steps to Reproduce");
+                        ui.add(
+                            TextEdit::multiline(&mut editor.steps_to_reproduce)
+                                .hint_text("1. Send the request…\n2. Observe…")
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(7),
+                        );
+                        ui.strong("Impact");
+                        ui.add(
+                            TextEdit::multiline(&mut editor.impact)
+                                .hint_text("Concrete security impact for an attacker")
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4),
+                        );
+
+                        ui.add_space(8.0);
+                        ui.strong("Reproduction Flows");
+                        ui.label(RichText::new("Attach every captured request needed to verify the report.").small().color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("finding_flow_picker")
+                                .selected_text(match editor.flow_to_add {
+                                    Some(id) => format!("Flow #{id}"),
+                                    None => "Select a captured flow…".into(),
+                                })
+                                .show_ui(ui, |ui| {
+                                    for flow in &editor.flow_choices {
+                                        ui.selectable_value(
+                                            &mut editor.flow_to_add,
+                                            Some(flow.id),
+                                            format!("#{} {} {}{}", flow.id, flow.method, flow.host, flow.path),
+                                        );
+                                    }
+                                });
+                            if ui.add_enabled(editor.flow_to_add.is_some(), egui::Button::new("Add Flow")).clicked() {
+                                if let Some(id) = editor.flow_to_add.take() {
+                                    if !editor.flow_ids.contains(&id) {
+                                        editor.flow_ids.push(id);
+                                    }
+                                }
                             }
+                            if editor.flow_choices.is_empty() {
+                                ui.label(RichText::new("No captured flows available.").color(TEXT_MUTED));
+                            }
+                        });
+
+                        let mut remove_flow = None;
+                        for (position, flow_id) in editor.flow_ids.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Flow #{flow_id}")).monospace());
+                                if ui.small_button("Jump").clicked() {
+                                    jump_flow = Some(*flow_id);
+                                }
+                                if ui.small_button("Send to Repeater").clicked() {
+                                    repeater_flow = Some(*flow_id);
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    remove_flow = Some(position);
+                                }
+                            });
                         }
-                    });
-                    ui.separator();
-                    ui.label(&f.detail);
-                    ui.add_space(4.0);
-                    ui.strong("Evidence:");
-                    let mut ev = f.evidence.clone();
-                    ui.add(
-                        TextEdit::multiline(&mut ev)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(4),
-                    );
+                        if let Some(position) = remove_flow {
+                            editor.flow_ids.remove(position);
+                        }
+                    } else if let Some(finding) = selected.as_ref() {
+                        ui.horizontal(|ui| {
+                            pill(ui, finding.severity.as_str().to_uppercase().as_str(), severity_color(finding.severity));
+                            ui.heading(&finding.title);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(RichText::new("Delete").color(RED)).clicked() {
+                                    delete_id = Some(finding.id);
+                                }
+                                if ui.button("Edit Report").clicked() {
+                                    edit_finding = Some(finding.clone());
+                                }
+                                if ui.button("Copy Report").clicked() {
+                                    ui.output_mut(|output| output.copied_text = finding.to_markdown());
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(format!("{}  {}", finding.host, finding.path))
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.separator();
+
+                        ui.strong("Summary");
+                        ui.label(if finding.summary.trim().is_empty() { "Not provided." } else { &finding.summary });
+                        ui.add_space(6.0);
+                        ui.strong("Steps to Reproduce");
+                        ui.label(if finding.steps_to_reproduce.trim().is_empty() {
+                            "Not provided."
+                        } else {
+                            &finding.steps_to_reproduce
+                        });
+                        ui.add_space(6.0);
+                        ui.strong("Impact");
+                        ui.label(if finding.impact.trim().is_empty() { "Not provided." } else { &finding.impact });
+
+                        ui.add_space(8.0);
+                        ui.strong("Reproduction Flows");
+                        if finding.flow_ids.is_empty() {
+                            ui.label(RichText::new("No reproduction flows attached.").color(TEXT_MUTED));
+                        }
+                        for flow_id in &finding.flow_ids {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Flow #{flow_id}")).monospace());
+                                if ui.button(format!("Jump to Flow #{flow_id}")).clicked() {
+                                    jump_flow = Some(*flow_id);
+                                }
+                                if ui.button("Send to Repeater").clicked() {
+                                    repeater_flow = Some(*flow_id);
+                                }
+                            });
+                        }
+                    }
                 });
+            });
+
+        if let Some(finding) = edit_finding {
+            app.tools.finding_editor = Some(FindingEditor::existing(&app.engine, &finding));
+        }
+        if save {
+            if let Some(editor) = app.tools.finding_editor.clone() {
+                if editor.title.trim().is_empty() {
+                    app.toast = Some("A report title is required.".into());
+                } else {
+                    let result = match editor.id {
+                        Some(id) => app.engine.update_finding(
+                            id,
+                            editor.severity,
+                            editor.title,
+                            editor.host,
+                            editor.path,
+                            editor.summary,
+                            editor.steps_to_reproduce,
+                            editor.impact,
+                            editor.flow_ids,
+                        ),
+                        None => app.engine.add_finding(
+                            editor.severity,
+                            editor.title,
+                            editor.host,
+                            editor.path,
+                            editor.summary,
+                            editor.steps_to_reproduce,
+                            editor.impact,
+                            editor.flow_ids,
+                        ),
+                    };
+                    match result {
+                        Ok(finding) => {
+                            let id = finding.id;
+                            app.tools.refresh_findings(&app.engine);
+                            app.tools.selected_finding = app.tools.findings.iter().position(|finding| finding.id == id);
+                            app.tools.finding_editor = None;
+                            app.toast = Some("Report saved.".into());
+                        }
+                        Err(error) => app.toast = Some(format!("Failed to save report: {error}")),
+                    }
+                }
+            }
+        }
+        if cancel {
+            app.tools.finding_editor = None;
+        }
+        if let Some(id) = delete_id {
+            match app.engine.delete_finding(id) {
+                Ok(()) => {
+                    app.tools.refresh_findings(&app.engine);
+                    app.tools.selected_finding = None;
+                    app.tools.finding_editor = None;
+                    app.toast = Some("Report deleted.".into());
+                }
+                Err(error) => app.toast = Some(format!("Failed to delete report: {error}")),
+            }
+        }
+        if let Some(flow_id) = jump_flow {
+            app.jump_to_flow(flow_id);
+        }
+        if let Some(flow_id) = repeater_flow {
+            app.send_flow_to_repeater(flow_id);
         }
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            ui.heading("Passive Security Scanner Findings");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Security Reports");
             ui.separator();
-            ui.selectable_value(&mut app.tools.findings_min_sev, None, "All");
-            for sev in [Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
-                ui.selectable_value(&mut app.tools.findings_min_sev, Some(sev), format!(">= {}", sev.as_str()));
+            ui.selectable_value(&mut app.tools.findings_min_sev, None, "All severities");
+            for severity in [Severity::Low, Severity::Medium, Severity::High, Severity::Critical] {
+                ui.selectable_value(
+                    &mut app.tools.findings_min_sev,
+                    Some(severity),
+                    format!("≥ {}", severity.as_str()),
+                );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Clear Findings").clicked() {
-                    let _ = app.engine.clear_findings();
-                    app.tools.refresh_findings(&app.engine);
+                if ui.button("New Report").clicked() {
+                    app.tools.finding_editor = Some(FindingEditor::draft(&app.engine));
                     app.tools.selected_finding = None;
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.label("Filter:");
+            ui.add(
+                TextEdit::singleline(&mut app.tools.findings_filter)
+                    .hint_text("Title, host, path, or report text…")
+                    .desired_width(320.0),
+            );
+        });
         ui.separator();
 
+        let query = app.tools.findings_filter.trim().to_lowercase();
         let filtered: Vec<(usize, &Finding)> = app
             .tools
             .findings
             .iter()
             .enumerate()
-            .filter(|(_, f)| app.tools.findings_min_sev.map(|m| f.severity >= m).unwrap_or(true))
+            .filter(|(_, finding)| {
+                app.tools.findings_min_sev.map(|minimum| finding.severity >= minimum).unwrap_or(true)
+                    && (query.is_empty()
+                        || [
+                            &finding.title,
+                            &finding.host,
+                            &finding.path,
+                            &finding.summary,
+                            &finding.steps_to_reproduce,
+                            &finding.impact,
+                        ]
+                        .iter()
+                        .any(|text| text.to_lowercase().contains(&query)))
+            })
             .collect();
 
         let mut select_idx = app.tools.selected_finding;
@@ -282,38 +605,39 @@ pub fn show_findings(app: &mut VexorApp, ctx: &Context) {
             .column(Column::initial(180.0))
             .column(Column::remainder())
             .column(Column::initial(70.0))
-            .header(22.0, |mut h| {
-                for c in ["Severity", "Title", "Host", "Path", "Flow"] {
-                    h.col(|ui| {
-                        ui.strong(c);
+            .header(22.0, |mut header| {
+                for column in ["Severity", "Title", "Host", "Path", "Flows"] {
+                    header.col(|ui| {
+                        ui.strong(column);
                     });
                 }
             })
             .body(|body| {
                 body.rows(24.0, filtered.len(), |mut row| {
-                    let (orig_idx, f) = filtered[row.index()];
-                    row.set_selected(select_idx == Some(orig_idx));
+                    let (original_index, finding) = filtered[row.index()];
+                    row.set_selected(select_idx == Some(original_index));
                     row.col(|ui| {
-                        pill(ui, &f.severity.as_str().to_uppercase(), severity_color(f.severity));
+                        pill(ui, &finding.severity.as_str().to_uppercase(), severity_color(finding.severity));
                     });
                     row.col(|ui| {
-                        if ui.selectable_label(select_idx == Some(orig_idx), &f.title).clicked() {
-                            select_idx = Some(orig_idx);
+                        if ui.selectable_label(select_idx == Some(original_index), &finding.title).clicked() {
+                            select_idx = Some(original_index);
                         }
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&f.host).monospace());
+                        ui.label(RichText::new(&finding.host).monospace());
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&f.path).monospace().color(TEXT_MUTED));
+                        ui.label(RichText::new(&finding.path).monospace().color(TEXT_MUTED));
                     });
                     row.col(|ui| {
-                        if let Some(fid) = f.flow_id {
-                            ui.label(RichText::new(format!("#{fid}")).monospace());
-                        }
+                        ui.label(finding.flow_ids.len().to_string());
                     });
                 });
             });
+        if select_idx != app.tools.selected_finding {
+            app.tools.finding_editor = None;
+        }
         app.tools.selected_finding = select_idx;
     });
 }
@@ -352,7 +676,6 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY),
                 );
-                cols[0].checkbox(&mut app.tools.settings_buf.scanner_enabled, "Enable Passive Security Scanner");
 
                 // Right: Proxy, TLS CA & Browser Defaults
                 cols[1].heading("Proxy & Browser Settings");
@@ -401,7 +724,7 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
                 );
 
                 cols[1].add_space(8.0);
-                let ca_path = app.engine.paths.ca_cert().display().to_string();
+                let ca_path = app.engine.paths().ca_cert().display().to_string();
                 cols[1].horizontal(|ui| {
                     ui.strong("mitmproxy CA Cert:");
                     ui.label(RichText::new(&ca_path).monospace().small());
@@ -413,7 +736,7 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
 
             ui.add_space(10.0);
             if ui
-                .add(egui::Button::new(RichText::new("💾 Save Settings & Push to Proxy").color(Color32::BLACK).strong()).fill(ACCENT))
+                .add(egui::Button::new(RichText::new("💾 Save Settings & Push to Proxy").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
                 .clicked()
             {
                 let mut s = app.tools.settings_buf.clone();
@@ -450,7 +773,7 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
             let logs = app.engine.logs();
             for entry in logs.iter().rev().take(40) {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("[{}]", entry.source)).monospace().color(ACCENT));
+                    ui.label(RichText::new(format!("[{}]", entry.source)).monospace().color(crate::theme::accent(ui)));
                     ui.label(RichText::new(&entry.msg).monospace().small());
                 });
             }

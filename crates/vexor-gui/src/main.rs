@@ -18,14 +18,14 @@ fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let project = std::env::args().nth(1).unwrap_or_else(|| "default".into());
+    let project = std::env::args().nth(1);
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?,
     );
 
-    let paths = Paths::new(None, &project);
+    let paths = Paths::resolve(None, project.as_deref());
     let engine = VexorEngine::open(paths)?;
 
     let (api_handle, startup_err) = rt.block_on(async {
@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     });
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title(format!("Vexor — [{}]", engine.paths.project))
+        .with_title(format!("Vexor — [{}]", engine.paths().project))
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 640.0]);
 
@@ -55,9 +55,10 @@ fn main() -> Result<()> {
         "Vexor",
         native_options,
         Box::new(move |cc| {
-            theme::apply_theme(&cc.egui_ctx);
+            let app = app::VexorApp::new(engine, rt, startup_err);
+            theme::apply_theme(&cc.egui_ctx, &app.theme_settings);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            Ok(Box::new(app::VexorApp::new(engine, rt, startup_err)))
+            Ok(Box::new(app))
         }),
     );
 

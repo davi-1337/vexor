@@ -22,13 +22,13 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-use vexor_core::browser::{ControlMode, LaunchBrowserOptions, MouseKind};
+use vexor_core::browser::{LaunchBrowserOptions, MouseKind};
 use vexor_core::codec::Transform;
 use vexor_core::config::{MatchReplaceRule, Scope, Settings};
 use vexor_core::http_raw::{SendOptions, Target};
 use vexor_core::intercept::{InterceptAction, InterceptResolution};
 use vexor_core::intruder::IntruderConfig;
-use vexor_core::model::{FlowId, HttpRequest, HttpResponse};
+use vexor_core::model::{FlowId, HttpRequest, HttpResponse, Severity};
 use vexor_core::VexorEngine;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,21 +90,25 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
     let local: SocketAddr = listener.local_addr()?;
     let token = uuid::Uuid::new_v4().to_string();
 
+    let paths = engine.paths();
     let info = ApiInfo {
         addr: local.to_string(),
         token: token.clone(),
         pid: std::process::id(),
-        project: engine.paths.project.clone(),
-        ca_cert: engine.paths.ca_cert().display().to_string(),
+        project: paths.project.clone(),
+        ca_cert: paths.ca_cert().display().to_string(),
     };
 
-    engine.paths.ensure()?;
-    let api_file = engine.paths.api_file();
+    paths.ensure()?;
+    let api_file = paths.api_file();
     std::fs::write(&api_file, serde_json::to_string_pretty(&info)?)?;
 
     let state = AppState { engine, token };
     let protected = Router::new()
         .route("/api/v1/status", get(get_status))
+        .route("/api/v1/projects", get(list_projects))
+        .route("/api/v1/projects/switch", post(switch_project))
+        .route("/api/v1/projects/:name", delete(delete_project))
         .route("/api/v1/proxy/start", post(proxy_start))
         .route("/api/v1/proxy/stop", post(proxy_stop))
         .route("/api/v1/flows", get(list_flows))
@@ -121,17 +125,19 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/repeater/tabs", post(create_repeater_tab))
         .route("/api/v1/repeater/tabs/:id", delete(delete_repeater_tab))
         .route("/api/v1/repeater/send", post(send_repeater))
+        .route("/api/v1/http/send", post(send_ad_hoc_http))
+        .route("/api/v1/findings", get(list_findings).post(create_finding))
+        .route("/api/v1/findings/clear", post(clear_findings))
+        .route("/api/v1/findings/:id", put(update_finding).delete(delete_finding))
         .route("/api/v1/intruder/jobs", get(list_intruder))
         .route("/api/v1/intruder/start", post(start_intruder))
         .route("/api/v1/intruder/jobs/:id", get(get_intruder_job))
         .route("/api/v1/intruder/jobs/:id/cancel", post(cancel_intruder_job))
-        .route("/api/v1/findings", get(list_findings))
-        .route("/api/v1/findings/clear", post(clear_findings))
         .route("/api/v1/browsers", get(list_browsers))
+        .route("/api/v1/browsers/detected", get(list_detected_browsers))
         .route("/api/v1/browsers/launch", post(launch_browser))
         .route("/api/v1/browsers/:id/stop", post(stop_browser))
         .route("/api/v1/browsers/:id/data_dir", post(change_browser_data_dir))
-        .route("/api/v1/browsers/:id/control", post(set_browser_control))
         .route("/api/v1/browsers/:id/navigate", post(browser_navigate))
         .route("/api/v1/browsers/:id/reload", post(browser_reload))
         .route("/api/v1/browsers/:id/back", post(browser_back))
@@ -215,20 +221,45 @@ async fn health() -> Json<Value> {
 
 async fn get_status(State(s): State<AppState>) -> ApiResult<Value> {
     let settings = s.engine.settings();
+    let paths = s.engine.paths();
     let (_, total_flows) = s.engine.query_flows("", 0, 0, false)?;
-    let findings = s.engine.findings()?.len();
     Ok(Json(json!({
-        "project": s.engine.paths.project,
-        "project_dir": s.engine.paths.project_dir,
-        "ca_cert": s.engine.paths.ca_cert(),
+        "home": paths.home,
+        "project": paths.project,
+        "project_dir": paths.project_dir,
+        "ca_cert": paths.ca_cert(),
         "proxy": s.engine.proxy_status(),
         "intercept_requests": settings.intercept_requests,
         "intercept_responses": settings.intercept_responses,
         "intercept_pending": s.engine.intercept.len(),
         "browsers": s.engine.browsers.list(),
         "total_flows": total_flows,
-        "findings_count": findings,
     })))
+}
+
+async fn list_projects(State(s): State<AppState>) -> ApiResult<Value> {
+    let paths = s.engine.paths();
+    Ok(Json(json!({
+        "active": paths.project,
+        "home": paths.home,
+        "projects_root": paths.projects_root(),
+        "projects": s.engine.list_projects(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SwitchProjectReq {
+    name: String,
+}
+
+async fn switch_project(State(s): State<AppState>, Json(b): Json<SwitchProjectReq>) -> ApiResult<Value> {
+    let info = s.engine.switch_project(&b.name).await?;
+    Ok(Json(json!({ "project": info })))
+}
+
+async fn delete_project(State(s): State<AppState>, Path(name): Path<String>) -> ApiResult<Value> {
+    s.engine.delete_project(&name)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn proxy_start(State(s): State<AppState>) -> ApiResult<Value> {
@@ -396,11 +427,22 @@ async fn list_repeater(State(s): State<AppState>) -> ApiResult<Value> {
 struct CreateRepeaterTab {
     name: Option<String>,
     from_flow: Option<FlowId>,
+    target: Option<Target>,
+    raw_request: Option<String>,
+    options: Option<SendOptions>,
 }
 
 async fn create_repeater_tab(State(s): State<AppState>, Json(b): Json<CreateRepeaterTab>) -> ApiResult<Value> {
     let tab = if let Some(fid) = b.from_flow {
-        s.engine.repeater_from_flow(fid)?
+        let mut t = s.engine.repeater_from_flow(fid)?;
+        if let Some(n) = b.name.filter(|x| !x.trim().is_empty()) {
+            t.name = n;
+            let _ = s.engine.repeater_update_tab(t.clone());
+        }
+        t
+    } else if let (Some(target), Some(raw_request)) = (b.target, b.raw_request) {
+        let name = b.name.unwrap_or_else(|| format!("Tab {}", target.host));
+        s.engine.repeater_create_custom_tab(name, target, raw_request, b.options)
     } else {
         s.engine.repeater_new_tab(b.name)
     };
@@ -432,6 +474,86 @@ async fn send_repeater(State(s): State<AppState>, Json(b): Json<RepeaterSendReq>
     })))
 }
 
+#[derive(Deserialize)]
+struct AdHocSendReq {
+    target: Target,
+    raw_request: String,
+    #[serde(default)]
+    options: SendOptions,
+}
+
+async fn send_ad_hoc_http(State(s): State<AppState>, Json(b): Json<AdHocSendReq>) -> ApiResult<Value> {
+    let entry = s.engine.send_ad_hoc(b.target, b.raw_request, b.options).await;
+    Ok(Json(json!({
+        "entry": entry,
+        "resp_raw": entry.response.as_ref().map(|r| String::from_utf8_lossy(&r.to_raw_decoded()).to_string()),
+    })))
+}
+
+async fn list_findings(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({ "findings": s.engine.findings()? })))
+}
+
+#[derive(Deserialize)]
+struct CreateFindingReq {
+    severity: Severity,
+    title: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    path: String,
+    summary: String,
+    steps_to_reproduce: String,
+    impact: String,
+    #[serde(default)]
+    flow_ids: Vec<FlowId>,
+}
+
+async fn create_finding(State(s): State<AppState>, Json(b): Json<CreateFindingReq>) -> ApiResult<Value> {
+    let f = s.engine.add_finding(
+        b.severity,
+        b.title,
+        b.host,
+        b.path,
+        b.summary,
+        b.steps_to_reproduce,
+        b.impact,
+        b.flow_ids,
+    )?;
+    let markdown = f.to_markdown();
+    Ok(Json(json!({ "finding": f, "markdown": markdown })))
+}
+
+async fn update_finding(
+    State(s): State<AppState>,
+    Path(id): Path<i64>,
+    Json(b): Json<CreateFindingReq>,
+) -> ApiResult<Value> {
+    let f = s.engine.update_finding(
+        id,
+        b.severity,
+        b.title,
+        b.host,
+        b.path,
+        b.summary,
+        b.steps_to_reproduce,
+        b.impact,
+        b.flow_ids,
+    )?;
+    let markdown = f.to_markdown();
+    Ok(Json(json!({ "finding": f, "markdown": markdown })))
+}
+
+async fn delete_finding(State(s): State<AppState>, Path(id): Path<i64>) -> ApiResult<Value> {
+    s.engine.delete_finding(id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn clear_findings(State(s): State<AppState>) -> ApiResult<Value> {
+    s.engine.clear_findings()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 async fn list_intruder(State(s): State<AppState>) -> ApiResult<Value> {
     Ok(Json(json!({ "jobs": s.engine.intruder_jobs() })))
 }
@@ -453,17 +575,18 @@ async fn cancel_intruder_job(State(s): State<AppState>, Path(id): Path<String>) 
     Ok(Json(json!({ "cancelled": s.engine.intruder_cancel(&id) })))
 }
 
-async fn list_findings(State(s): State<AppState>) -> ApiResult<Value> {
-    Ok(Json(json!({ "findings": s.engine.findings()? })))
-}
-
-async fn clear_findings(State(s): State<AppState>) -> ApiResult<Value> {
-    s.engine.clear_findings()?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 async fn list_browsers(State(s): State<AppState>) -> ApiResult<Value> {
-    Ok(Json(json!({ "browsers": s.engine.browsers.list() })))
+    Ok(Json(json!({
+        "browsers": s.engine.browsers.list(),
+        "profiles": s.engine.browser_profiles(),
+    })))
+}
+
+async fn list_detected_browsers(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({
+        "detected": s.engine.detected_browsers(),
+        "profiles": s.engine.browser_profiles(),
+    })))
 }
 
 async fn launch_browser(State(s): State<AppState>, Json(opts): Json<LaunchBrowserOptions>) -> ApiResult<Value> {
@@ -483,16 +606,6 @@ struct DataDirReq {
 
 async fn change_browser_data_dir(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<DataDirReq>) -> ApiResult<Value> {
     let info = s.engine.change_browser_data_dir(&id, b.data_dir).await?;
-    Ok(Json(json!({ "browser": info })))
-}
-
-#[derive(Deserialize)]
-struct ControlReq {
-    control: ControlMode,
-}
-
-async fn set_browser_control(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<ControlReq>) -> ApiResult<Value> {
-    let info = s.engine.set_browser_control(&id, b.control)?;
     Ok(Json(json!({ "browser": info })))
 }
 
@@ -559,16 +672,10 @@ struct ClickReq {
     selector: Option<String>,
     x: Option<f32>,
     y: Option<f32>,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn browser_click(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<ClickReq>) -> ApiResult<Value> {
-    let v = s
-        .engine
-        .browsers
-        .click(&id, b.selector.as_deref(), b.x, b.y, b.force)
-        .await?;
+    let v = s.engine.browsers.click(&id, b.selector.as_deref(), b.x, b.y).await?;
     Ok(Json(v))
 }
 
@@ -580,14 +687,12 @@ struct TypeReq {
     clear: bool,
     #[serde(default)]
     submit: bool,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn browser_type(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<TypeReq>) -> ApiResult<Value> {
     s.engine
         .browsers
-        .type_text(&id, b.selector.as_deref(), &b.text, b.clear, b.submit, b.force)
+        .type_text(&id, b.selector.as_deref(), &b.text, b.clear, b.submit)
         .await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -595,12 +700,10 @@ async fn browser_type(State(s): State<AppState>, Path(id): Path<String>, Json(b)
 #[derive(Deserialize)]
 struct PressReq {
     key: String,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn browser_press(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<PressReq>) -> ApiResult<Value> {
-    s.engine.browsers.press_key(&id, &b.key, b.force).await?;
+    s.engine.browsers.press_key(&id, &b.key).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -610,24 +713,20 @@ struct ScrollReq {
     dx: f32,
     #[serde(default)]
     dy: f32,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn browser_scroll(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<ScrollReq>) -> ApiResult<Value> {
-    s.engine.browsers.scroll(&id, b.dx, b.dy, b.force).await?;
+    s.engine.browsers.scroll(&id, b.dx, b.dy).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
 struct EvalReq {
     expression: String,
-    #[serde(default)]
-    force: bool,
 }
 
 async fn browser_eval(State(s): State<AppState>, Path(id): Path<String>, Json(b): Json<EvalReq>) -> ApiResult<Value> {
-    let v = s.engine.browsers.eval(&id, &b.expression, b.force).await?;
+    let v = s.engine.browsers.eval(&id, &b.expression).await?;
     Ok(Json(json!({ "result": v })))
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "vexor-core"
-description = "Vexor engine: mitmproxy bridge, flow store, repeater, intruder, scanner and browser control"
+description = "Vexor engine: mitmproxy bridge, flow store, repeater, intruder, AI reports and shared browser control"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

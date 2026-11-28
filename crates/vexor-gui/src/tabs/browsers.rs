@@ -1,15 +1,15 @@
-//! Browsers tab: launch headless Chrome profiles with customizable `data_dir`
-//! and guaranteed proxy routing, view live screencasts, switch between Human
-//! and AI control, and interact directly via mouse/keyboard or JS/DOM snapshot.
+//! Browsers tab: launch Chromium-family browsers with project or custom
+//! profiles, guaranteed proxy routing, live screencasts, shared human/AI
+//! input, traffic inspection, and JS/DOM tooling.
 
 use std::path::PathBuf;
 
 use egui::{Color32, Context, Key, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit};
-use vexor_core::browser::{BrowserInfo, ControlMode, LaunchBrowserOptions, MouseKind};
+use vexor_core::browser::{BrowserInfo, DetectedBrowser, LaunchBrowserOptions, MouseKind};
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{method_color, pill, status_color, ACCENT, ACCENT_CYAN, BG_DARK, GREEN, PURPLE, RED, TEXT_MUTED};
+use crate::theme::{method_color, pill, status_color, ACCENT_CYAN, BG_DARK, GREEN, RED, TEXT_MUTED};
 
 pub struct BrowsersTabState {
     pub browsers: Vec<BrowserInfo>,
@@ -18,14 +18,21 @@ pub struct BrowsersTabState {
     pub new_name: String,
     pub new_data_dir: String,
     pub new_url: String,
-    pub new_control: ControlMode,
+    pub new_executable: Option<String>,
+    pub new_profile: Option<String>,
+    pub new_headless: bool,
     pub launching: bool,
+    pub detected_browsers: Vec<DetectedBrowser>,
+    pub browser_profiles: Vec<String>,
     // Active browser controls
     pub address_bar: String,
     pub change_data_dir_buf: String,
+    pub change_profile: Option<String>,
     pub js_expr: String,
     pub console_output: String,
     pub show_drawer: bool,
+    profile_root: PathBuf,
+    refresh_profiles: bool,
 }
 
 impl BrowsersTabState {
@@ -38,18 +45,27 @@ impl BrowsersTabState {
             new_name: String::new(),
             new_data_dir: String::new(),
             new_url: "https://example.com".into(),
-            new_control: ControlMode::Human,
+            new_executable: None,
+            new_profile: None,
+            new_headless: true,
             launching: false,
+            detected_browsers: engine.detected_browsers(),
+            browser_profiles: engine.browser_profiles(),
             address_bar: String::new(),
             change_data_dir_buf: String::new(),
+            change_profile: None,
             js_expr: "document.title".into(),
             console_output: String::new(),
             show_drawer: true,
+            profile_root: engine.paths().browsers_dir(),
+            refresh_profiles: false,
         }
     }
 
     pub fn update_list(&mut self, browsers: Vec<BrowserInfo>) {
+        let previous_selection = self.selected.clone();
         self.launching = false;
+        self.refresh_profiles = true;
         if let Some(sel) = &self.selected {
             if !browsers.iter().any(|b| &b.id == sel) {
                 self.selected = browsers.first().map(|b| b.id.clone());
@@ -57,32 +73,55 @@ impl BrowsersTabState {
         } else {
             self.selected = browsers.first().map(|b| b.id.clone());
         }
+        let selection_changed = previous_selection != self.selected;
         if let Some(sel) = &self.selected {
             if let Some(b) = browsers.iter().find(|x| &x.id == sel) {
                 if let Some(tab) = b.tabs.iter().find(|t| t.active) {
-                    if !tab.url.is_empty() && self.address_bar.is_empty() {
+                    if !tab.url.is_empty() && (selection_changed || self.address_bar.is_empty()) {
                         self.address_bar = tab.url.clone();
                     }
                 }
-                if self.change_data_dir_buf.is_empty() {
+                if selection_changed || self.change_data_dir_buf.is_empty() {
                     self.change_data_dir_buf = b.data_dir.clone();
+                    self.change_profile = self.profile_for_data_dir(&b.data_dir);
                 }
             }
         }
         self.browsers = browsers;
     }
+
+    fn profile_for_data_dir(&self, data_dir: &str) -> Option<String> {
+        let relative = PathBuf::from(data_dir).strip_prefix(&self.profile_root).ok()?.to_path_buf();
+        (relative.components().count() == 1).then(|| relative.to_string_lossy().into_owned())
+    }
 }
 
 pub fn show(app: &mut VexorApp, ctx: &Context) {
+    let profile_root = app.engine.paths().browsers_dir();
+    if app.browsers_state.profile_root != profile_root {
+        app.browsers_state.profile_root = profile_root;
+        app.browsers_state.refresh_profiles = true;
+        app.browsers_state.new_profile = None;
+        app.browsers_state.change_profile = None;
+    }
+    if app.browsers_state.refresh_profiles {
+        app.browsers_state.browser_profiles = app.engine.browser_profiles();
+        app.browsers_state.refresh_profiles = false;
+    }
+
     // Left Sidebar: Managed Browsers + Launch Form + Data Dir Switcher
     egui::SidePanel::left("browsers_sidebar")
         .resizable(true)
         .default_width(300.0)
         .min_width(240.0)
         .show(ctx, |ui| {
+            ScrollArea::vertical()
+                .id_salt("browsers_sidebar_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             ui.heading("Managed Browsers");
             ui.label(
-                RichText::new("Headless Chrome instances with dedicated mitmproxy ports.")
+                RichText::new("Shared live sessions: viewport input and AI/MCP automation stay available together.")
                     .small()
                     .color(TEXT_MUTED),
             );
@@ -92,28 +131,28 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             for b in &app.browsers_state.browsers.clone() {
                 let is_sel = app.browsers_state.selected.as_deref() == Some(b.id.as_str());
                 egui::Frame::group(ui.style())
-                    .stroke(Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, if is_sel { ACCENT } else { crate::theme::BORDER }))
+                    .stroke(Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, if is_sel { crate::theme::accent(ui) } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(is_sel, RichText::new(format!("[{}] {}", b.id, b.name)).strong())
                                 .clicked()
                             {
+                                let selected_profile = app.browsers_state.profile_for_data_dir(&b.data_dir);
                                 app.browsers_state.selected = Some(b.id.clone());
                                 app.browsers_state.change_data_dir_buf = b.data_dir.clone();
+                                app.browsers_state.change_profile = selected_profile;
                                 if let Some(t) = b.tabs.iter().find(|t| t.active) {
                                     app.browsers_state.address_bar = t.url.clone();
                                 }
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                match b.control {
-                                    ControlMode::Human => pill(ui, "HUMAN", GREEN),
-                                    ControlMode::Ai => pill(ui, "AI", PURPLE),
-                                }
+                                pill(ui, "HUMAN + AI", GREEN);
                             });
                         });
                         ui.label(RichText::new(format!("Proxy: 127.0.0.1:{}", b.proxy_port)).small().monospace().color(ACCENT_CYAN));
-                        ui.label(RichText::new(format!("Data: {}", b.data_dir)).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(format!("Profile: {}", b.data_dir)).small().color(TEXT_MUTED));
+                        ui.label(RichText::new(format!("Executable: {}", b.executable)).small().color(TEXT_MUTED));
                         ui.horizontal(|ui| {
                             if ui.small_button("View Traffic").clicked() {
                                 app.filter_history_by_browser(&b.id);
@@ -135,44 +174,101 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             ui.label(RichText::new("Name (optional):").small());
             ui.text_edit_singleline(&mut app.browsers_state.new_name);
 
-            ui.label(RichText::new("Custom Data Dir (blank = project profile):").small());
-            ui.add(
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Compatible browser:").small());
+                if ui.small_button("Refresh").clicked() {
+                    app.browsers_state.detected_browsers = app.engine.detected_browsers();
+                }
+            });
+            let mut executable = app.browsers_state.new_executable.clone();
+            let executable_label = executable
+                .as_ref()
+                .and_then(|path| {
+                    app.browsers_state
+                        .detected_browsers
+                        .iter()
+                        .find(|b| &b.path == path)
+                        .map(|b| b.name.clone())
+                        .or_else(|| Some(path.clone()))
+                })
+                .unwrap_or_else(|| "Automatic (recommended)".into());
+            egui::ComboBox::from_id_salt("launch_browser_executable")
+                .selected_text(executable_label)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut executable, None, "Automatic (settings or detected)");
+                    for detected in &app.browsers_state.detected_browsers {
+                        ui.selectable_value(
+                            &mut executable,
+                            Some(detected.path.clone()),
+                            format!("{} — {}", detected.name, detected.path),
+                        );
+                    }
+                });
+            app.browsers_state.new_executable = executable;
+            if app.browsers_state.detected_browsers.is_empty() {
+                ui.label(RichText::new("No compatible browser detected. Automatic launch will use Settings or report an error.").small().color(TEXT_MUTED));
+            }
+
+            ui.label(RichText::new("Project profile (optional):").small());
+            let mut launch_profile = app.browsers_state.new_profile.clone();
+            egui::ComboBox::from_id_salt("launch_browser_profile")
+                .selected_text(launch_profile.as_deref().unwrap_or("Automatic (unique browser profile)"))
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut launch_profile, None, "Automatic (unique browser profile)");
+                    for profile in &app.browsers_state.browser_profiles {
+                        ui.selectable_value(&mut launch_profile, Some(profile.clone()), profile.as_str());
+                    }
+                });
+            app.browsers_state.new_profile = launch_profile;
+
+            ui.label(RichText::new("Custom user-data-dir (optional):").small());
+            let custom_dir = ui.add(
                 TextEdit::singleline(&mut app.browsers_state.new_data_dir)
-                    .hint_text("/path/to/chrome-profile")
+                    .hint_text("Overrides the project profile")
                     .font(egui::TextStyle::Monospace),
             );
+            if custom_dir.changed() {
+                app.browsers_state.new_profile = None;
+            }
 
             ui.label(RichText::new("Initial URL:").small());
             ui.add(TextEdit::singleline(&mut app.browsers_state.new_url).font(egui::TextStyle::Monospace));
+            ui.checkbox(&mut app.browsers_state.new_headless, "Headless");
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Control:").small());
-                ui.selectable_value(&mut app.browsers_state.new_control, ControlMode::Human, "Human");
-                ui.selectable_value(&mut app.browsers_state.new_control, ControlMode::Ai, "AI");
-            });
-
+            let launch_label = if app.browsers_state.new_headless {
+                "▶ Launch Headless Browser"
+            } else {
+                "▶ Launch Browser"
+            };
             let launch_btn = ui.add_enabled(
                 !app.browsers_state.launching,
-                egui::Button::new(RichText::new("▶ Launch Headless Browser").color(Color32::BLACK).strong()).fill(ACCENT),
+                egui::Button::new(RichText::new(launch_label).color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
             );
             if launch_btn.clicked() {
                 app.browsers_state.launching = true;
+                let custom_dir = app.browsers_state.new_data_dir.trim();
                 let opts = LaunchBrowserOptions {
                     name: if app.browsers_state.new_name.trim().is_empty() {
                         None
                     } else {
                         Some(app.browsers_state.new_name.trim().to_string())
                     },
-                    data_dir: if app.browsers_state.new_data_dir.trim().is_empty() {
+                    executable: app.browsers_state.new_executable.clone(),
+                    data_dir: if custom_dir.is_empty() {
+                        app.browsers_state.new_profile.as_ref().map(PathBuf::from)
+                    } else {
+                        Some(PathBuf::from(custom_dir))
+                    },
+                    url: if app.browsers_state.new_url.trim().is_empty() {
                         None
                     } else {
-                        Some(PathBuf::from(app.browsers_state.new_data_dir.trim()))
+                        Some(app.browsers_state.new_url.trim().to_string())
                     },
-                    url: Some(app.browsers_state.new_url.trim().to_string()),
                     width: None,
                     height: None,
-                    control: Some(app.browsers_state.new_control),
-                    headless: Some(true),
+                    headless: Some(app.browsers_state.new_headless),
                 };
                 let eng = app.engine.clone();
                 app.rt.spawn(async move {
@@ -185,32 +281,72 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             // Live Data Dir Changer for Selected Browser
             if let Some(sel_id) = app.browsers_state.selected.clone() {
                 ui.separator();
-                ui.strong(format!("Change Data Dir ({sel_id})"));
+                ui.strong(format!("Profile / Data Dir ({sel_id})"));
                 ui.label(
-                    RichText::new("Swap Chrome profile folder on the fly while keeping proxy routing:")
+                    RichText::new("Switch to a saved project profile or any custom user-data-dir. The browser relaunches with the same dedicated proxy.")
                         .small()
                         .color(TEXT_MUTED),
                 );
-                ui.add(TextEdit::singleline(&mut app.browsers_state.change_data_dir_buf).font(egui::TextStyle::Monospace));
-                ui.horizontal(|ui| {
-                    if ui.small_button("Reset to Default").clicked() {
+                let mut change_profile = app.browsers_state.change_profile.clone();
+                egui::ComboBox::from_id_salt("change_browser_profile")
+                    .selected_text(change_profile.as_deref().unwrap_or("Custom user-data-dir"))
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut change_profile, None, "Custom user-data-dir");
+                        for profile in &app.browsers_state.browser_profiles {
+                            ui.selectable_value(&mut change_profile, Some(profile.clone()), profile.as_str());
+                        }
+                    });
+                if change_profile != app.browsers_state.change_profile {
+                    if let Some(profile) = &change_profile {
                         app.browsers_state.change_data_dir_buf = app
                             .engine
-                            .paths
+                            .paths()
+                            .browsers_dir()
+                            .join(profile)
+                            .display()
+                            .to_string();
+                    }
+                    app.browsers_state.change_profile = change_profile;
+                }
+                let data_dir_edit = ui.add(
+                    TextEdit::singleline(&mut app.browsers_state.change_data_dir_buf)
+                        .hint_text("/path/to/chrome-profile")
+                        .font(egui::TextStyle::Monospace),
+                );
+                if data_dir_edit.changed() {
+                    app.browsers_state.change_profile = None;
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Reset to Default").clicked() {
+                        app.browsers_state.change_profile = None;
+                        app.browsers_state.change_data_dir_buf = app
+                            .engine
+                            .paths()
                             .browsers_dir()
                             .join(&sel_id)
                             .display()
                             .to_string();
                     }
-                    if ui.small_button("Apply & Relaunch").clicked() {
-                        let new_path = PathBuf::from(app.browsers_state.change_data_dir_buf.trim());
+                    let can_apply = app.browsers_state.change_profile.is_some()
+                        || !app.browsers_state.change_data_dir_buf.trim().is_empty();
+                    if ui.add_enabled(can_apply, egui::Button::new("Apply & Relaunch")).clicked() {
+                        let new_path = app
+                            .browsers_state
+                            .change_profile
+                            .as_ref()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from(app.browsers_state.change_data_dir_buf.trim()));
                         let eng = app.engine.clone();
                         app.rt.spawn(async move {
-                            let _ = eng.change_browser_data_dir(&sel_id, new_path).await;
+                            if let Err(e) = eng.change_browser_data_dir(&sel_id, new_path).await {
+                                eng.log("error", "browser", format!("profile switch failed for {sel_id}: {e}"));
+                            }
                         });
                     }
                 });
             }
+                });
         });
 
     // Main Viewport + Live Traffic/Console Drawer
@@ -221,7 +357,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 ui.heading("No Managed Browser Running");
                 ui.label(
                     RichText::new(
-                        "Click '▶ Launch Headless Browser' in the left sidebar (or let the AI open one via MCP/CLI).\nAll traffic is automatically captured and attributed in HTTP History.",
+                        "Launch a browser in the left sidebar, or let an AI open one via MCP/CLI.\nHumans and AI can use the same session at once; all traffic is captured and attributed in HTTP History.",
                     )
                     .color(TEXT_MUTED),
                 );
@@ -245,25 +381,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        // Control & Navigation Toolbar
+        // Navigation Toolbar — shared by the human operator and AI/MCP clients.
         ui.horizontal(|ui| {
-            // Human <-> AI Control Switch
-            match browser.control {
-                ControlMode::Human => {
-                    let btn = egui::Button::new(RichText::new("🧑 Human Control (Click for AI)").color(Color32::BLACK).strong())
-                        .fill(GREEN);
-                    if ui.add(btn).clicked() {
-                        let _ = app.engine.set_browser_control(&browser.id, ControlMode::Ai);
-                    }
-                }
-                ControlMode::Ai => {
-                    let btn = egui::Button::new(RichText::new("🤖 AI in Control — Take Control").color(Color32::WHITE).strong())
-                        .fill(PURPLE);
-                    if ui.add(btn).clicked() {
-                        let _ = app.engine.set_browser_control(&browser.id, ControlMode::Human);
-                    }
-                }
-            }
+            pill(ui, "SHARED", GREEN);
 
             if ui.button("◀").clicked() {
                 let eng = app.engine.clone();
@@ -290,7 +410,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             let url_edit = ui.add(
                 TextEdit::singleline(&mut app.browsers_state.address_bar)
                     .hint_text("https://target.example.com")
-                    .desired_width(ui.available_width() - 210.0)
+                    .desired_width((ui.available_width() - 210.0).max(100.0))
                     .font(egui::TextStyle::Monospace),
             );
             let nav_now = (url_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || ui.button("Go").clicked();
@@ -347,21 +467,17 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         });
         ui.separator();
 
-        // AI Control Banner when AI owns the browser
-        if browser.control == ControlMode::Ai {
-            egui::Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(168, 85, 247, 38))
-                .inner_margin(egui::Margin::symmetric(10.0, 4.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("🤖 AI Control Mode Active — Watching live headless viewport. Click 'Take Control' above to send mouse & keyboard input.")
-                                .color(Color32::WHITE)
-                                .small(),
-                        );
-                    });
-                });
-        }
+        // Shared-control status: viewport input never disables AI/MCP automation.
+        egui::Frame::none()
+            .fill(ui.visuals().faint_bg_color)
+            .inner_margin(egui::Margin::symmetric(10.0, 4.0))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Human + AI shared session — click the viewport for mouse/keyboard input while AI/MCP automation remains active.")
+                        .color(ui.visuals().text_color())
+                        .small(),
+                );
+            });
 
         // Interactive Screencast Canvas
         let avail = ui.available_size();
@@ -383,12 +499,10 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 ui.painter().rect_stroke(
                     rect,
                     2.0,
-                    Stroke::new(1.5_f32, if resp.has_focus() { ACCENT } else { crate::theme::BORDER }),
+                    Stroke::new(1.5_f32, if resp.has_focus() { crate::theme::accent(ui) } else { ui.visuals().widgets.noninteractive.bg_stroke.color }),
                 );
 
-                if browser.control == ControlMode::Human {
-                    handle_human_canvas_input(&app.engine, &browser.id, ui, rect, &resp, dw, dh);
-                }
+                handle_human_canvas_input(&app.engine, &browser.id, ui, rect, &resp, dw, dh);
             });
         } else {
             ui.centered_and_justified(|ui| {
@@ -523,13 +637,13 @@ fn show_browser_drawer(app: &mut VexorApp, ui: &mut egui::Ui, browser: &BrowserI
 
         // Right: Quick JS Eval & DOM Snapshot
         cols[1].horizontal(|ui| {
-            ui.strong("DevTools Eval / AI Snapshot");
+            ui.strong("DevTools Eval / DOM Snapshot");
             ui.add(TextEdit::singleline(&mut app.browsers_state.js_expr).desired_width(190.0).font(egui::TextStyle::Monospace));
             if ui.small_button("Run JS").clicked() {
                 let eng = app.engine.clone();
                 let bid = browser.id.clone();
                 let expr = app.browsers_state.js_expr.clone();
-                let res = app.rt.block_on(async move { eng.browsers.eval(&bid, &expr, true).await });
+                let res = app.rt.block_on(async move { eng.browsers.eval(&bid, &expr).await });
                 app.browsers_state.console_output = match res {
                     Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
                     Err(e) => format!("Error: {e}"),

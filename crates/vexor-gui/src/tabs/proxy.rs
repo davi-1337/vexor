@@ -12,7 +12,7 @@ use vexor_core::VexorEngine;
 use vexor_server::to_curl;
 
 use crate::app::VexorApp;
-use crate::theme::{highlight_bg, method_color, pill, status_color, ACCENT, ACCENT_CYAN, AMBER, GREEN, RED, TEXT_MUTED};
+use crate::theme::{highlight_bg, method_color, pill, status_color, ACCENT_CYAN, AMBER, GREEN, RED, TEXT_MUTED};
 use crate::widgets::{render_request_viewer, render_response_viewer, BodyView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,8 @@ pub struct ProxyTabState {
     pub query: String,
     pub query_err: Option<String>,
     pub scope_only: bool,
+    pub limit: usize,
+    pub offset: usize,
     pub flows: Vec<FlowSummary>,
     pub total_flows: usize,
     pub selected_flow_id: Option<FlowId>,
@@ -71,6 +73,8 @@ impl ProxyTabState {
             query: String::new(),
             query_err: None,
             scope_only: s.history_only_in_scope,
+            limit: 250,
+            offset: 0,
             flows: Vec::new(),
             total_flows: 0,
             selected_flow_id: None,
@@ -128,7 +132,7 @@ impl ProxyTabState {
     }
 
     pub fn refresh_flows(&mut self, engine: &VexorEngine) {
-        match engine.query_flows(&self.query, 1000, 0, self.scope_only) {
+        match engine.query_flows(&self.query, self.limit, self.offset, self.scope_only) {
             Ok((flows, total)) => {
                 self.flows = flows;
                 self.total_flows = total;
@@ -170,7 +174,7 @@ impl ProxyTabState {
 
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     egui::TopBottomPanel::top("proxy_subtabs")
-        .frame(egui::Frame::none().fill(crate::theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
+        .frame(egui::Frame::none().fill(ctx.style().visuals.window_fill).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let pending = app.proxy_state.intercept_items.len();
@@ -401,6 +405,24 @@ fn parse_raw_response(raw: &[u8]) -> Option<HttpResponse> {
     }
 }
 
+fn set_history_query(app: &mut VexorApp, query: String) {
+    app.proxy_state.query = query;
+    app.proxy_state.offset = 0;
+    app.proxy_state.refresh_flows(&app.engine);
+}
+
+fn add_history_filter(app: &mut VexorApp, snippet: &str) {
+    if app.proxy_state.query.contains(snippet) {
+        return;
+    }
+    let mut query = app.proxy_state.query.trim().to_string();
+    if !query.is_empty() {
+        query.push(' ');
+    }
+    query.push_str(snippet);
+    set_history_query(app, query);
+}
+
 fn show_history(app: &mut VexorApp, ctx: &Context) {
     // Bottom detail panel when a flow is selected
     if app.proxy_state.selected_flow.is_some() {
@@ -414,61 +436,138 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        // VQL Filter bar + Quick Chips
         ui.horizontal(|ui| {
-            ui.label(RichText::new("VQL:").strong().color(ACCENT));
+            ui.label(RichText::new("VQL").strong().color(crate::theme::accent(ui)))
+                .on_hover_text("host:api method:POST status:2xx mime:json\nsource:logger browser:b1 has:params ws:true\nresp:\"token\" -ext:png -ext:js\nand / or / not, regex ~, comparisons >=, parentheses");
             let resp = ui.add(
                 TextEdit::singleline(&mut app.proxy_state.query)
-                    .hint_text("host:api method:POST status:2xx -ext:png browser:b1 resp:\"token\"")
-                    .desired_width(440.0)
+                    .hint_text("host:api method:POST status:2xx browser:b1 resp:\"token\"")
+                    .desired_width((ui.available_width() - 230.0).max(260.0))
                     .font(egui::TextStyle::Monospace),
             );
+            if app.focus_filter {
+                resp.request_focus();
+                app.focus_filter = false;
+            }
             if resp.changed() {
+                app.proxy_state.offset = 0;
                 app.proxy_state.refresh_flows(&app.engine);
             }
-            if !app.proxy_state.query.is_empty() && ui.small_button("✕").clicked() {
-                app.proxy_state.query.clear();
+            if !app.proxy_state.query.is_empty() && ui.small_button("Clear").clicked() {
+                set_history_query(app, String::new());
+            }
+            if ui.checkbox(&mut app.proxy_state.scope_only, "In scope").changed() {
+                app.proxy_state.offset = 0;
                 app.proxy_state.refresh_flows(&app.engine);
             }
-            if ui.checkbox(&mut app.proxy_state.scope_only, "In-Scope").changed() {
-                app.proxy_state.refresh_flows(&app.engine);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear history").clicked() {
+                    let _ = app.engine.clear_flows();
+                    app.proxy_state.selected_flow = None;
+                    app.proxy_state.selected_flow_id = None;
+                    app.proxy_state.offset = 0;
+                    app.proxy_state.refresh_flows(&app.engine);
+                }
+            });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let mut new_filter = None;
+            egui::ComboBox::from_id_salt("history_method_filter")
+                .selected_text("Method")
+                .width(82.0)
+                .show_ui(ui, |ui| {
+                    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] {
+                        if ui.button(method).clicked() {
+                            new_filter = Some(format!("method:{method}"));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            egui::ComboBox::from_id_salt("history_source_filter")
+                .selected_text("Source")
+                .width(82.0)
+                .show_ui(ui, |ui| {
+                    for (label, source) in [("Proxy", "proxy"), ("AI Logger", "logger"), ("Repeater", "repeater"), ("Intruder", "intruder")] {
+                        if ui.button(label).clicked() {
+                            new_filter = Some(format!("source:{source}"));
+                            ui.close_menu();
+                        }
+                    }
+                });
+            let browsers = app.engine.browsers.list();
+            if !browsers.is_empty() {
+                egui::ComboBox::from_id_salt("history_browser_filter")
+                    .selected_text("Browser")
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        for browser in browsers {
+                            if ui.button(format!("{} · {}", browser.id, browser.name)).clicked() {
+                                new_filter = Some(format!("browser:{}", browser.id));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            }
+            if let Some(filter) = new_filter {
+                add_history_filter(app, &filter);
             }
 
             ui.separator();
             for (label, snippet) in [
                 ("2xx", "status:2xx"),
-                ("4xx/5xx", "status:>=400"),
-                ("POST", "method:POST"),
+                ("4xx / 5xx", "status:>=400"),
                 ("JSON", "mime:json"),
                 ("Params", "has:params"),
-                ("WS", "ws:true"),
-                ("-Assets", "-ext:png -ext:jpg -ext:css -ext:woff2 -ext:svg"),
+                ("WebSockets", "ws:true"),
+                ("Errors", "error:true"),
+                ("Hide assets", "-ext:png -ext:jpg -ext:jpeg -ext:gif -ext:css -ext:woff -ext:woff2 -ext:svg -ext:ico"),
             ] {
                 if ui.small_button(label).clicked() {
-                    if app.proxy_state.query.trim().is_empty() {
-                        app.proxy_state.query = snippet.to_string();
-                    } else if !app.proxy_state.query.contains(snippet) {
-                        app.proxy_state.query.push(' ');
-                        app.proxy_state.query.push_str(snippet);
-                    }
-                    app.proxy_state.refresh_flows(&app.engine);
+                    add_history_filter(app, snippet);
                 }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Clear History").clicked() {
-                    let _ = app.engine.clear_flows();
-                    app.proxy_state.selected_flow = None;
-                    app.proxy_state.selected_flow_id = None;
-                    app.proxy_state.refresh_flows(&app.engine);
-                }
-            });
+            ui.label(RichText::new(format!("{} matching flows", app.proxy_state.total_flows)).small().color(TEXT_MUTED));
         });
 
         if let Some(err) = &app.proxy_state.query_err {
             ui.label(RichText::new(err).color(RED).small());
         }
         ui.separator();
+
+        if app.proxy_state.flows.is_empty() {
+            ui.add_space(56.0);
+            ui.vertical_centered(|ui| {
+                ui.heading(if app.proxy_state.query.is_empty() {
+                    "No traffic captured yet"
+                } else {
+                    "No flows match these filters"
+                });
+                ui.label(
+                    RichText::new(if app.proxy_state.query.is_empty() {
+                        "Launch a shared browser, or send a request through the proxy listener."
+                    } else {
+                        "Refine the VQL query, or reset the active filters."
+                    })
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let available = ui.available_width();
+                    ui.add_space((available - 220.0).max(0.0) / 2.0);
+                    if ui
+                        .add(egui::Button::new(RichText::new("Open Browsers").strong()).fill(ui.visuals().widgets.inactive.bg_fill))
+                        .clicked()
+                    {
+                        app.tab = crate::app::MainTab::Browsers;
+                    }
+                    if !app.proxy_state.query.is_empty() && ui.button("Clear filters").clicked() {
+                        set_history_query(app, String::new());
+                    }
+                });
+            });
+            return;
+        }
 
         // Virtualized Flows Table
         let mut click_select: Option<FlowId> = None;
@@ -643,6 +742,51 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                 app.proxy_state.refresh_flows(&app.engine);
             }
         }
+
+        let mut page_delta: i64 = 0;
+        let mut new_limit = None;
+        ui.horizontal(|ui| {
+            let start = if app.proxy_state.total_flows == 0 { 0 } else { app.proxy_state.offset + 1 };
+            let end = (app.proxy_state.offset + app.proxy_state.flows.len()).min(app.proxy_state.total_flows);
+            if ui.add_enabled(app.proxy_state.offset > 0, egui::Button::new("◀ Previous")).clicked() {
+                page_delta = -1;
+            }
+            if ui
+                .add_enabled(end < app.proxy_state.total_flows, egui::Button::new("Next ▶"))
+                .clicked()
+            {
+                page_delta = 1;
+            }
+            ui.label(
+                RichText::new(format!("{start}–{end} of {}", app.proxy_state.total_flows))
+                    .small()
+                    .monospace()
+                    .color(TEXT_MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("history_page_size")
+                    .selected_text(format!("{} / page", app.proxy_state.limit))
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for size in [100, 250, 500, 1000, 2000] {
+                            if ui.selectable_value(&mut app.proxy_state.limit, size, format!("{size} / page")).changed() {
+                                new_limit = Some(size);
+                            }
+                        }
+                    });
+            });
+        });
+        if page_delta != 0 {
+            if page_delta < 0 {
+                app.proxy_state.offset = app.proxy_state.offset.saturating_sub(app.proxy_state.limit);
+            } else {
+                app.proxy_state.offset += app.proxy_state.limit;
+            }
+            app.proxy_state.refresh_flows(&app.engine);
+        } else if new_limit.is_some() {
+            app.proxy_state.offset = 0;
+            app.proxy_state.refresh_flows(&app.engine);
+        }
     });
 }
 
@@ -677,7 +821,7 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
             if ui.small_button("-> Intruder").clicked() {
                 app.send_flow_to_intruder(flow.id);
             }
-            if ui.small_button(RichText::new("-> Repeater").color(ACCENT)).clicked() {
+            if ui.small_button(RichText::new("-> Repeater").color(crate::theme::accent(ui))).clicked() {
                 app.send_flow_to_repeater(flow.id);
             }
         });
@@ -704,7 +848,7 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
             ScrollArea::vertical().show(ui, |ui| {
                 for m in &app.proxy_state.selected_ws {
                     let dir = if m.from_client { "▲ Client -> Server" } else { "▼ Server -> Client" };
-                    let col = if m.from_client { ACCENT } else { GREEN };
+                    let col = if m.from_client { crate::theme::accent(ui) } else { GREEN };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(dir).color(col).strong());
                         ui.label(RichText::new(format!("({} B)", m.content.len())).small().color(TEXT_MUTED));

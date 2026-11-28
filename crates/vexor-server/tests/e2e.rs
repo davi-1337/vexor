@@ -1,7 +1,7 @@
 //! End-to-end integration test exercising the full Vexor stack:
 //! real `mitmdump` + `vexor_addon.py`, `VexorEngine`, REST API (`VexorClient`),
-//! VQL search, Passive Scanner, Live Intercept/Edit/Forward, Repeater, Intruder,
-//! Smart Decoder, and Managed Headless Chrome with custom `data_dir` + AI/Human control.
+//! VQL search, AI reports, Live Intercept/Edit/Forward, Repeater, Intruder,
+//! Smart Decoder, and Managed Headless Chrome with shared input and custom `data_dir`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -153,7 +153,91 @@ async fn full_stack_e2e() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 3. Real mitmdump Proxy + VQL + Passive Scanner + Intercept + Headless Browser
+    // 3. Ad-hoc Logger vs persistent Repeater, plus AI report CRUD
+    let ad_hoc = client
+        .post(
+            "/api/v1/http/send",
+            &json!({
+                "target": { "host": "127.0.0.1", "port": target_addr.port(), "tls": false },
+                "raw_request": format!("GET /items?id=logger HTTP/1.1\r\nHost: {target_addr}\r\n\r\n")
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ad_hoc["entry"]["response"]["status"], 200);
+    let logger_flow_id = ad_hoc["entry"]["flow_id"].as_i64().expect("Logger send records a flow");
+
+    let logger_flows = client
+        .get(&format!(
+            "/api/v1/flows?q={}",
+            urlencoded(&format!("source:logger id:{logger_flow_id}"))
+        ))
+        .await
+        .unwrap();
+    assert_eq!(logger_flows["total"], 1);
+
+    let saved_tab = client
+        .post(
+            "/api/v1/repeater/tabs",
+            &json!({ "name": "E2E important request", "from_flow": logger_flow_id }),
+        )
+        .await
+        .unwrap();
+    let tab_id = saved_tab["tab"]["id"].as_str().unwrap().to_string();
+    let saved_send = client
+        .post(
+            "/api/v1/repeater/send",
+            &json!({
+                "tab_id": tab_id,
+                "target": { "host": "127.0.0.1", "port": target_addr.port(), "tls": false },
+                "raw_request": saved_tab["tab"]["request_raw"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_send["entry"]["response"]["status"], 200);
+
+    let report = client
+        .post(
+            "/api/v1/findings",
+            &json!({
+                "severity": "high",
+                "title": "E2E verified report",
+                "host": "127.0.0.1",
+                "path": "/items",
+                "summary": "The endpoint was verified through a captured Logger request.",
+                "steps_to_reproduce": "1. Send the attached flow.\n2. Observe the response.",
+                "impact": "A reproducible authorization issue would expose another record.",
+                "flow_ids": [logger_flow_id]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(report["markdown"].as_str().unwrap().contains("## Summary"));
+    let finding_id = report["finding"]["id"].as_i64().unwrap();
+    let updated_report = client
+        .put(
+            &format!("/api/v1/findings/{finding_id}"),
+            &json!({
+                "severity": "critical",
+                "title": "E2E verified report",
+                "host": "127.0.0.1",
+                "path": "/items",
+                "summary": "Verified summary.",
+                "steps_to_reproduce": "1. Replay both attached flows.",
+                "impact": "Verified impact.",
+                "flow_ids": [logger_flow_id]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_report["finding"]["severity"], "critical");
+    assert_eq!(updated_report["finding"]["flow_ids"][0], logger_flow_id);
+    client.delete(&format!("/api/v1/findings/{finding_id}")).await.unwrap();
+    let reports_after_delete = client.get("/api/v1/findings").await.unwrap();
+    assert!(reports_after_delete["findings"].as_array().unwrap().is_empty());
+
+    // 4. Real mitmdump Proxy + VQL + Intercept + Headless Browser
     if find_mitmdump().is_some() {
         engine.start_proxy().await.unwrap();
 
@@ -195,16 +279,8 @@ async fn full_stack_e2e() {
         }
         assert!(found_flow, "flow captured and indexed in VQL");
 
-        // Verify passive scanner findings
-        let findings = client.get("/api/v1/findings").await.unwrap();
-        let rules: Vec<&str> = findings["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|f| f["rule"].as_str())
-            .collect();
-        assert!(rules.contains(&"cors-wildcard-credentials"));
-        assert!(rules.contains(&"sensitive-query-param"));
+        // Reports are authored by the AI/operator and are never generated from traffic.
+        assert!(client.get("/api/v1/findings").await.unwrap()["findings"].as_array().unwrap().is_empty());
 
         // Live Intercept + Header Edit + Forward
         client
@@ -259,10 +335,12 @@ async fn full_stack_e2e() {
             .await
             .unwrap();
 
-        // 4. Managed Headless Browser + Custom data_dir + Per-browser attribution + Control mode
+        // 5. Managed Headless Browser + automatic detection + shared input + custom data_dir
         if find_browser(None).is_some() {
             let profile_a = tmp.path().join("custom-profile-a");
             let profile_b = tmp.path().join("custom-profile-b");
+            let detected = client.get("/api/v1/browsers/detected").await.unwrap();
+            assert!(!detected["detected"].as_array().unwrap().is_empty());
 
             let launched = client
                 .post(
@@ -271,7 +349,7 @@ async fn full_stack_e2e() {
                         "name": "E2E Browser",
                         "data_dir": profile_a,
                         "url": format!("http://{target_addr}/app"),
-                        "control": "ai"
+                        "headless": true
                     }),
                 )
                 .await
@@ -294,25 +372,9 @@ async fn full_stack_e2e() {
             }
             assert!(attributed, "browser b1 traffic routed through dedicated proxy port and tagged browser:b1");
 
-            // AI DOM Snapshot & JS Eval
+            // AI DOM Snapshot and JS evaluation remain available while the human viewport is live.
             let snap = client.get(&format!("/api/v1/browsers/{bid}/snapshot")).await.unwrap();
             assert_eq!(snap["title"], "Vexor Target");
-
-            // Switch to Human control -> non-forced AI eval should fail cleanly
-            client
-                .post(&format!("/api/v1/browsers/{bid}/control"), &json!({ "control": "human" }))
-                .await
-                .unwrap();
-            let blocked = client
-                .post(&format!("/api/v1/browsers/{bid}/eval"), &json!({ "expression": "1+1", "force": false }))
-                .await;
-            assert!(blocked.is_err(), "AI action respects human control lock");
-
-            // Switch back to AI control
-            client
-                .post(&format!("/api/v1/browsers/{bid}/control"), &json!({ "control": "ai" }))
-                .await
-                .unwrap();
             let eval_ok = client
                 .post(&format!("/api/v1/browsers/{bid}/eval"), &json!({ "expression": "2+2" }))
                 .await

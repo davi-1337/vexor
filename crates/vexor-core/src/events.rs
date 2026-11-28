@@ -26,7 +26,7 @@ pub enum Event {
     InterceptQueued { item: InterceptItem },
     InterceptResolved { rid: String },
     WsMessage { message: WsMessage },
-    Finding { finding: Finding },
+    FindingsChanged,
     Log { entry: LogEntry },
     ProxyStatus { status: ProxyStatus },
     Browsers { browsers: Vec<BrowserInfo> },
@@ -34,6 +34,7 @@ pub enum Event {
     RepeaterChanged,
     Intruder { job: JobStatus },
     SettingsChanged,
+    ProjectChanged { project: String },
 }
 
 /// A screencast frame from a browser tab (JPEG).

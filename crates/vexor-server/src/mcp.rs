@@ -16,8 +16,8 @@ use vexor_core::VexorEngine;
 use crate::client::{urlencoded, VexorClient};
 use crate::{start_api_server, ApiHandle};
 
-pub async fn run_mcp_stdio(project: &str) -> Result<()> {
-    let paths = Paths::new(None, project);
+pub async fn run_mcp_stdio(project: Option<&str>) -> Result<()> {
+    let paths = Paths::resolve(None, project);
     let mut embedded_engine: Option<Arc<VexorEngine>> = None;
     let mut embedded_api: Option<ApiHandle> = None;
 
@@ -125,6 +125,12 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
 
     match name {
         "vexor_status" => Ok(txt(c.get("/api/v1/status").await?)),
+        "vexor_projects_list" => Ok(txt(c.get("/api/v1/projects").await?)),
+        "vexor_project_switch" => Ok(txt(c.post("/api/v1/projects/switch", &a).await?)),
+        "vexor_project_delete" => {
+            let name = a.get("name").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing name"))?;
+            Ok(txt(c.delete(&format!("/api/v1/projects/{}", urlencoded(name))).await?))
+        }
         "vexor_proxy_control" => {
             let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("start");
             let path = if action == "stop" { "/api/v1/proxy/stop" } else { "/api/v1/proxy/start" };
@@ -165,6 +171,9 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
         }
         "vexor_repeater_send" => Ok(txt(c.post("/api/v1/repeater/send", &a).await?)),
         "vexor_repeater_tabs" => Ok(txt(c.get("/api/v1/repeater").await?)),
+        "vexor_repeater_create" => Ok(txt(c.post("/api/v1/repeater/tabs", &a).await?)),
+        "vexor_http_send" => Ok(txt(c.post("/api/v1/http/send", &a).await?)),
+        "vexor_logs_list" => Ok(txt(c.get("/api/v1/logs").await?)),
         "vexor_intruder_start" => Ok(txt(c.post("/api/v1/intruder/start", &a).await?)),
         "vexor_intruder_status" => {
             if let Some(id) = a.get("id").and_then(|v| v.as_str()) {
@@ -174,7 +183,17 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
             }
         }
         "vexor_findings_list" => Ok(txt(c.get("/api/v1/findings").await?)),
+        "vexor_findings_create" => Ok(txt(c.post("/api/v1/findings", &a).await?)),
+        "vexor_findings_update" => {
+            let id = a.get("id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing finding id"))?;
+            Ok(txt(c.put(&format!("/api/v1/findings/{id}"), &a).await?))
+        }
+        "vexor_findings_delete" => {
+            let id = a.get("id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing finding id"))?;
+            Ok(txt(c.delete(&format!("/api/v1/findings/{id}")).await?))
+        }
         "vexor_browser_list" => Ok(txt(c.get("/api/v1/browsers").await?)),
+        "vexor_browser_detect" => Ok(txt(c.get("/api/v1/browsers/detected").await?)),
         "vexor_browser_launch" => Ok(txt(c.post("/api/v1/browsers/launch", &a).await?)),
         "vexor_browser_stop" => {
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
@@ -183,10 +202,6 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
         "vexor_browser_change_data_dir" => {
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
             Ok(txt(c.post(&format!("/api/v1/browsers/{id}/data_dir"), &a).await?))
-        }
-        "vexor_browser_control" => {
-            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
-            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/control"), &a).await?))
         }
         "vexor_browser_navigate" => {
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
@@ -218,6 +233,10 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
             Ok(txt(c.get(&format!("/api/v1/browsers/{id}/cookies")).await?))
         }
+        "vexor_browser_tabs" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/tabs"), &a).await?))
+        }
         "vexor_decode" => Ok(txt(c.post("/api/v1/decode", &a).await?)),
         "vexor_compare" => Ok(txt(c.post("/api/v1/compare", &a).await?)),
         "vexor_scope_set" => Ok(txt(c.put("/api/v1/scope", &a).await?)),
@@ -232,6 +251,17 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
 fn tool_defs() -> Vec<Value> {
     vec![
         tool("vexor_status", "Get Vexor proxy status, active browsers, intercept counts, CA cert path and flow stats.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_projects_list", "List projects, the active project, and the projects root.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_project_switch", "Switch the shared Vexor engine to another project; its flows, findings, Repeater tabs, and browser profiles become active.", json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"]
+        })),
+        tool("vexor_project_delete", "Delete a project by name.", json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "required": ["name"]
+        })),
         tool("vexor_proxy_control", "Start or stop the mitmproxy engine.", json!({
             "type": "object",
             "properties": { "action": { "type": "string", "enum": ["start", "stop"] } },
@@ -288,7 +318,7 @@ fn tool_defs() -> Vec<Value> {
             },
             "required": ["rid", "action"]
         })),
-        tool("vexor_repeater_send", "Send a byte-exact HTTP/1.x request via Repeater and record it in history.", json!({
+        tool("vexor_repeater_send", "Send a byte-exact HTTP/1.x request through an existing Repeater tab and record it in that tab and history.", json!({
             "type": "object",
             "properties": {
                 "tab_id": { "type": "string" },
@@ -301,11 +331,72 @@ fn tool_defs() -> Vec<Value> {
                     },
                     "required": ["host", "port", "tls"]
                 },
-                "raw_request": { "type": "string" }
+                "raw_request": { "type": "string" },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": { "type": "integer", "default": 30000 },
+                        "update_content_length": { "type": "boolean", "default": true },
+                        "sni": { "type": "string" },
+                        "max_response_bytes": { "type": "integer", "default": 67108864 }
+                    }
+                }
             },
             "required": ["target", "raw_request"]
         })),
-        tool("vexor_repeater_tabs", "List Repeater tabs and their history.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_repeater_tabs", "List persistent Repeater tabs and their history.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_repeater_create", "Create a persistent Repeater tab only for an important reusable or security-relevant request; do not save routine probes. Supply from_flow, or target plus raw_request and optional options; name is optional.", json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "from_flow": { "type": "integer" },
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "host": { "type": "string" },
+                        "port": { "type": "integer" },
+                        "tls": { "type": "boolean" }
+                    },
+                    "required": ["host", "port", "tls"]
+                },
+                "raw_request": { "type": "string" },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": { "type": "integer", "default": 30000 },
+                        "update_content_length": { "type": "boolean", "default": true },
+                        "sni": { "type": "string" },
+                        "max_response_bytes": { "type": "integer", "default": 67108864 }
+                    }
+                }
+            }
+        })),
+        tool("vexor_http_send", "Send an ad-hoc byte-exact raw HTTP/1.x request through Logger. Records source=logger in history and never creates a Repeater tab.", json!({
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "host": { "type": "string" },
+                        "port": { "type": "integer" },
+                        "tls": { "type": "boolean" }
+                    },
+                    "required": ["host", "port", "tls"]
+                },
+                "raw_request": { "type": "string" },
+                "options": {
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": { "type": "integer", "default": 30000 },
+                        "update_content_length": { "type": "boolean", "default": true },
+                        "sni": { "type": "string" },
+                        "max_response_bytes": { "type": "integer", "default": 67108864 }
+                    }
+                }
+            },
+            "required": ["target", "raw_request"]
+        })),
+        tool("vexor_logs_list", "Read Vexor application logs, including browser, proxy, and request-processing diagnostics.", json!({ "type": "object", "properties": {} })),
         tool("vexor_intruder_start", "Start a parameterized Intruder batch request job using §payload§ markers.", json!({
             "type": "object",
             "properties": {
@@ -323,17 +414,53 @@ fn tool_defs() -> Vec<Value> {
             "type": "object",
             "properties": { "id": { "type": "string" } }
         })),
-        tool("vexor_findings_list", "List passive security scanner findings.", json!({ "type": "object", "properties": {} })),
-        tool("vexor_browser_list", "List active managed headless browsers with their proxy ports, data_dir and control mode.", json!({ "type": "object", "properties": {} })),
-        tool("vexor_browser_launch", "Launch a headless Chrome browser routed through Vexor proxy with its own proxy port and optional custom data_dir.", json!({
+        tool("vexor_findings_list", "List AI-authored security findings for the active project.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_findings_create", "Create a finding only after verifying the issue. Link one or more confirmed flow_ids. The report contains exactly Summary, Steps to Reproduce, and Impact; keep it concise but complete.", json!({
+            "type": "object",
+            "properties": {
+                "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+                "title": { "type": "string" },
+                "host": { "type": "string" },
+                "path": { "type": "string" },
+                "summary": { "type": "string", "description": "Summary section: the verified vulnerability and affected endpoint." },
+                "steps_to_reproduce": { "type": "string", "description": "Steps to Reproduce section: concrete, repeatable verification steps." },
+                "impact": { "type": "string", "description": "Impact section: concrete security consequences." },
+                "flow_ids": { "type": "array", "items": { "type": "integer" }, "minItems": 1, "description": "One or more captured flow IDs that confirm the finding." }
+            },
+            "required": ["severity", "title", "summary", "steps_to_reproduce", "impact", "flow_ids"]
+        })),
+        tool("vexor_findings_update", "Replace a verified finding by id. Preserve exactly Summary, Steps to Reproduce, and Impact, and link one or more confirmed flow_ids.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "severity": { "type": "string", "enum": ["info", "low", "medium", "high", "critical"] },
+                "title": { "type": "string" },
+                "host": { "type": "string" },
+                "path": { "type": "string" },
+                "summary": { "type": "string" },
+                "steps_to_reproduce": { "type": "string" },
+                "impact": { "type": "string" },
+                "flow_ids": { "type": "array", "items": { "type": "integer" }, "minItems": 1 }
+            },
+            "required": ["id", "severity", "title", "summary", "steps_to_reproduce", "impact", "flow_ids"]
+        })),
+        tool("vexor_findings_delete", "Delete a finding by id.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"]
+        })),
+        tool("vexor_browser_list", "List active managed browsers, saved profiles, proxy ports, tabs, and data directories.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_browser_detect", "Auto-detect installed Chrome, Chromium, Brave, and Edge executables and list saved browser profiles for the active project.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_browser_launch", "Launch a managed browser routed through Vexor with its own proxy port. Omit executable to auto-detect an installed browser. data_dir may be a project-relative profile name or an absolute directory.", json!({
             "type": "object",
             "properties": {
                 "name": { "type": "string" },
-                "data_dir": { "type": "string" },
+                "executable": { "type": "string", "description": "Optional browser executable path; omit to auto-detect." },
+                "data_dir": { "type": "string", "description": "Project-relative profile name or absolute browser data directory." },
                 "url": { "type": "string" },
                 "width": { "type": "integer" },
                 "height": { "type": "integer" },
-                "control": { "type": "string", "enum": ["human", "ai"], "default": "ai" }
+                "headless": { "type": "boolean" }
             }
         })),
         tool("vexor_browser_stop", "Stop a managed browser by id (e.g. b1).", json!({
@@ -348,14 +475,6 @@ fn tool_defs() -> Vec<Value> {
                 "data_dir": { "type": "string" }
             },
             "required": ["id", "data_dir"]
-        })),
-        tool("vexor_browser_control", "Switch browser control mode between 'human' and 'ai'.", json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "control": { "type": "string", "enum": ["human", "ai"] }
-            },
-            "required": ["id", "control"]
         })),
         tool("vexor_browser_navigate", "Navigate a managed browser tab to a URL.", json!({
             "type": "object",
@@ -382,7 +501,6 @@ fn tool_defs() -> Vec<Value> {
                 "selector": { "type": "string" },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
-                "force": { "type": "boolean", "default": false }
             },
             "required": ["id"]
         })),
@@ -394,7 +512,6 @@ fn tool_defs() -> Vec<Value> {
                 "text": { "type": "string" },
                 "clear": { "type": "boolean", "default": false },
                 "submit": { "type": "boolean", "default": false },
-                "force": { "type": "boolean", "default": false }
             },
             "required": ["id", "text"]
         })),
@@ -403,7 +520,6 @@ fn tool_defs() -> Vec<Value> {
             "properties": {
                 "id": { "type": "string" },
                 "expression": { "type": "string" },
-                "force": { "type": "boolean", "default": false }
             },
             "required": ["id", "expression"]
         })),
@@ -411,6 +527,16 @@ fn tool_defs() -> Vec<Value> {
             "type": "object",
             "properties": { "id": { "type": "string" } },
             "required": ["id"]
+        })),
+        tool("vexor_browser_tabs", "Create, activate, or close a tab in a managed browser. url applies to new; tab_id is required for activate and close.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "action": { "type": "string", "enum": ["new", "activate", "close"] },
+                "tab_id": { "type": "string" },
+                "url": { "type": "string" }
+            },
+            "required": ["id", "action"]
         })),
         tool("vexor_decode", "Transform or smart-decode strings (smart, url_decode, base64_decode, jwt_decode, sha256, etc.).", json!({
             "type": "object",

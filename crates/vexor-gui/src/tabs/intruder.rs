@@ -8,7 +8,7 @@ use vexor_core::model::Flow;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, status_color, ACCENT, GREEN, RED, TEXT_MUTED};
+use crate::theme::{pill, status_color, GREEN, RED, TEXT_MUTED};
 
 pub struct IntruderTabState {
     pub name: String,
@@ -69,7 +69,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         // Top bar: Attack Config + Launch
         ui.horizontal(|ui| {
             if ui
-                .add(egui::Button::new(RichText::new("▶ Start Intruder").color(egui::Color32::BLACK).strong()).fill(ACCENT))
+                .add(egui::Button::new(RichText::new("▶ Start Intruder").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
                 .clicked()
             {
                 let set1: Vec<String> = app.intruder_state.payloads_1.lines().map(|s| s.to_string()).collect();

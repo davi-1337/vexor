@@ -88,6 +88,12 @@ pub struct IntruderJob {
     pub cancel: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedIntruderJob {
+    pub status: JobStatus,
+    pub results: Vec<IntruderResult>,
+}
+
 /// Splits a template on `§...§` markers into alternating literal segments and default values.
 pub fn parse_template(template: &str) -> Result<(Vec<String>, Vec<String>)> {
     let mut literals = Vec::new();

@@ -19,9 +19,9 @@ use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]
 struct Cli {
-    /// Project name or directory (default: "default")
-    #[arg(long, global = true, default_value = "default")]
-    project: String,
+    /// Project name or directory (defaults to the active project)
+    #[arg(long, global = true)]
+    project: Option<String>,
 
     #[command(subcommand)]
     cmd: Cmd,
@@ -44,6 +44,20 @@ enum Cmd {
     Mcp,
     /// Show running Vexor status
     Status,
+    /// List or switch projects
+    Project {
+        #[command(subcommand)]
+        action: ProjectCmd,
+    },
+    /// Show engine logs
+    Logs,
+    /// Send an ad-hoc raw HTTP request
+    Http {
+        /// Target URL/host (e.g. https://example.com:8443)
+        target: String,
+        /// Raw request file path, or '-' for stdin
+        file: String,
+    },
     /// Query captured flows using VQL
     Flows {
         #[arg(default_value = "")]
@@ -82,13 +96,19 @@ enum Cmd {
         /// Replay an existing flow id
         #[arg(long)]
         from_flow: Option<i64>,
+        /// Save the request as a persistent Repeater tab
+        #[arg(long)]
+        save: bool,
+        /// Name for the persistent Repeater tab
+        #[arg(long)]
+        name: Option<String>,
     },
-    /// List passive security findings
+    /// List AI/operator security reports
     Findings {
         #[arg(long)]
         clear: bool,
     },
-    /// Launch and control headless browsers
+    /// Launch and manage browsers
     Browser {
         #[command(subcommand)]
         action: BrowserCmd,
@@ -108,6 +128,12 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum ProjectCmd {
+    List,
+    Switch { name: String },
+}
+
+#[derive(Subcommand)]
 enum InterceptCmd {
     List,
     On {
@@ -124,19 +150,22 @@ enum InterceptCmd {
 #[derive(Subcommand)]
 enum BrowserCmd {
     List,
+    Detect,
     Launch {
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
+        executable: Option<String>,
+        #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
         url: Option<String>,
-        #[arg(long, default_value = "ai")]
-        control: String,
+        /// Launch a visible browser instead of the default headless mode
+        #[arg(long)]
+        headed: bool,
     },
     Stop { id: String },
     DataDir { id: String, path: PathBuf },
-    Control { id: String, mode: String },
     Nav { id: String, url: String },
     Snapshot { id: String },
     Screenshot { id: String, out: PathBuf },
@@ -168,7 +197,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let paths = Paths::new(None, &cli.project);
+    let paths = Paths::resolve(None, cli.project.as_deref());
 
     match cli.cmd {
         Cmd::Gui => {
@@ -176,7 +205,11 @@ async fn main() -> Result<()> {
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "vexor-gui.exe" } else { "vexor-gui" })));
             let bin = sibling.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("vexor-gui"));
-            let status = std::process::Command::new(bin).arg(&cli.project).status()?;
+            let mut command = std::process::Command::new(bin);
+            if let Some(project) = &cli.project {
+                command.arg(project);
+            }
+            let status = command.status()?;
             if !status.success() {
                 anyhow::bail!("vexor-gui exited with {status}");
             }
@@ -197,13 +230,13 @@ async fn main() -> Result<()> {
             let mut api_handle = start_api_server(engine.clone(), api.as_deref()).await?;
             eprintln!("Vexor API listening on http://{}", api_handle.info.addr);
             eprintln!("Vexor proxy listening on {}", engine.proxy_status().listen);
-            eprintln!("CA cert: {}", engine.paths.ca_cert().display());
+            eprintln!("CA cert: {}", engine.paths().ca_cert().display());
             tokio::signal::ctrl_c().await?;
             api_handle.shutdown();
             engine.shutdown().await;
         }
         Cmd::Mcp => {
-            run_mcp_stdio(&cli.project).await?;
+            run_mcp_stdio(cli.project.as_deref()).await?;
         }
         Cmd::Ca => {
             println!("{}", paths.ca_cert().display());
@@ -226,6 +259,31 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Status => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/status").await?)?);
+        }
+        Cmd::Project { action } => match action {
+            ProjectCmd::List => {
+                println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/projects").await?)?);
+            }
+            ProjectCmd::Switch { name } => {
+                println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/projects/switch", &json!({ "name": name })).await?)?);
+            }
+        },
+        Cmd::Logs => {
+            println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/logs").await?)?);
+        }
+        Cmd::Http { target, file } => {
+            let tgt = Target::parse(&target)?;
+            let raw = if file == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                std::fs::read_to_string(file)?
+            };
+            let res = c
+                .post("/api/v1/http/send", &json!({ "target": tgt, "raw_request": raw, "options": SendOptions::default() }))
+                .await?;
+            println!("{}", res.get("resp_raw").and_then(|x| x.as_str()).unwrap_or("(no response)"));
         }
         Cmd::Flows { query, limit, scope, json: as_json } => {
             let v = c
@@ -284,7 +342,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/intercept/resolve_all", &json!({ "action": "drop" })).await?)?);
             }
         },
-        Cmd::Repeater { target, file, from_flow } => {
+        Cmd::Repeater { target, file, from_flow, save, name } => {
             let (tgt, raw) = if let Some(fid) = from_flow {
                 let v = c.get(&format!("/api/v1/flows/{fid}")).await?;
                 let req = v.get("flow").and_then(|f| f.get("request")).ok_or_else(|| anyhow::anyhow!("missing request"))?;
@@ -305,8 +363,25 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 };
                 (tgt, raw)
             };
+            let tab_id = if save {
+                let body = if let Some(fid) = from_flow {
+                    json!({ "from_flow": fid, "name": name })
+                } else {
+                    json!({ "target": &tgt, "raw_request": &raw, "name": name })
+                };
+                let tab = c.post("/api/v1/repeater/tabs", &body).await?;
+                Some(
+                    tab.get("tab")
+                        .and_then(|t| t.get("id"))
+                        .and_then(|id| id.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("missing Repeater tab id"))?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
             let res = c
-                .post("/api/v1/repeater/send", &json!({ "target": tgt, "raw_request": raw, "options": SendOptions::default() }))
+                .post("/api/v1/repeater/send", &json!({ "tab_id": tab_id, "target": tgt, "raw_request": raw, "options": SendOptions::default() }))
                 .await?;
             println!("{}", res.get("resp_raw").and_then(|x| x.as_str()).unwrap_or("(no response)"));
         }
@@ -320,8 +395,9 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
         }
         Cmd::Browser { action } => match action {
             BrowserCmd::List => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/browsers").await?)?),
-            BrowserCmd::Launch { name, data_dir, url, control } => {
-                let v = c.post("/api/v1/browsers/launch", &json!({ "name": name, "data_dir": data_dir, "url": url, "control": control })).await?;
+            BrowserCmd::Detect => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/browsers/detected").await?)?),
+            BrowserCmd::Launch { name, executable, data_dir, url, headed } => {
+                let v = c.post("/api/v1/browsers/launch", &json!({ "name": name, "executable": executable, "data_dir": data_dir, "url": url, "headless": !headed })).await?;
                 println!("{}", serde_json::to_string_pretty(&v)?);
             }
             BrowserCmd::Stop { id } => {
@@ -329,9 +405,6 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
             }
             BrowserCmd::DataDir { id, path } => {
                 println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/data_dir"), &json!({ "data_dir": path })).await?)?);
-            }
-            BrowserCmd::Control { id, mode } => {
-                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/control"), &json!({ "control": mode })).await?)?);
             }
             BrowserCmd::Nav { id, url } => {
                 println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/navigate"), &json!({ "url": url })).await?)?);
@@ -346,13 +419,13 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 println!("Saved screenshot to {}", out.display());
             }
             BrowserCmd::Click { id, selector } => {
-                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/click"), &json!({ "selector": selector, "force": true })).await?)?);
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/click"), &json!({ "selector": selector })).await?)?);
             }
             BrowserCmd::Type { id, selector, text, submit } => {
-                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/type"), &json!({ "selector": selector, "text": text, "submit": submit, "force": true })).await?)?);
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/type"), &json!({ "selector": selector, "text": text, "submit": submit })).await?)?);
             }
             BrowserCmd::Eval { id, js } => {
-                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/eval"), &json!({ "expression": js, "force": true })).await?)?);
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/eval"), &json!({ "expression": js })).await?)?);
             }
             BrowserCmd::Cookies { id } => {
                 println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/browsers/{id}/cookies")).await?)?);

@@ -1,12 +1,13 @@
-//! Headless Chrome/Chromium browser manager.
+//! Headless Chromium-family browser manager with shared Human + AI control.
 //!
-//! Each managed browser gets:
-//! - a persistent or user-chosen `--user-data-dir` (`data_dir`),
-//! - its own ephemeral mitmproxy listen port so every HTTP/WS flow is tagged
-//!   with `browser: Some("b1")`,
-//! - a CDP WebSocket session with live JPEG screencast streaming,
-//! - a `Human` / `Ai` control mode switch, mouse/keyboard forwarding, and AI
-//!   automation actions (snapshot, click, type, eval, screenshot, cookies).
+//! - Auto-detects all compatible Chromium-based browsers on macOS, Linux, and Windows
+//!   (Chrome, Chromium, Brave, Edge, Vivaldi, Arc, Chrome Canary, Opera).
+//! - Both Human (via the live screencast viewport in `vexor-gui`) and AI (via MCP/CLI)
+//!   can launch and control multiple browsers simultaneously — no exclusive lock.
+//! - Every browser opens with a `user-data-dir` inside the active project
+//!   (`$HOME/.vexor/projects/<project>/browsers/<profile>/`) by default, can switch
+//!   `user-data-dir` profiles at runtime, and ALWAYS routes 100% of its HTTP/HTTPS/WS
+//!   traffic (including localhost) through its own dedicated mitmproxy listen port.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,12 +29,10 @@ use crate::events::{Event, Frame};
 use crate::http_raw::{send as raw_http_send, SendOptions, Target};
 use crate::model::now;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum ControlMode {
-    #[default]
-    Human,
-    Ai,
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedBrowser {
+    pub name: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,10 +47,10 @@ pub struct TabInfo {
 pub struct BrowserInfo {
     pub id: String,
     pub name: String,
+    pub executable: String,
     pub data_dir: String,
     pub proxy_port: u16,
     pub cdp_port: u16,
-    pub control: ControlMode,
     pub headless: bool,
     pub width: u32,
     pub height: u32,
@@ -63,11 +62,13 @@ pub struct BrowserInfo {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct LaunchBrowserOptions {
     pub name: Option<String>,
+    /// Optional explicit browser executable path (auto-detected if omitted).
+    pub executable: Option<String>,
+    /// Optional profile name under `<project>/browsers/<profile>` or explicit directory path.
     pub data_dir: Option<PathBuf>,
     pub url: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    pub control: Option<ControlMode>,
     pub headless: Option<bool>,
 }
 
@@ -91,10 +92,10 @@ struct TabState {
 struct BrowserEntry {
     id: String,
     name: String,
+    executable: String,
     data_dir: PathBuf,
     proxy_port: u16,
     cdp_port: u16,
-    control: ControlMode,
     headless: bool,
     width: u32,
     height: u32,
@@ -121,10 +122,10 @@ impl BrowserEntry {
         BrowserInfo {
             id: self.id.clone(),
             name: self.name.clone(),
+            executable: self.executable.clone(),
             data_dir: self.data_dir.display().to_string(),
             proxy_port: self.proxy_port,
             cdp_port: self.cdp_port,
-            control: self.control,
             headless: self.headless,
             width: self.width,
             height: self.height,
@@ -191,7 +192,7 @@ impl BrowserManager {
     pub async fn launch(
         &self,
         default_browsers_dir: &Path,
-        executable: Option<&str>,
+        fallback_executable: Option<&str>,
         default_width: u32,
         default_height: u32,
         opts: LaunchBrowserOptions,
@@ -204,7 +205,7 @@ impl BrowserManager {
             id,
             proxy_port,
             default_browsers_dir,
-            executable,
+            fallback_executable,
             default_width,
             default_height,
             opts,
@@ -219,25 +220,24 @@ impl BrowserManager {
         id: String,
         proxy_port: u16,
         default_browsers_dir: &Path,
-        executable: Option<&str>,
+        fallback_executable: Option<&str>,
         default_width: u32,
         default_height: u32,
         opts: LaunchBrowserOptions,
         on_ports_changed: impl FnOnce(Vec<u16>),
     ) -> Result<BrowserInfo> {
-        let exe = find_browser(executable)
-            .ok_or_else(|| anyhow!("Chrome/Chromium executable not found; configure browser_executable in Settings"))?;
+        let chosen_exe = opts.executable.as_deref().or(fallback_executable);
+        let exe = find_browser(chosen_exe).ok_or_else(|| {
+            anyhow!("No compatible Chromium/Chrome/Brave/Edge browser found; install Chrome/Chromium or set browser_executable in Settings")
+        })?;
 
-        let data_dir = opts
-            .data_dir
-            .unwrap_or_else(|| default_browsers_dir.join(&id));
+        let data_dir = resolve_profile_dir(default_browsers_dir, &id, opts.data_dir);
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("create browser data_dir {}", data_dir.display()))?;
 
         let width = opts.width.unwrap_or(default_width).max(320);
         let height = opts.height.unwrap_or(default_height).max(240);
         let headless = opts.headless.unwrap_or(true);
-        let control = opts.control.unwrap_or(ControlMode::Human);
         let name = opts.name.unwrap_or_else(|| format!("Browser {id}"));
         let cdp_port = reserve_ephemeral_port()?;
 
@@ -352,10 +352,10 @@ impl BrowserManager {
         let entry = BrowserEntry {
             id: id.clone(),
             name,
+            executable: exe.display().to_string(),
             data_dir,
             proxy_port,
             cdp_port,
-            control,
             headless,
             width,
             height,
@@ -530,7 +530,6 @@ impl BrowserManager {
                                 .unwrap_or_default()
                         };
                         if let Some(sess) = ev.session.as_deref() {
-                            // Auto-dismiss dialogs so headless tabs never deadlock navigation/eval.
                             cdp.send("Page.handleJavaScriptDialog", json!({ "accept": false }), Some(sess));
                         }
                         let _ = event_tx.send(Event::BrowserDialog {
@@ -626,19 +625,32 @@ impl BrowserManager {
     }
 
     /// Stops a browser and relaunches it with a new `--user-data-dir`, keeping
-    /// the same browser ID and proxy port attribution.
+    /// the same browser ID, executable, and proxy port attribution.
     pub async fn change_data_dir(
         &self,
         id: &str,
         new_data_dir: PathBuf,
         default_browsers_dir: &Path,
-        executable: Option<&str>,
+        fallback_executable: Option<&str>,
         on_ports_changed: impl FnOnce(Vec<u16>),
     ) -> Result<BrowserInfo> {
         let prev = {
             let map = self.browsers.lock();
             map.get(id)
-                .map(|b| (b.name.clone(), b.proxy_port, b.width, b.height, b.control, b.headless, b.active_tab.as_ref().and_then(|t| b.tabs.get(t)).map(|t| t.url.clone())))
+                .map(|b| {
+                    (
+                        b.name.clone(),
+                        b.executable.clone(),
+                        b.proxy_port,
+                        b.width,
+                        b.height,
+                        b.headless,
+                        b.active_tab
+                            .as_ref()
+                            .and_then(|t| b.tabs.get(t))
+                            .map(|t| t.url.clone()),
+                    )
+                })
                 .ok_or_else(|| anyhow!("browser {id} not found"))?
         };
         let removed = self.browsers.lock().remove(id);
@@ -649,18 +661,18 @@ impl BrowserManager {
         }
         self.launch_with_id(
             id.to_string(),
-            prev.1,
-            default_browsers_dir,
-            executable,
             prev.2,
+            default_browsers_dir,
+            fallback_executable,
             prev.3,
+            prev.4,
             LaunchBrowserOptions {
                 name: Some(prev.0),
+                executable: Some(prev.1),
                 data_dir: Some(new_data_dir),
                 url: prev.6,
-                width: Some(prev.2),
-                height: Some(prev.3),
-                control: Some(prev.4),
+                width: Some(prev.3),
+                height: Some(prev.4),
                 headless: Some(prev.5),
             },
             on_ports_changed,
@@ -668,31 +680,9 @@ impl BrowserManager {
         .await
     }
 
-    pub fn set_control(&self, id: &str, mode: ControlMode) -> Result<BrowserInfo> {
-        let info = {
-            let mut map = self.browsers.lock();
-            let b = map.get_mut(id).ok_or_else(|| anyhow!("browser {id} not found"))?;
-            b.control = mode;
-            b.info()
-        };
-        self.emit_browsers();
-        Ok(info)
-    }
-
-    fn session_for(&self, id: &str, require_mode: Option<ControlMode>, force: bool) -> Result<(Arc<Cdp>, String)> {
+    fn session_for(&self, id: &str) -> Result<(Arc<Cdp>, String)> {
         let map = self.browsers.lock();
         let b = map.get(id).ok_or_else(|| anyhow!("browser {id} not found"))?;
-        if !force {
-            if let Some(req_mode) = require_mode {
-                if b.control != req_mode {
-                    let cur = match b.control {
-                        ControlMode::Human => "human",
-                        ControlMode::Ai => "ai",
-                    };
-                    bail!("browser {id} is currently under {cur} control; switch control or pass force=true");
-                }
-            }
-        }
         let tab_id = b
             .active_tab
             .as_ref()
@@ -707,17 +697,17 @@ impl BrowserManager {
     }
 
     pub async fn navigate(&self, id: &str, url: &str) -> Result<Value> {
-        let (cdp, sid) = self.session_for(id, None, true)?;
+        let (cdp, sid) = self.session_for(id)?;
         cdp.call("Page.navigate", json!({ "url": url }), Some(&sid)).await
     }
 
     pub async fn reload(&self, id: &str) -> Result<Value> {
-        let (cdp, sid) = self.session_for(id, None, true)?;
+        let (cdp, sid) = self.session_for(id)?;
         cdp.call("Page.reload", json!({}), Some(&sid)).await
     }
 
     pub async fn history_go(&self, id: &str, delta: i64) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, None, true)?;
+        let (cdp, sid) = self.session_for(id)?;
         let hist = cdp.call("Page.getNavigationHistory", json!({}), Some(&sid)).await?;
         let cur = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
         let target_idx = cur + delta;
@@ -738,11 +728,7 @@ impl BrowserManager {
             map.get(id).ok_or_else(|| anyhow!("browser {id} not found"))?.cdp.clone()
         };
         let res = cdp
-            .call(
-                "Target.createTarget",
-                json!({ "url": url.unwrap_or("about:blank") }),
-                None,
-            )
+            .call("Target.createTarget", json!({ "url": url.unwrap_or("about:blank") }), None)
             .await?;
         let tid = res
             .get("targetId")
@@ -752,10 +738,7 @@ impl BrowserManager {
         let attached = cdp
             .call("Target.attachToTarget", json!({ "targetId": tid, "flatten": true }), None)
             .await?;
-        let sid = attached
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .map(String::from);
+        let sid = attached.get("sessionId").and_then(|v| v.as_str()).map(String::from);
         {
             let mut map = self.browsers.lock();
             if let Some(b) = map.get_mut(id) {
@@ -822,7 +805,7 @@ impl BrowserManager {
         self.get(id).ok_or_else(|| anyhow!("browser {id} gone"))
     }
 
-    // --------------------------------------------------------- Human input
+    // --------------------------------------------------------- Shared Input & Automation
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_mouse(
         &self,
@@ -835,7 +818,7 @@ impl BrowserManager {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Human), false)?;
+        let (cdp, sid) = self.session_for(id)?;
         let cdp_type = match kind {
             MouseKind::Move => "mouseMoved",
             MouseKind::Down => "mousePressed",
@@ -858,7 +841,7 @@ impl BrowserManager {
     }
 
     pub fn dispatch_key(&self, id: &str, kind: &str, key: &str, code: &str, text: Option<&str>, modifiers: i32) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Human), false)?;
+        let (cdp, sid) = self.session_for(id)?;
         if kind == "char" {
             if let Some(t) = text {
                 cdp.send("Input.insertText", json!({ "text": t }), Some(&sid));
@@ -866,7 +849,7 @@ impl BrowserManager {
             return Ok(());
         }
         let mut params = json!({
-            "type": kind, // keyDown | keyUp | rawKeyDown
+            "type": kind,
             "key": key,
             "code": code,
             "modifiers": modifiers,
@@ -882,9 +865,8 @@ impl BrowserManager {
         Ok(())
     }
 
-    // --------------------------------------------------------- AI actions
     pub async fn screenshot(&self, id: &str) -> Result<Vec<u8>> {
-        let (cdp, sid) = self.session_for(id, None, true)?;
+        let (cdp, sid) = self.session_for(id)?;
         let res = cdp
             .call("Page.captureScreenshot", json!({ "format": "png" }), Some(&sid))
             .await?;
@@ -892,8 +874,8 @@ impl BrowserManager {
         Ok(STANDARD.decode(b64)?)
     }
 
-    pub async fn eval(&self, id: &str, expression: &str, force: bool) -> Result<Value> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Ai), force)?;
+    pub async fn eval(&self, id: &str, expression: &str) -> Result<Value> {
+        let (cdp, sid) = self.session_for(id)?;
         let res = cdp
             .call(
                 "Runtime.evaluate",
@@ -958,11 +940,11 @@ impl BrowserManager {
             elements
           };
         })()"#;
-        self.eval(id, script, true).await
+        self.eval(id, script).await
     }
 
-    pub async fn click(&self, id: &str, selector: Option<&str>, x: Option<f32>, y: Option<f32>, force: bool) -> Result<Value> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Ai), force)?;
+    pub async fn click(&self, id: &str, selector: Option<&str>, x: Option<f32>, y: Option<f32>) -> Result<Value> {
+        let (cdp, sid) = self.session_for(id)?;
         let (cx, cy) = if let (Some(px), Some(py)) = (x, y) {
             (px, py)
         } else if let Some(sel) = selector {
@@ -992,8 +974,8 @@ impl BrowserManager {
         Ok(json!({ "clicked": { "x": cx, "y": cy } }))
     }
 
-    pub async fn type_text(&self, id: &str, selector: Option<&str>, text: &str, clear: bool, submit: bool, force: bool) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Ai), force)?;
+    pub async fn type_text(&self, id: &str, selector: Option<&str>, text: &str, clear: bool, submit: bool) -> Result<()> {
+        let (cdp, sid) = self.session_for(id)?;
         if let Some(sel) = selector {
             let sel_json = serde_json::to_string(sel)?;
             let js = format!(
@@ -1020,8 +1002,8 @@ impl BrowserManager {
         Ok(())
     }
 
-    pub async fn press_key(&self, id: &str, key: &str, force: bool) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Ai), force)?;
+    pub async fn press_key(&self, id: &str, key: &str) -> Result<()> {
+        let (cdp, sid) = self.session_for(id)?;
         let vk = virtual_key_code(key).unwrap_or(0);
         for kind in ["keyDown", "keyUp"] {
             cdp.call(
@@ -1034,8 +1016,8 @@ impl BrowserManager {
         Ok(())
     }
 
-    pub async fn scroll(&self, id: &str, dx: f32, dy: f32, force: bool) -> Result<()> {
-        let (cdp, sid) = self.session_for(id, Some(ControlMode::Ai), force)?;
+    pub async fn scroll(&self, id: &str, dx: f32, dy: f32) -> Result<()> {
+        let (cdp, sid) = self.session_for(id)?;
         cdp.call(
             "Input.dispatchMouseEvent",
             json!({ "type": "mouseWheel", "x": 100, "y": 100, "deltaX": dx, "deltaY": dy }),
@@ -1046,10 +1028,144 @@ impl BrowserManager {
     }
 
     pub async fn cookies(&self, id: &str) -> Result<Value> {
-        let (cdp, sid) = self.session_for(id, None, true)?;
+        let (cdp, sid) = self.session_for(id)?;
         let res = cdp.call("Network.getAllCookies", json!({}), Some(&sid)).await?;
         Ok(res.get("cookies").cloned().unwrap_or(Value::Array(vec![])))
     }
+}
+
+/// Resolves a profile directory:
+/// - `None` -> `<project>/browsers/<id>`
+/// - Relative single name (e.g. `"admin"`) -> `<project>/browsers/admin`
+/// - Absolute or multi-segment path -> used directly
+fn resolve_profile_dir(default_browsers_dir: &Path, id: &str, requested: Option<PathBuf>) -> PathBuf {
+    match requested {
+        None => default_browsers_dir.join(id),
+        Some(p) => {
+            let s = p.to_string_lossy();
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                default_browsers_dir.join(id)
+            } else if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+                p
+            } else {
+                default_browsers_dir.join(trimmed)
+            }
+        }
+    }
+}
+
+/// Lists saved browser profile folders inside a project's `browsers/` directory.
+pub fn list_profile_dirs(browsers_dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(browsers_dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Auto-detects all compatible Chromium-family browsers installed on macOS, Linux, or Windows.
+pub fn detect_browsers() -> Vec<DetectedBrowser> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push = |name: &str, path: PathBuf| {
+        if path.exists() {
+            let s = path.display().to_string();
+            if seen.insert(s.clone()) {
+                found.push(DetectedBrowser {
+                    name: name.to_string(),
+                    path: s,
+                });
+            }
+        }
+    };
+
+    if let Some(p) = std::env::var_os("VEXOR_BROWSER").filter(|s| !s.is_empty()) {
+        push("VEXOR_BROWSER (env)", PathBuf::from(p));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for (name, p) in [
+            ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("Google Chrome Canary", "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
+            ("Vivaldi", "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+            ("Arc", "/Applications/Arc.app/Contents/MacOS/Arc"),
+            ("Opera", "/Applications/Opera.app/Contents/MacOS/Opera"),
+        ] {
+            push(name, PathBuf::from(p));
+        }
+        if let Some(home) = dirs::home_dir() {
+            for (name, rel) in [
+                ("Google Chrome (User)", "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                ("Chromium (User)", "Applications/Chromium.app/Contents/MacOS/Chromium"),
+                ("Brave Browser (User)", "Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            ] {
+                push(name, home.join(rel));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cands: Vec<(&str, PathBuf)> = vec![
+            ("Google Chrome", PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+            ("Google Chrome (x86)", PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe")),
+            ("Microsoft Edge", PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")),
+            ("Microsoft Edge (x64)", PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe")),
+            ("Brave Browser", PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe")),
+            ("Vivaldi", PathBuf::from(r"C:\Program Files\Vivaldi\Application\vivaldi.exe")),
+        ];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            cands.push(("Google Chrome (User)", l.join(r"Google\Chrome\Application\chrome.exe")));
+            cands.push(("Chromium (User)", l.join(r"Chromium\Application\chrome.exe")));
+            cands.push(("Brave Browser (User)", l.join(r"BraveSoftware\Brave-Browser\Application\brave.exe")));
+            cands.push(("Vivaldi (User)", l.join(r"Vivaldi\Application\vivaldi.exe")));
+        }
+        for (name, pb) in cands {
+            push(name, pb);
+        }
+    }
+
+    for (name, bin) in [
+        ("Google Chrome", "google-chrome"),
+        ("Google Chrome Stable", "google-chrome-stable"),
+        ("Chromium", "chromium"),
+        ("Chromium Browser", "chromium-browser"),
+        ("Brave Browser", "brave-browser"),
+        ("Microsoft Edge", "microsoft-edge"),
+        ("Vivaldi", "vivaldi"),
+        ("Ungoogled Chromium", "ungoogled-chromium"),
+    ] {
+        if let Ok(p) = which::which(bin) {
+            push(name, p);
+        }
+    }
+
+    found
+}
+
+pub fn find_browser(configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = configured.filter(|s| !s.trim().is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+        if let Ok(w) = which::which(p) {
+            return Some(w);
+        }
+    }
+    detect_browsers().into_iter().next().map(|b| PathBuf::from(b.path))
 }
 
 fn reserve_ephemeral_port() -> Result<u16> {
@@ -1090,68 +1206,6 @@ async fn wait_for_cdp_ws(port: u16) -> Result<String> {
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-}
-
-pub fn find_browser(configured: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = configured.filter(|s| !s.trim().is_empty()) {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-        if let Ok(w) = which::which(p) {
-            return Some(w);
-        }
-    }
-    if let Some(p) = std::env::var_os("VEXOR_BROWSER") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for p in [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ] {
-            let pb = PathBuf::from(p);
-            if pb.exists() {
-                return Some(pb);
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cands = vec![
-            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-            PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            PathBuf::from(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
-        ];
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            cands.push(PathBuf::from(local).join(r"Google\Chrome\Application\chrome.exe"));
-        }
-        for pb in cands {
-            if pb.exists() {
-                return Some(pb);
-            }
-        }
-    }
-    for bin in [
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "brave-browser",
-        "microsoft-edge",
-    ] {
-        if let Ok(p) = which::which(bin) {
-            return Some(p);
-        }
-    }
-    None
 }
 
 fn virtual_key_code(key: &str) -> Option<i32> {

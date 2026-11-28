@@ -13,7 +13,6 @@ pub mod intruder;
 pub mod mitm;
 pub mod model;
 pub mod repeater;
-pub mod scanner;
 pub mod sitemap;
 pub mod store;
 

@@ -17,7 +17,7 @@ use crate::tabs::{
     repeater::RepeaterTabState,
     tools::ToolsState,
 };
-use crate::theme::{ACCENT, ACCENT_CYAN, AMBER, BG_DARK, GREEN, RED, TEXT_MUTED};
+use crate::theme::{accent, text_muted, ThemePreset, ThemeSettings, ACCENT_CYAN, AMBER, GREEN, RED};
 use crate::widgets::InspectorAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,12 @@ pub struct VexorApp {
     pub intruder_state: IntruderTabState,
     pub browsers_state: BrowsersTabState,
     pub tools: ToolsState,
+    pub theme_settings: ThemeSettings,
+    pub projects: Vec<vexor_core::config::ProjectInfo>,
+    pub new_project: String,
+    project_switching: bool,
+    theme_editor_open: bool,
+    pub focus_filter: bool,
     pub browser_textures: HashMap<String, LiveTexture>,
     events_rx: broadcast::Receiver<Event>,
     frames_rx: broadcast::Receiver<Frame>,
@@ -65,6 +71,8 @@ impl VexorApp {
         let intruder_state = IntruderTabState::default();
         let browsers_state = BrowsersTabState::new(&engine);
         let tools = ToolsState::new(&engine);
+        let theme_settings = ThemeSettings::load(&engine.paths().home);
+        let projects = engine.list_projects();
 
         Self {
             engine,
@@ -77,6 +85,12 @@ impl VexorApp {
             intruder_state,
             browsers_state,
             tools,
+            theme_settings,
+            projects,
+            new_project: String::new(),
+            project_switching: false,
+            theme_editor_open: false,
+            focus_filter: false,
             browser_textures: HashMap::new(),
             events_rx,
             frames_rx,
@@ -124,15 +138,93 @@ impl VexorApp {
 
     pub fn filter_history_by_browser(&mut self, browser_id: &str) {
         self.proxy_state.query = format!("browser:{browser_id}");
+        self.proxy_state.offset = 0;
         self.proxy_state.subtab = ProxySubTab::History;
         self.proxy_state.refresh_flows(&self.engine);
         self.tab = MainTab::Proxy;
     }
 
     pub fn jump_to_flow(&mut self, flow_id: FlowId) {
+        if !self.proxy_state.flows.iter().any(|f| f.id == flow_id) {
+            self.proxy_state.query = format!("id:{flow_id}");
+            self.proxy_state.offset = 0;
+            self.proxy_state.refresh_flows(&self.engine);
+        }
         self.proxy_state.select_flow(&self.engine, flow_id);
         self.proxy_state.subtab = ProxySubTab::History;
         self.tab = MainTab::Proxy;
+    }
+
+    fn switch_project(&mut self, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() || name == self.engine.project_name() || self.project_switching {
+            return;
+        }
+        self.project_switching = true;
+        self.toast = Some(format!("Opening project {name}…"));
+        let eng = self.engine.clone();
+        self.rt.spawn(async move {
+            if let Err(e) = eng.switch_project(&name).await {
+                eng.log("error", "project", format!("could not open '{name}': {e}"));
+            }
+        });
+    }
+
+    fn reload_project_state(&mut self, ctx: &Context) {
+        self.projects = self.engine.list_projects();
+        self.proxy_state = ProxyTabState::new(&self.engine);
+        self.proxy_state.refresh_flows(&self.engine);
+        self.repeater_state = RepeaterTabState::new(&self.engine);
+        self.intruder_state = IntruderTabState::default();
+        self.intruder_state.refresh(&self.engine);
+        self.browsers_state = BrowsersTabState::new(&self.engine);
+        self.tools = ToolsState::new(&self.engine);
+        self.browser_textures.clear();
+        self.project_switching = false;
+        self.toast = Some(format!("Project '{}' is active", self.engine.project_name()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("Vexor — [{}]", self.engine.project_name())));
+    }
+
+    fn apply_theme(&mut self, ctx: &Context) {
+        crate::theme::apply_theme(ctx, &self.theme_settings);
+        if let Err(e) = self.theme_settings.save(&self.engine.paths().home) {
+            self.toast = Some(format!("Could not save theme: {e}"));
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &Context) {
+        if !ctx.input(|i| i.modifiers.command) {
+            return;
+        }
+        let target = ctx.input(|i| {
+            if i.key_pressed(egui::Key::Num1) {
+                Some(MainTab::Proxy)
+            } else if i.key_pressed(egui::Key::Num2) {
+                Some(MainTab::Repeater)
+            } else if i.key_pressed(egui::Key::Num3) {
+                Some(MainTab::Intruder)
+            } else if i.key_pressed(egui::Key::Num4) {
+                Some(MainTab::Browsers)
+            } else if i.key_pressed(egui::Key::Num5) {
+                Some(MainTab::Findings)
+            } else if i.key_pressed(egui::Key::Num6) {
+                Some(MainTab::Decoder)
+            } else if i.key_pressed(egui::Key::Num7) {
+                Some(MainTab::Comparer)
+            } else if i.key_pressed(egui::Key::Num8) {
+                Some(MainTab::Settings)
+            } else {
+                None
+            }
+        });
+        if let Some(tab) = target {
+            self.tab = tab;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::K)) {
+            self.tab = MainTab::Proxy;
+            self.proxy_state.subtab = ProxySubTab::History;
+            self.focus_filter = true;
+        }
     }
 
     fn pump_events(&mut self, ctx: &Context) {
@@ -154,7 +246,7 @@ impl VexorApp {
                 Event::Browsers { browsers } => {
                     self.browsers_state.update_list(browsers);
                 }
-                Event::Finding { .. } => {
+                Event::FindingsChanged => {
                     self.tools.refresh_findings(&self.engine);
                 }
                 Event::RepeaterChanged => {
@@ -176,7 +268,18 @@ impl VexorApp {
                 Event::BrowserDialog { browser, kind, message, .. } => {
                     self.toast = Some(format!("[{browser}] JS {kind}: {message}"));
                 }
-                Event::Log { .. } => {}
+                Event::ProjectChanged { .. } => {
+                    self.reload_project_state(ctx);
+                    dirty_flows = false;
+                }
+                Event::Log { entry } => {
+                    if entry.level == "error" {
+                        if entry.source == "project" {
+                            self.project_switching = false;
+                        }
+                        self.toast = Some(format!("[{}] {}", entry.source, entry.msg));
+                    }
+                }
             }
         }
 
@@ -226,105 +329,193 @@ impl VexorApp {
 
 impl eframe::App for VexorApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_shortcuts(ctx);
         self.pump_events(ctx);
 
-        // Top Navigation & Status Bar
+        let panel_fill = ctx.style().visuals.window_fill;
+        let border = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
         egui::TopBottomPanel::top("vexor_top_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(BG_DARK)
-                    .inner_margin(egui::Margin::symmetric(12.0, 7.0))
-                    .stroke(egui::Stroke::new(1.0_f32, crate::theme::BORDER)),
+                    .fill(panel_fill)
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                    .stroke(egui::Stroke::new(1.0_f32, border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("◆ VEXOR").color(ACCENT).strong().size(15.5));
-                    ui.label(RichText::new(format!("/ {}", self.engine.paths.project)).color(TEXT_MUTED));
+                    ui.label(RichText::new("◆ VEXOR").color(accent(ui)).strong().size(17.0));
+                    ui.label(RichText::new("AI-NATIVE PROXY").small().color(text_muted(ui)));
                     ui.separator();
 
-                    let intercept_pending = self.engine.intercept.len();
-                    let browsers_cnt = self.browsers_state.browsers.len();
-                    let findings_cnt = self.tools.findings.len();
+                    ui.label(RichText::new("PROJECT").small().strong().color(text_muted(ui)));
+                    let mut selected_project = None;
+                    egui::ComboBox::from_id_salt("active_project")
+                        .selected_text(RichText::new(self.engine.project_name()).strong())
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for project in &self.projects {
+                                let active = project.name == self.engine.project_name();
+                                if ui.selectable_label(active, &project.name).clicked() && !active {
+                                    selected_project = Some(project.name.clone());
+                                }
+                            }
+                        });
+                    if let Some(name) = selected_project {
+                        self.switch_project(name);
+                    }
+                    if self.project_switching {
+                        ui.spinner();
+                    }
 
-                    let proxy_label = if intercept_pending > 0 {
-                        format!("Proxy ({intercept_pending})")
-                    } else {
-                        "Proxy".into()
-                    };
-                    let browsers_label = if browsers_cnt > 0 {
-                        format!("Browsers ({browsers_cnt})")
-                    } else {
-                        "Browsers".into()
-                    };
-                    let findings_label = if findings_cnt > 0 {
-                        format!("Findings ({findings_cnt})")
-                    } else {
-                        "Findings".into()
-                    };
-
-                    ui.selectable_value(&mut self.tab, MainTab::Proxy, proxy_label);
-                    ui.selectable_value(&mut self.tab, MainTab::Repeater, "Repeater");
-                    ui.selectable_value(&mut self.tab, MainTab::Intruder, "Intruder");
-                    ui.selectable_value(&mut self.tab, MainTab::Browsers, browsers_label);
-                    ui.selectable_value(&mut self.tab, MainTab::Decoder, "Decoder");
-                    ui.selectable_value(&mut self.tab, MainTab::Comparer, "Comparer");
-                    ui.selectable_value(&mut self.tab, MainTab::Findings, findings_label);
-                    ui.selectable_value(&mut self.tab, MainTab::Settings, "Settings & Scope");
+                    let create_response = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_project)
+                            .hint_text("new project")
+                            .desired_width(115.0),
+                    );
+                    let create_enter = create_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("＋ Create").clicked() || create_enter {
+                        let name = self.new_project.trim().to_string();
+                        if !name.is_empty() {
+                            self.switch_project(name);
+                            self.new_project.clear();
+                        }
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Proxy Start/Stop
                         if self.proxy_status.running {
                             if ui.button("Stop Proxy").clicked() {
                                 let eng = self.engine.clone();
-                                self.rt.spawn(async move {
-                                    eng.stop_proxy().await;
-                                });
+                                self.rt.spawn(async move { eng.stop_proxy().await });
                             }
                             crate::theme::pill(ui, &format!("● {}", self.proxy_status.listen), GREEN);
                         } else {
                             if ui.button(RichText::new("Start Proxy").color(GREEN)).clicked() {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move {
-                                    let _ = eng.start_proxy().await;
+                                    if let Err(e) = eng.start_proxy().await {
+                                        eng.log("error", "proxy", format!("start failed: {e}"));
+                                    }
                                 });
                             }
-                            crate::theme::pill(ui, "○ Proxy Stopped", RED);
+                            crate::theme::pill(ui, "○ Proxy stopped", RED);
                         }
 
-                        // Global Intercept Quick Toggle
-                        let s = self.engine.settings();
-                        let intercept_on = s.intercept_requests || s.intercept_responses;
-                        let btn_text = if intercept_on {
-                            if intercept_pending > 0 {
-                                format!("⏸ Intercept ON ({intercept_pending})")
-                            } else {
-                                "⏸ Intercept ON".into()
+                        ui.separator();
+                        if self.theme_settings.preset == ThemePreset::Custom && ui.small_button("Customize").clicked() {
+                            self.theme_editor_open = true;
+                        }
+                        let mut selected_theme = None;
+                        egui::ComboBox::from_id_salt("theme_preset")
+                            .selected_text(self.theme_settings.preset.label())
+                            .width(82.0)
+                            .show_ui(ui, |ui| {
+                                for preset in [ThemePreset::Light, ThemePreset::Dark, ThemePreset::Custom] {
+                                    if ui.selectable_value(&mut self.theme_settings.preset, preset, preset.label()).changed() {
+                                        selected_theme = Some(preset);
+                                    }
+                                }
+                            });
+                        if selected_theme.is_some() {
+                            self.apply_theme(ctx);
+                            if self.theme_settings.preset == ThemePreset::Custom {
+                                self.theme_editor_open = true;
                             }
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    let intercept_pending = self.engine.intercept.len();
+                    let browsers_cnt = self.browsers_state.browsers.len();
+                    let findings_cnt = self.tools.findings.len();
+                    let repeater_cnt = self.repeater_state.tabs.len();
+                    let proxy_label = if intercept_pending > 0 { format!("Proxy · {intercept_pending}") } else { "Proxy".into() };
+                    let repeater_label = if repeater_cnt > 0 { format!("Repeater · {repeater_cnt}") } else { "Repeater".into() };
+                    let browsers_label = if browsers_cnt > 0 { format!("Browsers · {browsers_cnt}") } else { "Browsers".into() };
+                    let findings_label = if findings_cnt > 0 { format!("Findings · {findings_cnt}") } else { "Findings".into() };
+
+                    ui.selectable_value(&mut self.tab, MainTab::Proxy, proxy_label).on_hover_text("HTTP history, Intercept, Site Map · Ctrl/Cmd+1");
+                    ui.selectable_value(&mut self.tab, MainTab::Repeater, repeater_label).on_hover_text("Persistent raw HTTP requests · Ctrl/Cmd+2");
+                    ui.selectable_value(&mut self.tab, MainTab::Intruder, "Intruder").on_hover_text("Parameterized batch testing · Ctrl/Cmd+3");
+                    ui.selectable_value(&mut self.tab, MainTab::Browsers, browsers_label).on_hover_text("Shared human + AI browsers · Ctrl/Cmd+4");
+                    ui.selectable_value(&mut self.tab, MainTab::Findings, findings_label).on_hover_text("AI-authored security reports · Ctrl/Cmd+5");
+                    ui.selectable_value(&mut self.tab, MainTab::Decoder, "Decoder").on_hover_text("Decode and transform payloads · Ctrl/Cmd+6");
+                    ui.selectable_value(&mut self.tab, MainTab::Comparer, "Comparer").on_hover_text("Compare payloads and responses · Ctrl/Cmd+7");
+                    ui.selectable_value(&mut self.tab, MainTab::Settings, "Settings").on_hover_text("Scope, proxy, browser defaults, logs · Ctrl/Cmd+8");
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if browsers_cnt > 0 {
+                            crate::theme::pill(ui, &format!("{browsers_cnt} shared browser(s)"), ACCENT_CYAN);
+                        }
+                        let settings = self.engine.settings();
+                        let intercept_on = settings.intercept_requests || settings.intercept_responses;
+                        let btn_text = if intercept_on {
+                            if intercept_pending > 0 { format!("Intercept ON · {intercept_pending}") } else { "Intercept ON".into() }
                         } else {
-                            "▶ Intercept OFF".into()
+                            "Intercept OFF".into()
                         };
+                        let normal_text = ui.visuals().text_color();
                         let btn = egui::Button::new(
                             RichText::new(btn_text)
-                                .color(if intercept_on { Color32::BLACK } else { Color32::WHITE })
+                                .color(if intercept_on { egui::Color32::BLACK } else { normal_text })
                                 .strong(),
                         )
-                        .fill(if intercept_on { AMBER } else { crate::theme::BG_ELEVATED });
+                        .fill(if intercept_on { AMBER } else { ui.visuals().widgets.inactive.bg_fill });
                         if ui.add(btn).clicked() {
                             let next = !intercept_on;
                             let _ = self.engine.set_intercept(Some(next), if next { None } else { Some(false) });
-                        }
-
-                        if browsers_cnt > 0 {
-                            crate::theme::pill(ui, &format!("{browsers_cnt} Browser(s)"), ACCENT_CYAN);
                         }
                     });
                 });
             });
 
-        // Bottom Toast / Status Footer
+        let ca_path = self.engine.paths().ca_cert().display().to_string();
+        egui::TopBottomPanel::bottom("vexor_status_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(panel_fill)
+                    .inner_margin(egui::Margin::symmetric(14.0, 4.0))
+                    .stroke(egui::Stroke::new(1.0_f32, border)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("● {}", self.engine.project_name())).color(accent(ui)).small().strong());
+                    ui.separator();
+                    if self.proxy_status.running {
+                        crate::theme::pill(ui, &self.proxy_status.listen, GREEN);
+                    } else {
+                        crate::theme::pill(ui, "proxy offline", RED);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} visible · {} findings · {} browsers",
+                            self.proxy_state.total_flows,
+                            self.tools.findings.len(),
+                            self.browsers_state.browsers.len()
+                        ))
+                        .small()
+                        .color(text_muted(ui)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let modifier = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+                        ui.label(
+                            RichText::new(format!("{modifier}+1…8 tabs · {modifier}+K filter"))
+                                .small()
+                                .color(text_muted(ui)),
+                        );
+                        ui.separator();
+                        if ui.small_button("Copy CA").on_hover_text(&ca_path).clicked() {
+                            ui.output_mut(|output| output.copied_text = ca_path.clone());
+                        }
+                        ui.label(RichText::new(self.theme_settings.preset.label()).small().color(text_muted(ui)));
+                    });
+                });
+            });
+
         if let Some(msg) = self.toast.clone() {
             egui::TopBottomPanel::bottom("vexor_toast")
-                .frame(egui::Frame::none().fill(BG_DARK).inner_margin(egui::Margin::symmetric(12.0, 4.0)))
+                .frame(egui::Frame::none().fill(panel_fill).inner_margin(egui::Margin::symmetric(14.0, 5.0)))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&msg).color(AMBER));
@@ -335,7 +526,6 @@ impl eframe::App for VexorApp {
                 });
         }
 
-        // Active Tab Body
         match self.tab {
             MainTab::Proxy => crate::tabs::proxy::show(self, ctx),
             MainTab::Repeater => crate::tabs::repeater::show(self, ctx),
@@ -346,7 +536,29 @@ impl eframe::App for VexorApp {
             MainTab::Findings => crate::tabs::tools::show_findings(self, ctx),
             MainTab::Settings => crate::tabs::tools::show_settings(self, ctx),
         }
+
+        let mut theme_open = self.theme_editor_open;
+        let mut theme_changed = false;
+        egui::Window::new("Custom theme")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut theme_open)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Colors are saved globally and applied immediately.").color(text_muted(ui)));
+                ui.add_space(8.0);
+                theme_changed |= crate::theme::color_picker(ui, "Accent", &mut self.theme_settings.custom.accent);
+                theme_changed |= crate::theme::color_picker(ui, "Background", &mut self.theme_settings.custom.background);
+                theme_changed |= crate::theme::color_picker(ui, "Panels", &mut self.theme_settings.custom.panel);
+                theme_changed |= crate::theme::color_picker(ui, "Text", &mut self.theme_settings.custom.text);
+                ui.add_space(8.0);
+                if ui.button("Reset custom palette").clicked() {
+                    self.theme_settings.custom = Default::default();
+                    theme_changed = true;
+                }
+            });
+        self.theme_editor_open = theme_open;
+        if theme_changed {
+            self.apply_theme(ctx);
+        }
     }
 }
-
-use egui::Color32;

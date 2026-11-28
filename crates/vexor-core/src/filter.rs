@@ -72,7 +72,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("time", "duration in ms"),
     ("port", "destination port"),
     ("scheme", "http / https"),
-    ("source", "proxy / repeater / intruder"),
+    ("source", "proxy / logger / repeater / intruder"),
     ("browser", "Vexor browser id (b1, b2...)"),
     ("title", "HTML title"),
     ("tag", "flow tag"),

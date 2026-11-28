@@ -7,20 +7,23 @@
 ## Highlights
 
 - **MITM HTTP/1.1, HTTP/2 & WebSocket Proxy**: Powered by an embedded `mitmproxy` bridge addon (`vexor_addon.py`) streaming flows over NDJSON with live request/response interception, editing, dropping, wire-level Match & Replace rules, and runtime dynamic ports.
-- **Managed Headless Browsers with Shared Human + AI Control**:
-  - Launch multiple isolated headless Chrome/Chromium instances (`b1`, `b2`, …).
-  - **Change `data_dir` Anytime**: Point any browser at a custom `--user-data-dir` (or hot-swap it live) while Vexor guarantees 100% of its HTTP/HTTPS/WebSocket traffic (even `localhost`) routes through Vexor's proxy.
+- **Multiple Isolated Projects**: Switch the live engine between projects from the desktop dropdown or MCP/CLI. Each project has its own SQLite history, scope, findings, Repeater tabs, and `browsers/<profile>/` user-data-dirs.
+- **AI-First Findings**: Findings are concise, operator/AI-authored security reports with Summary, Steps to Reproduce, Impact, and one or more captured reproduction flows. Reports are created only after verification, never generated automatically from traffic.
+- **Shared Human + AI Browser Control**:
+  - Launch multiple isolated headless or visible Chrome/Chromium instances (`b1`, `b2`, …); humans and AI can drive the same browsers simultaneously, without mode handovers.
+  - **Automatic Browser Detection**: Detects Chrome, Chromium, Brave, Edge, Vivaldi, Arc, Opera, and other Chromium-family executables on macOS, Linux, and Windows.
+  - **Per-Project Profiles**: Every browser opens with a project-scoped `user-data-dir`; switch to another saved profile or any custom directory at runtime while keeping dedicated proxy routing.
   - **Per-Browser Attribution**: Each browser gets its own ephemeral proxy port so every captured request is tagged (`browser:b1`).
-  - **Interactive Live Viewport in Desktop UI**: Watch live CDP screencasts inside the `Browsers` tab and toggle **`Human Control` <-> `AI Control`** with one click — click, drag, scroll, and type directly into the headless browser from the desktop app, or let your AI agent drive via DOM snapshots, CSS selectors, and JS evaluation.
-- **VQL (Vexor Query Language)**: Slice HTTP history effortlessly (`host:api method:POST status:2xx -ext:png browser:b1 resp:"token"`).
+  - **Interactive Live Viewport in Desktop UI**: Watch live CDP screencasts and use mouse, keyboard, scroll, tabs, DOM snapshots, and JS evaluation alongside MCP automation.
+- **VQL (Vexor Query Language)**: Slice HTTP history with host/method/status/source/browser-aware filters (`host:api method:POST source:logger browser:b1 -ext:png`).
 - **Burp-Class Tooling**:
-  - **Proxy**: Intercept Queue, virtualized HTTP History table, hierarchical Site Map, and Match & Replace rules.
-  - **Repeater**: Multi-tab byte-exact raw HTTP/1.x client over TCP/TLS with custom SNI, optional manual `Content-Length`, and per-tab history.
+  - **Proxy**: Filterable, paginated virtualized HTTP history, Intercept Queue, hierarchical Site Map, and Match & Replace rules.
+  - **Repeater & Logger**: Multi-tab byte-exact raw HTTP/1.x replay. AI probes can be sent through the Logger without creating tabs; persistent Repeater tabs are reserved for important workflows.
   - **Intruder**: `Sniper`, `BatteringRam`, `Pitchfork`, and `ClusterBomb` attacks using `§payload§` markers, concurrency controls, and response grep matching.
-  - **Passive Scanner**: Non-intrusive detection of permissive CORS, insecure cookies, leaked secrets/AWS keys/private keys, JWTs in URLs, open redirect candidates, mixed content, and SQL/stack trace disclosures.
   - **Decoder & Comparer**: Smart multi-layer decoder (JWT, URL, Base64, Hex, HTML, Unicode, MD5/SHA hashes) and line-level response diffing.
+  - **Themes**: Light theme by default, dark theme, and a persisted custom palette editor.
 - **AI-First Integration**:
-  - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`.
+  - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`; exposes projects, browser control, Logger sends, selective Repeater tabs, findings CRUD, and logs.
   - **Agent Skill**: Ready-to-use skill in [`skill/SKILL.md`](skill/SKILL.md) and [`.agent/skills/vexor/SKILL.md`](.agent/skills/vexor/SKILL.md).
 
 ---
@@ -54,14 +57,19 @@ cargo build --release
 
 ```bash
 vexor status
-vexor flows 'host:example.com status:2xx -ext:png' --limit 50
+vexor project list
+vexor project switch bugbounty-beta
+vexor flows 'host:example.com status:2xx source:logger -ext:png' --limit 50
 vexor flow 1
 vexor flow 1 --curl
-vexor browser launch --name "UserA" --data-dir ~/.vexor/profiles/user-a --url https://example.com --control ai
+vexor browser detect
+vexor browser launch --name "UserA" --data-dir user-a --url https://example.com
+vexor browser launch --name "UserB" --data-dir /tmp/user-b --url https://example.com --headed
 vexor browser snapshot b1
-vexor browser data-dir b1 ~/.vexor/profiles/user-b
-vexor browser control b1 human
-vexor repeater --from-flow 1
+vexor browser data-dir b1 user-b
+vexor http https://api.example.com probe.http
+vexor repeater https://api.example.com req.http --save --name "IDOR check"
+vexor logs
 vexor decode smart "JTNDc2NyaXB0JTNFYWxlcnQoMSklM0Mvc2NyaXB0JTNF"
 vexor findings
 ```
@@ -89,7 +97,7 @@ Add Vexor to your MCP client configuration (`claude_desktop_config.json`, Cursor
 
 ```text
 crates/
-  vexor-core/     Core engine, mitmproxy bridge, SQLite store, VQL, raw HTTP, scanner, CDP browser manager
+  vexor-core/     Core engine, mitmproxy bridge, SQLite store, VQL, raw HTTP, shared CDP browsers, AI reports
   vexor-server/   Local REST + WebSocket API server, HTTP client, and MCP stdio server
   vexor-cli/      `vexor` CLI, headless daemon, and MCP launcher
   vexor-gui/      Cross-platform `egui`/`eframe` desktop application (`vexor-gui`)

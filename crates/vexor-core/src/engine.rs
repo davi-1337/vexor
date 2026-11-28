@@ -1,5 +1,6 @@
-//! Central VexorEngine orchestrator tying together mitmproxy, SQLite Store,
-//! Intercept queue, Passive scanner, SiteMap, Repeater, Intruder and Browsers.
+//! Central VexorEngine orchestrator tying together mitmproxy, `$HOME/.vexor`
+//! multi-project SQLite stores, Intercept queue, Logger, SiteMap, Findings
+//! reports, Repeater, Intruder and Shared Human+AI Managed Browsers.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -8,35 +9,37 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::json;
 use tokio::sync::{broadcast, Semaphore};
 
-use crate::browser::{BrowserInfo, BrowserManager, ControlMode, LaunchBrowserOptions, MouseKind};
+use crate::browser::{
+    detect_browsers, list_profile_dirs, BrowserInfo, BrowserManager, DetectedBrowser,
+    LaunchBrowserOptions, MouseKind,
+};
 use crate::comparer::{diff_lines, DiffSummary};
-use crate::config::{MatchReplaceRule, Paths, Scope, Settings};
+use crate::config::{sanitize_project_name, MatchReplaceRule, Paths, ProjectInfo, Scope, Settings};
 use crate::events::{Event, Frame, ProxyStatus};
 use crate::filter::Filter;
 use crate::http_raw::{parse_request, send as raw_send, SendOptions, Target};
 use crate::intercept::{InterceptAction, InterceptItem, InterceptQueue, InterceptResolution};
 use crate::intruder::{
     execute_one, expand_requests, initial_job_status, IntruderConfig, IntruderJob, IntruderResult, JobStatus,
+    SavedIntruderJob,
 };
 use crate::mitm::{serialize_request_edit, serialize_response_edit, BridgeIn, MitmHandle};
-use crate::model::{now, Flow, FlowId, FlowSource, FlowSummary, Finding, LogEntry, WsMessage};
+use crate::model::{now, Finding, Flow, FlowId, FlowSource, FlowSummary, LogEntry, Severity, WsMessage};
 use crate::repeater::{make_entry, RepeaterEntry, RepeaterState, RepeaterTab};
-use crate::scanner::PassiveScanner;
 use crate::sitemap::{build_sitemap, SiteMapNode};
 use crate::store::Store;
 
 pub struct VexorEngine {
-    pub paths: Paths,
-    pub store: Arc<Store>,
+    paths: RwLock<Paths>,
+    store: RwLock<Arc<Store>>,
     settings: Mutex<Settings>,
     mitm: Arc<MitmHandle>,
     pub browsers: Arc<BrowserManager>,
     pub intercept: Arc<InterceptQueue>,
-    scanner: PassiveScanner,
     repeater: Mutex<RepeaterState>,
     intruder_jobs: Arc<Mutex<HashMap<String, IntruderJob>>>,
     summaries: Mutex<Vec<FlowSummary>>,
@@ -49,10 +52,12 @@ pub struct VexorEngine {
 impl VexorEngine {
     pub fn open(paths: Paths) -> Result<Arc<Self>> {
         paths.ensure()?;
+        let _ = paths.save_active_project();
         let store = Arc::new(Store::open(&paths.db())?);
         let settings: Settings = store.kv_get_json("settings").unwrap_or_default();
         let mut repeater: RepeaterState = store.kv_get_json("repeater").unwrap_or_default();
         repeater.ensure_non_empty();
+        let intruder_map = load_saved_intruder_jobs(&store);
 
         let (events_tx, _) = broadcast::channel(4096);
         let (frames_tx, _) = broadcast::channel(256);
@@ -60,7 +65,9 @@ impl VexorEngine {
         let mut summaries = Vec::new();
         let mut uid_to_id = HashMap::new();
         store.for_each_flow(|f| {
-            let in_scope = settings.scope.contains(&f.request.host, f.request.port, &f.request.path, &f.request.url());
+            let in_scope = settings
+                .scope
+                .contains(&f.request.host, f.request.port, &f.request.path, &f.request.url());
             uid_to_id.insert(f.uid.clone(), f.id);
             summaries.push(f.summary(in_scope));
         })?;
@@ -68,21 +75,154 @@ impl VexorEngine {
         let browsers = Arc::new(BrowserManager::new(events_tx.clone(), frames_tx.clone()));
 
         Ok(Arc::new(Self {
-            paths,
-            store,
+            paths: RwLock::new(paths),
+            store: RwLock::new(store),
             settings: Mutex::new(settings),
             mitm: Arc::new(MitmHandle::empty()),
             browsers,
             intercept: Arc::new(InterceptQueue::new()),
-            scanner: PassiveScanner::new(),
             repeater: Mutex::new(repeater),
-            intruder_jobs: Arc::new(Mutex::new(HashMap::new())),
+            intruder_jobs: Arc::new(Mutex::new(intruder_map)),
             summaries: Mutex::new(summaries),
             uid_to_id: Mutex::new(uid_to_id),
             logs: Mutex::new(VecDeque::with_capacity(500)),
             events_tx,
             frames_tx,
         }))
+    }
+
+    pub fn paths(&self) -> Paths {
+        self.paths.read().clone()
+    }
+
+    pub fn project_name(&self) -> String {
+        self.paths.read().project.clone()
+    }
+
+    pub fn store(&self) -> Arc<Store> {
+        self.store.read().clone()
+    }
+
+    // --------------------------------------------------------- Multi-Project Management
+    pub fn list_projects(&self) -> Vec<ProjectInfo> {
+        self.paths.read().list_project_infos()
+    }
+
+    pub fn delete_project(&self, name: &str) -> Result<()> {
+        self.paths.read().delete_project_dir(name)
+    }
+
+    /// Switches the running engine to another project under `$HOME/.vexor/projects/<name>/`
+    /// (creating it if it doesn't exist), reloading its SQLite database, flows, findings,
+    /// repeater tabs, intruder jobs and settings live without restarting Vexor.
+    pub async fn switch_project(self: &Arc<Self>, name: &str) -> Result<ProjectInfo> {
+        let safe_name = sanitize_project_name(name).map_err(|e| anyhow!(e))?;
+        if safe_name == self.project_name() {
+            return self
+                .list_projects()
+                .into_iter()
+                .find(|p| p.name == safe_name)
+                .ok_or_else(|| anyhow!("active project '{safe_name}' is unavailable"));
+        }
+        let home = self.paths.read().home.clone();
+        let new_paths = Paths::new(Some(home), &safe_name);
+        new_paths.ensure()?;
+        new_paths.save_active_project()?;
+
+        // Stop active browsers belonging to the previous project and flush pending intercepts.
+        self.browsers.stop_all().await;
+        for rid in self.intercept.resolve_all(InterceptAction::Forward) {
+            self.emit(Event::InterceptResolved { rid });
+        }
+
+        let old_settings = self.settings();
+        let new_store = Arc::new(Store::open(&new_paths.db())?);
+        let mut new_settings: Settings = new_store.kv_get_json("settings").unwrap_or_else(|| {
+            // Inherit proxy host/port on brand new projects so an active proxy port stays predictable.
+            Settings {
+                proxy_host: old_settings.proxy_host.clone(),
+                proxy_port: old_settings.proxy_port,
+                ..Settings::default()
+            }
+        });
+        let _ = new_store.kv_set_json("settings", &new_settings);
+
+        let mut new_repeater: RepeaterState = new_store.kv_get_json("repeater").unwrap_or_default();
+        new_repeater.ensure_non_empty();
+        let new_intruder = load_saved_intruder_jobs(&new_store);
+
+        let mut summaries = Vec::new();
+        let mut uid_to_id = HashMap::new();
+        new_store.for_each_flow(|f| {
+            let in_scope = new_settings
+                .scope
+                .contains(&f.request.host, f.request.port, &f.request.path, &f.request.url());
+            uid_to_id.insert(f.uid.clone(), f.id);
+            summaries.push(f.summary(in_scope));
+        })?;
+
+        // Cancel any running Intruder jobs from previous project.
+        for j in self.intruder_jobs.lock().values() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+
+        {
+            *self.paths.write() = new_paths.clone();
+            *self.store.write() = new_store;
+            *self.settings.lock() = new_settings.clone();
+            *self.repeater.lock() = new_repeater;
+            *self.intruder_jobs.lock() = new_intruder;
+            *self.summaries.lock() = summaries;
+            *self.uid_to_id.lock() = uid_to_id;
+        }
+
+        // Update api.json project metadata if present on disk.
+        let api_file = new_paths.api_file();
+        if let Ok(raw) = std::fs::read_to_string(&api_file) {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                v["project"] = json!(safe_name);
+                if let Ok(updated) = serde_json::to_string_pretty(&v) {
+                    let _ = std::fs::write(&api_file, updated);
+                }
+            }
+        }
+
+        // Sync or restart mitmproxy if proxy bind/upstream changed while running.
+        if self.mitm.status().running {
+            let bind_changed = old_settings.proxy_host != new_settings.proxy_host
+                || old_settings.proxy_port != new_settings.proxy_port
+                || old_settings.upstream_proxy != new_settings.upstream_proxy;
+            if bind_changed {
+                if let Err(e) = self.start_proxy().await {
+                    // Restore previous port if new port is busy
+                    self.log("warn", "proxy", format!("could not rebind proxy on switch: {e}"));
+                    new_settings.proxy_host = old_settings.proxy_host;
+                    new_settings.proxy_port = old_settings.proxy_port;
+                }
+            } else {
+                self.mitm.push_config(&new_settings, &[]);
+            }
+        }
+
+        self.log("info", "project", format!("switched active project to '{safe_name}' ({})", new_paths.project_dir.display()));
+        self.emit(Event::ProjectChanged { project: safe_name.clone() });
+        self.emit(Event::SettingsChanged);
+        self.emit(Event::RepeaterChanged);
+        self.emit(Event::FlowsCleared);
+
+        let info = new_paths
+            .list_project_infos()
+            .into_iter()
+            .find(|p| p.name == safe_name)
+            .unwrap_or(ProjectInfo {
+                name: safe_name,
+                dir: new_paths.project_dir.display().to_string(),
+                db_path: new_paths.db().display().to_string(),
+                size_bytes: 0,
+                active: true,
+                updated_ts: None,
+            });
+        Ok(info)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
@@ -123,12 +263,11 @@ impl VexorEngine {
     }
 
     pub fn update_settings(&self, new_settings: Settings) -> Result<()> {
-        self.store.kv_set_json("settings", &new_settings)?;
+        self.store().kv_set_json("settings", &new_settings)?;
         {
             let mut s = self.settings.lock();
             *s = new_settings.clone();
         }
-        // Recompute in_scope flags across summaries.
         {
             let mut sums = self.summaries.lock();
             for s in sums.iter_mut() {
@@ -169,6 +308,7 @@ impl VexorEngine {
     }
 
     pub async fn start_proxy(self: &Arc<Self>) -> Result<ProxyStatus> {
+        let paths = self.paths();
         let settings = self.settings();
         let extra = self.browsers.proxy_ports();
         let eng = Arc::clone(self);
@@ -176,7 +316,7 @@ impl VexorEngine {
 
         self.mitm
             .start(
-                &self.paths,
+                &paths,
                 &settings,
                 extra,
                 move |msg| {
@@ -208,6 +348,7 @@ impl VexorEngine {
     }
 
     fn handle_bridge_msg(self: &Arc<Self>, msg: BridgeIn) {
+        let store = self.store();
         match msg {
             BridgeIn::Hello { pid, protocol } => {
                 self.log("info", "mitm", format!("bridge connected (pid={pid}, protocol={protocol})"));
@@ -244,7 +385,7 @@ impl VexorEngine {
                         }
                     }
                 }
-                if let Ok(id) = self.store.insert_flow(&flow) {
+                if let Ok(id) = store.insert_flow(&flow) {
                     let mut stored = flow;
                     stored.id = id;
                     let summary = stored.summary(in_scope);
@@ -262,8 +403,8 @@ impl VexorEngine {
                     (Some(a), Some(b)) if b >= a => Some((b - a) * 1000.0),
                     _ => None,
                 };
-                if self.store.set_response(flow_id, &resp, duration_ms).is_ok() {
-                    if let Ok(Some(flow)) = self.store.get_flow(flow_id) {
+                if store.set_response(flow_id, &resp, duration_ms).is_ok() {
+                    if let Ok(Some(flow)) = store.get_flow(flow_id) {
                         let settings = self.settings();
                         let in_scope = settings
                             .scope
@@ -276,22 +417,13 @@ impl VexorEngine {
                             }
                         }
                         self.emit(Event::FlowUpdated { flow: summary });
-
-                        if settings.scanner_enabled {
-                            for mut finding in self.scanner.scan(&flow) {
-                                if let Ok(fid) = self.store.insert_finding(&finding) {
-                                    finding.id = fid;
-                                    self.emit(Event::Finding { finding });
-                                }
-                            }
-                        }
                     }
                 }
             }
             BridgeIn::Error { id: uid, msg } => {
                 if let Some(flow_id) = self.uid_to_id.lock().get(&uid).copied() {
-                    let _ = self.store.set_error(flow_id, &msg);
-                    if let Ok(Some(flow)) = self.store.get_flow(flow_id) {
+                    let _ = store.set_error(flow_id, &msg);
+                    if let Ok(Some(flow)) = store.get_flow(flow_id) {
                         let in_scope = self
                             .settings()
                             .scope
@@ -380,7 +512,7 @@ impl VexorEngine {
             }
             BridgeIn::WsStart { id: uid } => {
                 if let Some(flow_id) = self.uid_to_id.lock().get(&uid).copied() {
-                    let _ = self.store.set_websocket(flow_id);
+                    let _ = store.set_websocket(flow_id);
                     if let Some(slot) = self.summaries.lock().iter_mut().find(|s| s.id == flow_id) {
                         slot.is_websocket = true;
                         self.emit(Event::FlowUpdated { flow: slot.clone() });
@@ -401,7 +533,7 @@ impl VexorEngine {
                         is_text,
                         content: bytes,
                     };
-                    if let Ok(mid) = self.store.insert_ws(&msg) {
+                    if let Ok(mid) = store.insert_ws(&msg) {
                         msg.id = mid;
                         self.emit(Event::WsMessage { message: msg });
                     }
@@ -427,6 +559,7 @@ impl VexorEngine {
     // --------------------------------------------------------- Flows & History
     pub fn query_flows(&self, query: &str, limit: usize, offset: usize, scope_only: bool) -> Result<(Vec<FlowSummary>, usize)> {
         let filter = Filter::parse(query).map_err(|e| anyhow!("VQL syntax error: {e}"))?;
+        let store = self.store();
         let sums = self.summaries.lock();
         let mut matched: Vec<FlowSummary> = Vec::new();
         for s in sums.iter().rev() {
@@ -436,7 +569,7 @@ impl VexorEngine {
             let ok = if filter.is_empty() {
                 true
             } else {
-                filter.matches(s, &mut || self.store.get_flow(s.id).ok().flatten())
+                filter.matches(s, &mut || store.get_flow(s.id).ok().flatten())
             };
             if ok {
                 matched.push(s.clone());
@@ -448,16 +581,17 @@ impl VexorEngine {
     }
 
     pub fn get_flow(&self, id: FlowId) -> Result<Option<Flow>> {
-        self.store.get_flow(id)
+        self.store().get_flow(id)
     }
 
     pub fn get_ws_messages(&self, flow_id: Option<FlowId>, limit: usize) -> Result<Vec<WsMessage>> {
-        self.store.list_ws(flow_id, limit)
+        self.store().list_ws(flow_id, limit)
     }
 
     pub fn annotate_flow(&self, id: FlowId, tags: Vec<String>, notes: String, highlight: Option<String>) -> Result<FlowSummary> {
-        self.store.set_meta(id, &tags, &notes, highlight.as_deref())?;
-        let flow = self.store.get_flow(id)?.ok_or_else(|| anyhow!("flow {id} not found"))?;
+        let store = self.store();
+        store.set_meta(id, &tags, &notes, highlight.as_deref())?;
+        let flow = store.get_flow(id)?.ok_or_else(|| anyhow!("flow {id} not found"))?;
         let in_scope = self
             .settings()
             .scope
@@ -471,14 +605,14 @@ impl VexorEngine {
     }
 
     pub fn delete_flows(&self, ids: &[FlowId]) -> Result<()> {
-        self.store.delete_flows(ids)?;
+        self.store().delete_flows(ids)?;
         self.summaries.lock().retain(|s| !ids.contains(&s.id));
         self.emit(Event::FlowsDeleted { ids: ids.to_vec() });
         Ok(())
     }
 
     pub fn clear_flows(&self) -> Result<()> {
-        self.store.clear_flows()?;
+        self.store().clear_flows()?;
         self.summaries.lock().clear();
         self.uid_to_id.lock().clear();
         self.emit(Event::FlowsCleared);
@@ -521,7 +655,7 @@ impl VexorEngine {
             highlight: None,
             client: Some("vexor".into()),
         };
-        if let Ok(id) = self.store.insert_flow(&flow) {
+        if let Ok(id) = self.store().insert_flow(&flow) {
             flow.id = id;
             let summary = flow.summary(in_scope);
             self.uid_to_id.lock().insert(flow.uid.clone(), id);
@@ -532,15 +666,102 @@ impl VexorEngine {
         None
     }
 
-    // --------------------------------------------------------- Findings
+    // --------------------------------------------------------- Findings (AI / Operator Reports)
     pub fn findings(&self) -> Result<Vec<Finding>> {
-        self.store.list_findings()
+        self.store().list_findings()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_finding(
+        &self,
+        severity: Severity,
+        title: String,
+        host: String,
+        path: String,
+        summary: String,
+        steps_to_reproduce: String,
+        impact: String,
+        flow_ids: Vec<FlowId>,
+    ) -> Result<Finding> {
+        let mut f = Finding {
+            id: 0,
+            ts: now(),
+            severity,
+            title,
+            host,
+            path,
+            summary,
+            steps_to_reproduce,
+            impact,
+            flow_ids,
+        };
+        f.id = self.store().insert_finding(&f)?;
+        self.emit(Event::FindingsChanged);
+        Ok(f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_finding(
+        &self,
+        id: i64,
+        severity: Severity,
+        title: String,
+        host: String,
+        path: String,
+        summary: String,
+        steps_to_reproduce: String,
+        impact: String,
+        flow_ids: Vec<FlowId>,
+    ) -> Result<Finding> {
+        let existing_ts = self
+            .store()
+            .list_findings()?
+            .into_iter()
+            .find(|x| x.id == id)
+            .map(|x| x.ts)
+            .ok_or_else(|| anyhow!("finding {id} not found"))?;
+        let f = Finding {
+            id,
+            ts: existing_ts,
+            severity,
+            title,
+            host,
+            path,
+            summary,
+            steps_to_reproduce,
+            impact,
+            flow_ids,
+        };
+        if !self.store().update_finding(&f)? {
+            return Err(anyhow!("finding {id} not found"));
+        }
+        self.emit(Event::FindingsChanged);
+        Ok(f)
+    }
+
+    pub fn delete_finding(&self, id: i64) -> Result<()> {
+        self.store().delete_finding(id)?;
+        self.emit(Event::FindingsChanged);
+        Ok(())
     }
 
     pub fn clear_findings(&self) -> Result<()> {
-        self.store.clear_findings()?;
-        self.scanner.clear();
+        self.store().clear_findings()?;
+        self.emit(Event::FindingsChanged);
         Ok(())
+    }
+
+    // --------------------------------------------------------- Ad-hoc HTTP Send (Logger)
+    /// Sends a raw HTTP/1.x request without creating a Repeater tab; recorded as `FlowSource::Logger`.
+    pub async fn send_ad_hoc(
+        &self,
+        target: Target,
+        raw_request: String,
+        opts: SendOptions,
+    ) -> RepeaterEntry {
+        let res = raw_send(&target, raw_request.as_bytes(), &opts).await;
+        let flow_id = self.record_local_flow(FlowSource::Logger, &target, raw_request.as_bytes(), &res);
+        make_entry(target, raw_request, flow_id, res)
     }
 
     // --------------------------------------------------------- Repeater
@@ -550,7 +771,7 @@ impl VexorEngine {
 
     fn save_repeater(&self) {
         let state = self.repeater.lock().clone();
-        let _ = self.store.kv_set_json("repeater", &state);
+        let _ = self.store().kv_set_json("repeater", &state);
         self.emit(Event::RepeaterChanged);
     }
 
@@ -560,8 +781,28 @@ impl VexorEngine {
         tab
     }
 
+    pub fn repeater_create_custom_tab(
+        &self,
+        name: String,
+        target: Target,
+        raw_request: String,
+        options: Option<SendOptions>,
+    ) -> RepeaterTab {
+        let tab = RepeaterTab {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            target,
+            request_raw: raw_request,
+            options: options.unwrap_or_default(),
+            history: Vec::new(),
+        };
+        self.repeater.lock().tabs.push(tab.clone());
+        self.save_repeater();
+        tab
+    }
+
     pub fn repeater_from_flow(&self, flow_id: FlowId) -> Result<RepeaterTab> {
-        let flow = self.store.get_flow(flow_id)?.ok_or_else(|| anyhow!("flow {flow_id} not found"))?;
+        let flow = self.store().get_flow(flow_id)?.ok_or_else(|| anyhow!("flow {flow_id} not found"))?;
         let tab = RepeaterTab::from_flow(&flow);
         self.repeater.lock().tabs.push(tab.clone());
         self.save_repeater();
@@ -616,6 +857,23 @@ impl VexorEngine {
     }
 
     // --------------------------------------------------------- Intruder
+    fn save_intruder_jobs(&self) {
+        let saved: Vec<SavedIntruderJob> = {
+            let jobs = self.intruder_jobs.lock();
+            let mut v: Vec<SavedIntruderJob> = jobs
+                .values()
+                .map(|j| SavedIntruderJob {
+                    status: j.status.clone(),
+                    results: j.results.clone(),
+                })
+                .collect();
+            v.sort_by(|a, b| b.status.started_at.partial_cmp(&a.status.started_at).unwrap_or(std::cmp::Ordering::Equal));
+            v.truncate(30);
+            v
+        };
+        let _ = self.store().kv_set_json("intruder_jobs", &saved);
+    }
+
     pub fn intruder_start(self: &Arc<Self>, cfg: IntruderConfig) -> Result<JobStatus> {
         let expanded = expand_requests(&cfg)?;
         let total = expanded.len();
@@ -688,6 +946,7 @@ impl VexorEngine {
                     None
                 }
             };
+            engine.save_intruder_jobs();
             if let Some(st) = final_status {
                 engine.emit(Event::Intruder { job: st });
             }
@@ -720,14 +979,23 @@ impl VexorEngine {
     }
 
     // --------------------------------------------------------- Browsers
+    pub fn detected_browsers(&self) -> Vec<DetectedBrowser> {
+        detect_browsers()
+    }
+
+    pub fn browser_profiles(&self) -> Vec<String> {
+        list_profile_dirs(&self.paths().browsers_dir())
+    }
+
     pub async fn launch_browser(&self, opts: LaunchBrowserOptions) -> Result<BrowserInfo> {
+        let browsers_dir = self.paths().browsers_dir();
         let s = self.settings();
         let mitm = self.mitm.clone();
         let settings_clone = s.clone();
         let info = self
             .browsers
             .launch(
-                &self.paths.browsers_dir(),
+                &browsers_dir,
                 s.browser_executable.as_deref(),
                 s.browser_width,
                 s.browser_height,
@@ -754,6 +1022,7 @@ impl VexorEngine {
     }
 
     pub async fn change_browser_data_dir(&self, id: &str, data_dir: PathBuf) -> Result<BrowserInfo> {
+        let browsers_dir = self.paths().browsers_dir();
         let s = self.settings();
         let mitm = self.mitm.clone();
         let s_clone = s.clone();
@@ -762,7 +1031,7 @@ impl VexorEngine {
             .change_data_dir(
                 id,
                 data_dir,
-                &self.paths.browsers_dir(),
+                &browsers_dir,
                 s.browser_executable.as_deref(),
                 move |ports| {
                     mitm.push_config(&s_clone, &ports);
@@ -771,10 +1040,6 @@ impl VexorEngine {
             .await?;
         self.log("info", "browser", format!("relaunched {id} with data_dir={}", info.data_dir));
         Ok(info)
-    }
-
-    pub fn set_browser_control(&self, id: &str, mode: ControlMode) -> Result<BrowserInfo> {
-        self.browsers.set_control(id, mode)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,4 +1065,21 @@ impl VexorEngine {
     pub fn compare(&self, left: &str, right: &str) -> DiffSummary {
         diff_lines(left, right)
     }
+}
+
+fn load_saved_intruder_jobs(store: &Store) -> HashMap<String, IntruderJob> {
+    let saved: Vec<SavedIntruderJob> = store.kv_get_json("intruder_jobs").unwrap_or_default();
+    let mut map = HashMap::with_capacity(saved.len());
+    for mut item in saved {
+        item.status.running = false;
+        map.insert(
+            item.status.id.clone(),
+            IntruderJob {
+                status: item.status,
+                results: item.results,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+    }
+    map
 }

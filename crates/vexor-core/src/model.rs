@@ -246,6 +246,7 @@ pub enum FlowSource {
     Proxy,
     Repeater,
     Intruder,
+    Logger,
 }
 
 impl FlowSource {
@@ -254,12 +255,14 @@ impl FlowSource {
             FlowSource::Proxy => "proxy",
             FlowSource::Repeater => "repeater",
             FlowSource::Intruder => "intruder",
+            FlowSource::Logger => "logger",
         }
     }
     pub fn parse(s: &str) -> Self {
         match s {
             "repeater" => FlowSource::Repeater,
             "intruder" => FlowSource::Intruder,
+            "logger" => FlowSource::Logger,
             _ => FlowSource::Proxy,
         }
     }
@@ -400,13 +403,31 @@ pub struct Finding {
     pub id: i64,
     pub ts: f64,
     pub severity: Severity,
-    pub rule: String,
     pub title: String,
     pub host: String,
     pub path: String,
-    pub flow_id: Option<FlowId>,
-    pub detail: String,
-    pub evidence: String,
+    /// Concise summary of the issue.
+    pub summary: String,
+    /// Step-by-step reproduction instructions.
+    pub steps_to_reproduce: String,
+    /// Concise security impact.
+    pub impact: String,
+    /// One or more captured flow IDs that replicate the issue.
+    #[serde(default)]
+    pub flow_ids: Vec<FlowId>,
+}
+
+impl Finding {
+    /// Renders a clean, concise, submission-ready Markdown report with only
+    /// Summary, Steps to Reproduce, and Impact.
+    pub fn to_markdown(&self) -> String {
+        format!(
+            "## Summary\n{}\n\n## Steps to Reproduce\n{}\n\n## Impact\n{}\n",
+            self.summary.trim(),
+            self.steps_to_reproduce.trim(),
+            self.impact.trim(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

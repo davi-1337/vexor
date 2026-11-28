@@ -29,7 +29,7 @@ VQL filters flows in the Desktop UI (`HTTP History`, `Intercept Filter`, `Drop F
 | `mime` | MIME type or category (`html`, `json`, `script`, `xml`, `image`) | `mime:json` |
 | `ext` | URL file extension | `-ext:png -ext:woff2 -ext:css` |
 | `browser` | Managed Vexor browser ID | `browser:b1`, `browser:b2` |
-| `source` | `proxy`, `repeater`, or `intruder` | `source:repeater` |
+| `source` | `proxy`, `logger`, `repeater`, or `intruder` | `source:logger`, `source:repeater` |
 | `scope` | In-scope boolean | `scope:true` |
 | `len` / `reqlen` | Response / request body length in bytes | `len:>5000`, `reqlen:>0` |
 | `time` | Response duration in milliseconds | `time:>1000` |

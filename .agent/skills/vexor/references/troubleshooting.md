@@ -251,7 +251,12 @@ separately and requires consent when it changes shared state.
 | CA trust stopped working | mitmproxy confdir/CA was regenerated or removed | `vexor ca`; file exists; logs | Re-trust the current CA. Do not delete `~/.vexor/mitmproxy/` |
 | Pinned client fails even with the CA | Certificate/public-key pinning | Client error/log; compare with browser | Known limitation; do not bypass pinning without authorization. Report it |
 | `ignore_hosts` host has no decrypted flows | Host is configured to pass through without interception | Settings/ignore list; logs | Expected. Remove the entry only with consent if interception is required |
-| Logger `TLS handshake` | Wrong port/scheme, IP target with wrong SNI, h2-only endpoint | Compare target to captured flow; try `options.sni`; test browser | Fix host/port/tls; set `sni`; raw Logger cannot do h2 framing |
+| Logger `TLS handshake` | Wrong port/scheme, IP target with wrong SNI, h2-only endpoint | Compare target to captured flow; try `options.sni`; test browser | Fix host/port/tls; set `sni`; enable experimental `http2` only if the endpoint requires h2 |
+| HTTP/2 ALPN error | TLS server did not select h2, or endpoint does not support h2 | Error text; target capability; try HTTP/1.1 intentionally | Use an h2-capable endpoint/SNI or disable `http2`; Vexor will not silently downgrade |
+| HTTP/2 malformed headers | HTTP/1 connection-specific header or Transfer-Encoding reached h2 | Raw headers; enabled flags | Remove `connection`, `keep-alive`, `upgrade`, `proxy-connection`, and TE; the current h2 client cannot send H2.TE |
+| HTTP/2 stream reset after CL mutation | Front-end/server rejected mismatched Content-Length or protocol state | Compare HTTP/1.1 baseline; status/error; flow | This may be the protection behavior. Reproduce only with authorization and inspect impact, or accept a negative result |
+| HTTP/2 handshake fails on cleartext | Endpoint does not support h2c prior knowledge | Port/target; whether TLS is required | Use TLS with ALPN h2; Vexor does not perform h2c Upgrade |
+| HTTP/2 source view shows HTTP/1 request | Expected: Vexor converts the logical request; HPACK/frame bytes are not exposed | UI note; docs | Use HTTP/1.1 exact-wire for CRLF-based smuggling; H2 high-level mode is not a frame editor |
 | Upstream TLS error in proxy logs | Target handshake failure, DNS, SNI, or network; upstream certs are not verified (`ssl_insecure=true`) | Logs; browser navigation; `openssl s_client` to the target | Diagnose network/SNI. Do not conclude it is a CA trust problem on the client |
 | Managed browser reports `ERR_PROXY_CONNECTION_FAILED` | Proxy stopped/crashed; browser port not listening | Status proxy; `lsof` browser `proxy_port`; logs | Restart proxy/engine with consent; browser may need relaunch |
 | CA private key exposure risk | Key material lives under the mitmproxy confdir | Do not read/copy it | Never share it. Treat the confdir as secret |
@@ -372,9 +377,12 @@ intended.
 - No MCP tool for scrolling, pressing arbitrary keys (only typing/Enter via `submit`),
   Repeater-tab deletion, flow deletion, clearing flows/findings, reading settings/scope
   (use `vexor scope show`), reading Match & Replace rules, or cancelling Intruder jobs.
-- Logger/Repeater/Intruder are direct HTTP/1.1 clients: no HTTP/2 framing, no automatic
-  cookies/redirects/JavaScript, no Intercept/Match & Replace. Self-signed upstream certs
-  are accepted; SNI can be overridden.
+- Logger/Repeater/Intruder default to direct HTTP/1.1 clients. Experimental HTTP/2 is
+  opt-in via `http2:true`/`--http2`; it uses the h2 stack and does not expose arbitrary
+  HPACK frames or malformed frame control. The h2 stack rejects Transfer-Encoding and
+  other connection-specific headers. No automatic cookies/redirects/JavaScript, no
+  Intercept/Match & Replace for direct sends. Self-signed upstream certs are accepted; SNI
+  can be overridden.
 - WebSocket has no raw replay tool; frames are capped at 500 by the API; frame content is
   base64.
 - Intruder expansion is capped at 25,000 requests for `cluster_bomb`; no MCP cancel.

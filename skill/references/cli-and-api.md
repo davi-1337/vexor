@@ -113,7 +113,7 @@ vexor [--project NAME] <command>
   project list
   project switch <NAME>
   logs
-  http <TARGET> <FILE|-> [--exact]
+  http <TARGET> <FILE|-> [--exact] [--http2]
   flows [QUERY] [--limit N] [--scope] [--json]
   flow <ID> [--curl] [--json]
   sitemap [--scope]
@@ -124,7 +124,7 @@ vexor [--project NAME] <command>
   intercept drop <RID>
   intercept forward-all
   intercept drop-all
-  repeater [TARGET] [FILE|-] [--from-flow ID] [--save] [--name NAME] [--exact]
+  repeater [TARGET] [FILE|-] [--from-flow ID] [--save] [--name NAME] [--exact] [--http2]
   findings [--clear]
   browser list
   browser detect
@@ -174,7 +174,7 @@ vexor project switch other-project
 
 Prints `{logs:[{ts,level,source,msg}]}` from the in-memory ring buffer (most recent 500). Use it for proxy/browser startup and TLS diagnostics. It is not persisted across restarts.
 
-#### `vexor http <TARGET> <FILE|-> [--exact]`
+#### `vexor http <TARGET> <FILE|-> [--exact] [--http2]`
 
 Sends a raw HTTP/1.1 request through the Logger path. `TARGET` is parsed by the CLI (`https://host:port`, `http://host:port`, `host:port`, or `host`); no scheme means TLS, and an omitted port defaults to 443 for TLS or 80 for `http://`. This differs from MCP, where `Target` is explicit. `FILE` is a raw request file, or `-` to read stdin.
 
@@ -182,9 +182,10 @@ Sends a raw HTTP/1.1 request through the Logger path. `TARGET` is parsed by the 
 vexor http https://api.example.test probe.http
 printf 'GET /health HTTP/1.1\r\nHost: api.example.test\r\n\r\n' | vexor http https://api.example.test -
 vexor http https://api.example.test malformed.http --exact
+vexor http https://api.example.test request.http --http2
 ```
 
-`--exact` sets `normalize_line_endings:false` and `update_content_length:false`: the file bytes are sent verbatim. Without it, CRLF and Content-Length are normalized by default.
+`--exact` sets `normalize_line_endings:false` and `update_content_length:false`: the file bytes are sent verbatim in HTTP/1.1 mode. `--http2` is experimental and off by default; it uses ALPN h2 or h2c prior knowledge and converts the request to HTTP/2 headers/DATA. The two flags can be combined: in HTTP/2 mode, `--exact` preserves Content-Length rather than raw frame bytes.
 
 Behavior:
 
@@ -252,6 +253,7 @@ Interception affects live traffic. Resolve quickly and avoid enabling it while a
 vexor repeater https://api.example.test request.http
 vexor repeater https://api.example.test request.http --save --name "Important request"
 vexor repeater https://api.example.test malformed.http --exact
+vexor repeater https://api.example.test request.http --http2
 vexor repeater --from-flow 42 --save --name "Cross-user account read"
 vexor repeater --from-flow 42
 ```
@@ -262,7 +264,8 @@ Behavior:
 - Without `--save`, sends the request and records a `source=repeater` flow but creates no persistent tab.
 - With `--save`, creates a persistent tab (from flow or custom target/request), then sends with that `tab_id` so the send is attached to tab history.
 - `--name` is used only when `--save` creates a tab.
-- `--exact` sends the file bytes verbatim: no CRLF normalization and no Content-Length rewrite. It applies to both saved and unsaved sends.
+- `--exact` sends HTTP/1.1 bytes verbatim: no CRLF normalization and no Content-Length rewrite.
+- `--http2` enables the experimental HTTP/2 transport for that send; it is off by default. It does not expose raw HPACK/frame control.
 - Prints only `resp_raw` (or `(no response)`).
 
 Use Logger (`vexor http`) for routine probes; use Repeater for important reusable requests.
@@ -405,7 +408,8 @@ JSON conventions:
 
 - `Target`: `{ "host": "...", "port": 443, "tls": true }`.
 - Raw request: HTTP/1.1 string with CRLF; `Host` required; `options.normalize_line_endings` rebuilds headers with CRLF, and `options.update_content_length` recomputes the length. Set both false for exact-wire/smuggling tests.
-- `SendOptions`: `timeout_ms`, `normalize_line_endings`, `update_content_length`, `sni`, `max_response_bytes`; omitted fields default safely for existing clients.
+- `SendOptions`: `timeout_ms`, `http2` (experimental, default false), `normalize_line_endings`, `update_content_length`, `sni`, `max_response_bytes`; omitted fields default safely for existing clients.
+- HTTP/2 uses ALPN h2 or h2c prior knowledge and converts the HTTP/1.1-shaped source to pseudo-headers/DATA. It does not expose raw HPACK or frames.
 - Request/response bodies in flow/entry/intercept JSON are base64.
 - `raw_request`/`request_raw` are plain text.
 - Screenshot route returns `{ "png_base64": "..." }`.
@@ -499,7 +503,7 @@ Toggling off does not drain the queue. `resolve_all` is REST/CLI-only (no MCP to
 | POST | `/api/v1/repeater/send` | Send via a tab | `{tab_id?,target,raw_request,options?}`; returns `{entry,resp_raw}`; source=repeater |
 | POST | `/api/v1/http/send` | Send via Logger | `{target,raw_request,options?}`; returns `{entry,resp_raw}`; source=logger; no tab |
 
-`RepeaterEntry` fields: `id`, `ts`, `flow_id?`, `target`, `request_raw`, `response?` (HttpResponse with base64 body), `elapsed_ms?`, `ttfb_ms?`, `error?`.
+`RepeaterEntry` fields: `id`, `ts`, `flow_id?`, `target`, `request_raw`, `protocol` (`http1`/`http2`), `response?` (HttpResponse with base64 body), `elapsed_ms?`, `ttfb_ms?`, `error?`.
 
 Notes:
 
@@ -665,5 +669,6 @@ For browser work, still prefer MCP/CLI wrappers so the shared project/browser st
 - [../SKILL.md](../SKILL.md) — mandatory rules, first calls, browser procedure.
 - [mcp-tools.md](mcp-tools.md) — all 41 MCP tools, arguments, returns, gotchas.
 - [vql.md](vql.md) — query syntax used by `flows`, `vexor_flows_search`, and filters.
+- [http2.md](http2.md) — experimental HTTP/2 mode and its limitations.
 - [workflows.md](workflows.md) — end-to-end playbooks.
 - [troubleshooting.md](troubleshooting.md) — API/browser/proxy diagnostics.

@@ -113,7 +113,8 @@ Rules and behavior:
 - `options.update_content_length` defaults to `true`, which recomputes `Content-Length` from the body unless `Transfer-Encoding: chunked` is present. Set it to `false` when testing a deliberately wrong, duplicated, or missing length.
 - **Exact wire mode:** set both `normalize_line_endings: false` and `update_content_length: false`. The raw client then writes the provided bytes verbatim (headers, malformed separators, duplicate lengths, body). This is the mode for request-smuggling and parser-differential tests. Setting only one false is also supported for controlled mutations.
 - The reader supports `Content-Encoding` decoding for gzip/deflate/br/zstd in captured responses.
-- Raw replay is HTTP/1.1 over TCP/TLS. It does not reproduce HTTP/2 or HTTP/3 framing, priorities, or multiplexing, even when the original flow shows `http_version: HTTP/2`.
+- Raw replay defaults to HTTP/1.1 over TCP/TLS. Set `options.http2:true` for the experimental HTTP/2 transport (ALPN h2 over TLS, prior knowledge on cleartext). It does not expose HPACK or malformed frame construction.
+- HTTP/2 mode is off by default; it never negotiates h2 when `http2` is false.
 - TLS certificate verification is disabled for the raw client (through Vexor's local tooling); this is not proof that a target's certificate is valid to normal clients.
 - `options.sni` overrides TLS SNI; the default SNI is `target.host`.
 - `options.timeout_ms` defaults to `30000`; `max_response_bytes` defaults to `67108864` (64 MiB).
@@ -123,7 +124,8 @@ Rules and behavior:
 | Field | Default | Meaning |
 |---|---|---|
 | `timeout_ms` | `30000` | Whole exchange timeout. |
-| `normalize_line_endings` | `true` | Rebuild headers with CRLF. `false` preserves typed line endings (including LF-only or mixed). |
+| `http2` | `false` | Experimental HTTP/2 transport: ALPN h2 over TLS or h2c prior knowledge. Not default. |
+| `normalize_line_endings` | `true` | Rebuild headers with CRLF (HTTP/1.1 only). `false` preserves typed line endings. |
 | `update_content_length` | `true` | Recompute body length in the prepared request. `false` preserves a wrong, duplicated, or missing length (unless chunked, where CL is never synthesized). |
 | `sni` | target host | Override TLS server name. |
 | `max_response_bytes` | `67108864` | Truncate/limit response body reading. |
@@ -743,7 +745,7 @@ Args:
 
 Returns: `{ "entry": RepeaterEntry, "resp_raw": "<decoded response text or null>" }`.
 
-`entry` fields: `id`, `ts`, `flow_id?`, `target`, `request_raw`, `response?` (HttpResponse with base64 body), `elapsed_ms?`, `ttfb_ms?`, `error?`.
+`entry` fields: `id`, `ts`, `flow_id?`, `target`, `request_raw`, `protocol` (`http1` or `http2`), `response?` (HttpResponse with base64 body), `elapsed_ms?`, `ttfb_ms?`, `error?`.
 
 Preconditions: target reachable; raw request parseable. This path does **not** go through the proxy, so it ignores scope, match/replace, and browser proxy settings (but still subject to authorization).
 
@@ -754,7 +756,9 @@ Gotchas:
 - Transport failures do not make the MCP call fail: they return an entry with `error` and `resp_raw: null`. Always inspect `entry.error`, `entry.flow_id`, and `resp_raw`.
 - If the raw request cannot be parsed into a request for history, the bytes may still be sent but `entry.flow_id` can be `null`; there is no evidence flow to cite.
 - `entry.flow_id` is the evidence handle; search with `source:logger`.
-- Raw HTTP/1.1 only; do not claim HTTP/2 reproduction.
+- Raw HTTP/1.1 by default; set `options.http2:true` for the experimental HTTP/2 transport.
+- HTTP/2 uses ALPN h2 (TLS) or h2c prior knowledge (cleartext); `normalize_line_endings` is irrelevant there, while `update_content_length` still controls Content-Length mutation.
+- HTTP/2 is a high-level client, not a raw frame/HPACK editor.
 - `normalize_line_endings` defaults to true, so headers are rebuilt with CRLF. Set false to preserve typed LF/CRLF bytes.
 - `update_content_length` defaults to true, so the wire request is normalized. Set false to test a stale, duplicate, or missing length.
 - With both false, bytes are sent exactly as supplied. This is the smuggling/parser-differential mode; use it only against authorized targets and capture the resulting `entry.flow_id` when parsing permits.
@@ -1152,6 +1156,8 @@ Those operations may exist in REST/CLI (see [cli-and-api.md](cli-and-api.md)), b
 
 - [../SKILL.md](../SKILL.md) — mandatory operating rules and browser workflow.
 - [vql.md](vql.md) — query fields, operators, and examples.
+- [http2.md](http2.md) — experimental HTTP/2 activation, capabilities, and smuggling limits.
 - [cli-and-api.md](cli-and-api.md) — CLI command tree, REST routes, auth, and safe diagnostics.
 - [workflows.md](workflows.md) — end-to-end playbooks.
+- [http2.md](http2.md) — experimental HTTP/2 behavior, H2.CL limits, and troubleshooting.
 - [troubleshooting.md](troubleshooting.md) — live-engine and browser diagnostics.

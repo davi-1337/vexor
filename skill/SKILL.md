@@ -378,7 +378,19 @@ List saved tabs with `vexor_repeater_tabs`. Keep tab names meaningful; they are 
 - Choose line-ending behavior explicitly: `normalize_line_endings: true` for conventional CRLF requests; `false` to preserve LF-only or mixed bytes.
 - Match `target.tls` and port to the URL scheme.
 - Use `options.sni` when TLS SNI must differ from the target host.
-- Raw Repeater is HTTP/1.1; do not claim it reproduces HTTP/2-specific framing.
+- Raw Repeater defaults to HTTP/1.1; HTTP/2 is an explicit experimental mode controlled by `http2` (or `--http2`). Do not claim HTTP/2 support when the flag is off.
+
+### Experimental HTTP/2 mode
+
+HTTP/2 is **off by default** and must be enabled per send/tab with:
+
+- GUI Repeater: **HTTP/2 (experimental)** checkbox;
+- MCP/API `options.http2: true`;
+- CLI `--http2`.
+
+Over TLS it negotiates ALPN `h2`; over cleartext it uses HTTP/2 prior knowledge (h2c). The HTTP/1.1-shaped editor is converted into `:method`, `:scheme`, `:authority`, and `:path` pseudo-headers plus DATA. Connection-specific headers are dropped. With `update_content_length:false`, existing Content-Length values are preserved for H2.CL mutation cases; with it true, the body length is written once.
+
+This is a protocol client, not a raw HPACK/frame editor. It cannot create malformed frame boundaries, custom HPACK tables, or arbitrary pseudo-headers. The Escaped/Hex views show the HTTP/1.1 source request, not the generated HTTP/2 frames. Use isolated authorized targets, low concurrency, and verify the response/error in the Repeater. See [references/http2.md](references/http2.md).
 
 ### Exact wire and request-smuggling mode
 
@@ -547,6 +559,7 @@ Use the right playbook rather than improvising:
 - Intercept/Intruder: [references/workflows.md](references/workflows.md#intercept-and-intruder-workflows)
 - Finding quality gate: [references/workflows.md](references/workflows.md#finding-quality-gate)
 - Exact MCP arguments and returns: [references/mcp-tools.md](references/mcp-tools.md)
+- Experimental HTTP/2 and smuggling limits: [references/http2.md](references/http2.md)
 - VQL fields and operators: [references/vql.md](references/vql.md)
 - Live diagnostics: [references/troubleshooting.md](references/troubleshooting.md)
 - REST/CLI: [references/cli-and-api.md](references/cli-and-api.md)

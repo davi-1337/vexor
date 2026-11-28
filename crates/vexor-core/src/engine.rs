@@ -651,7 +651,12 @@ impl VexorEngine {
         raw_req: &[u8],
         res: &anyhow::Result<crate::http_raw::RawExchange>,
     ) -> Option<FlowId> {
-        let req = parse_request(raw_req, target).ok()?;
+        let mut req = parse_request(raw_req, target).ok()?;
+        if let Ok(exchange) = res {
+            if exchange.protocol == crate::http_raw::WireProtocol::Http2 {
+                req.http_version = "HTTP/2".into();
+            }
+        }
         let in_scope = self.settings().scope.contains(&req.host, req.port, &req.path, &req.url());
         let mut flow = Flow {
             id: 0,
@@ -774,9 +779,14 @@ impl VexorEngine {
         raw_request: String,
         opts: SendOptions,
     ) -> RepeaterEntry {
+        let protocol = if opts.http2 {
+            crate::http_raw::WireProtocol::Http2
+        } else {
+            crate::http_raw::WireProtocol::Http1
+        };
         let res = raw_send(&target, raw_request.as_bytes(), &opts).await;
         let flow_id = self.record_local_flow(FlowSource::Logger, &target, raw_request.as_bytes(), &res);
-        make_entry(target, raw_request, flow_id, res)
+        make_entry(target, raw_request, flow_id, protocol, res)
     }
 
     // --------------------------------------------------------- Repeater
@@ -853,9 +863,14 @@ impl VexorEngine {
         raw_request: String,
         opts: SendOptions,
     ) -> RepeaterEntry {
+        let protocol = if opts.http2 {
+            crate::http_raw::WireProtocol::Http2
+        } else {
+            crate::http_raw::WireProtocol::Http1
+        };
         let res = raw_send(&target, raw_request.as_bytes(), &opts).await;
         let flow_id = self.record_local_flow(FlowSource::Repeater, &target, raw_request.as_bytes(), &res);
-        let entry = make_entry(target.clone(), raw_request.clone(), flow_id, res);
+        let entry = make_entry(target.clone(), raw_request.clone(), flow_id, protocol, res);
         if let Some(tid) = tab_id {
             {
                 let mut st = self.repeater.lock();

@@ -336,6 +336,7 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
+                        "http2": { "type": "boolean", "default": false, "description": "Experimental HTTP/2 transport. Off by default; uses ALPN h2 over TLS or prior knowledge on cleartext." },
                         "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
                         "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },
@@ -365,6 +366,7 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
+                        "http2": { "type": "boolean", "default": false, "description": "Experimental HTTP/2 transport. Off by default; uses ALPN h2 over TLS or prior knowledge on cleartext." },
                         "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
                         "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },
@@ -390,6 +392,7 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
+                        "http2": { "type": "boolean", "default": false, "description": "Experimental HTTP/2 transport. Off by default; uses ALPN h2 over TLS or prior knowledge on cleartext." },
                         "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
                         "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },

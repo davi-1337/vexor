@@ -586,7 +586,9 @@ Raw request rules:
   length.
 - Leave `normalize_line_endings: true` for conventional CRLF requests. Set it false to
   preserve LF-only or mixed line endings.
-- Raw mode is HTTP/1.1 only; HTTP/2-specific framing cannot be reproduced.
+- Raw mode defaults to HTTP/1.1. For experimental HTTP/2 (ALPN h2 or h2c prior
+  knowledge), set `options.http2:true`; this is off by default. See
+  [http2.md](http2.md) for capabilities and limits.
 - For virtual hosts or IP targets where the certificate/SNI name differs, set
   `options.sni`.
 
@@ -756,7 +758,9 @@ List tabs with `vexor_repeater_tabs` (`{tabs:[...]}`).
   execute JavaScript, follow redirects automatically, apply browser cookies implicitly,
   send `Origin`/`Referer` automatically, or honor Intercept/Match & Replace. Add headers
   and cookies explicitly.
-- **HTTP/2 endpoint fails**: raw mode negotiates HTTP/1.1; h2-only servers may reject it.
+- **HTTP/2 endpoint fails**: enable `options.http2` for an h2-capable endpoint. TLS
+  requires ALPN `h2`; cleartext uses prior knowledge (h2c), not Upgrade. HTTP/1.1 remains
+  the default and h2-only servers reject it. See [http2.md](http2.md).
 - **Raw request rejected**: see the Logger raw-request checklist; the same rules apply.
 - **Do not leave abandoned tabs**: keep only tabs that support a hypothesis or finding.
   Removing tabs is done in the UI/API; the MCP catalog has no delete-tab tool.

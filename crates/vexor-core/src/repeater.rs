@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::http_raw::{SendOptions, Target};
+use crate::http_raw::{SendOptions, Target, WireProtocol};
 use crate::model::{now, Flow, FlowId, HttpResponse};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -12,6 +12,8 @@ pub struct RepeaterEntry {
     pub flow_id: Option<FlowId>,
     pub target: Target,
     pub request_raw: String,
+    #[serde(default)]
+    pub protocol: WireProtocol,
     pub response: Option<HttpResponse>,
     pub elapsed_ms: Option<f64>,
     pub ttfb_ms: Option<f64>,
@@ -92,6 +94,7 @@ pub fn make_entry(
     target: Target,
     request_raw: String,
     flow_id: Option<FlowId>,
+    protocol: WireProtocol,
     res: anyhow::Result<crate::http_raw::RawExchange>,
 ) -> RepeaterEntry {
     match res {
@@ -101,6 +104,7 @@ pub fn make_entry(
             flow_id,
             target,
             request_raw,
+            protocol: ex.protocol,
             response: Some(ex.response),
             elapsed_ms: Some(ex.elapsed_ms),
             ttfb_ms: Some(ex.ttfb_ms),
@@ -112,6 +116,7 @@ pub fn make_entry(
             flow_id,
             target,
             request_raw,
+            protocol,
             response: None,
             elapsed_ms: None,
             ttfb_ms: None,

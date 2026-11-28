@@ -7,7 +7,7 @@ use vexor_core::repeater::RepeaterTab;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, AMBER, GREEN, RED, TEXT_MUTED};
+use crate::theme::{pill, AMBER, GREEN, PURPLE, RED, TEXT_MUTED};
 use crate::widgets::{http_code_editor, readonly_code_view, render_response_viewer, BodyView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -156,8 +156,18 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 }
                 ui.separator();
                 if ui
+                    .checkbox(&mut tab.options.http2, "HTTP/2 (experimental)")
+                    .on_hover_text("Use ALPN h2 over TLS or h2c prior knowledge on cleartext. Off by default. HTTP/2 mode converts headers; Exact Wire line-ending controls do not apply.")
+                    .changed()
+                {
+                    save_tab = true;
+                }
+                if tab.options.http2 {
+                    pill(ui, "H2 EXPERIMENTAL", PURPLE);
+                }
+                if ui
                     .checkbox(&mut tab.options.normalize_line_endings, "Normalize CRLF")
-                    .on_hover_text("Rebuild request headers with CRLF line endings. Disable to preserve the bytes you typed.")
+                    .on_hover_text("HTTP/1.1 only: rebuild request headers with CRLF. Ignored in HTTP/2 mode.")
                     .changed()
                 {
                     save_tab = true;
@@ -271,14 +281,19 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             });
                     }
                     RequestByteView::Escaped | RequestByteView::Hex => {
-                        let (wire, normalize, update_cl) = {
+                        let (wire, normalize, update_cl, http2) = {
                             let tab = &app.repeater_state.tabs[tab_idx];
                             let wire = prepare(
                                 tab.request_raw.as_bytes(),
                                 tab.options.normalize_line_endings,
                                 tab.options.update_content_length,
                             );
-                            (wire, tab.options.normalize_line_endings, tab.options.update_content_length)
+                            (
+                                wire,
+                                tab.options.normalize_line_endings,
+                                tab.options.update_content_length,
+                                tab.options.http2,
+                            )
                         };
                         let text = match request_view {
                             RequestByteView::Escaped => escaped_wire(&wire, 256 * 1024),
@@ -286,8 +301,13 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             RequestByteView::Raw => unreachable!(),
                         };
                         cols[0].horizontal_wrapped(|ui| {
-                            pill(ui, &format!("{} wire bytes", wire.len()), AMBER);
-                            if !normalize {
+                            if http2 {
+                                pill(ui, "HTTP/2 source view", PURPLE);
+                                pill(ui, "HPACK frames hidden", AMBER);
+                            } else {
+                                pill(ui, &format!("{} wire bytes", wire.len()), AMBER);
+                            }
+                            if !http2 && !normalize {
                                 pill(ui, "line endings preserved", AMBER);
                             }
                             if !update_cl {
@@ -329,6 +349,15 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     tab.history.get(cur)
                 };
                 if let Some(e) = entry {
+                    pill(
+                        &mut cols[1],
+                        e.protocol.as_str(),
+                        if e.protocol == vexor_core::http_raw::WireProtocol::Http2 {
+                            PURPLE
+                        } else {
+                            GREEN
+                        },
+                    );
                     if let Some(err) = &e.error {
                         cols[1].label(RichText::new(format!("Request error: {err}")).color(RED));
                     }

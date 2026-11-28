@@ -4,10 +4,12 @@
 //! line endings and `Content-Length`), which makes it suitable for request
 //! smuggling, malformed-header and parser-differential testing.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -254,6 +256,8 @@ pub fn prepare(raw: &[u8], normalize_line_endings: bool, update_content_length: 
 #[serde(default)]
 pub struct SendOptions {
     pub timeout_ms: u64,
+    /// Experimental HTTP/2 transport (ALPN h2 over TLS, prior knowledge for cleartext).
+    pub http2: bool,
     /// Normalize request line endings to CRLF and reconstruct the head.
     pub normalize_line_endings: bool,
     /// Recompute Content-Length. Disable for exact/malformed wire tests.
@@ -267,6 +271,7 @@ impl Default for SendOptions {
     fn default() -> Self {
         SendOptions {
             timeout_ms: 30_000,
+            http2: false,
             normalize_line_endings: true,
             update_content_length: true,
             sni: None,
@@ -275,9 +280,27 @@ impl Default for SendOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WireProtocol {
+    #[default]
+    Http1,
+    Http2,
+}
+
+impl WireProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http1 => "HTTP/1.1",
+            Self::Http2 => "HTTP/2",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RawExchange {
     pub target: Target,
+    pub protocol: WireProtocol,
     #[serde(with = "crate::model::b64")]
     pub request_bytes: Vec<u8>,
     pub response: HttpResponse,
@@ -320,31 +343,216 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    CFG.get_or_init(|| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-            .with_no_client_auth();
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Arc::new(cfg)
-    })
-    .clone()
+fn build_tls_config(http2: bool) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
+        .with_no_client_auth();
+    cfg.alpn_protocols = if http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Arc::new(cfg)
+}
+
+static TLS_HTTP1: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| build_tls_config(false));
+static TLS_HTTP2: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| build_tls_config(true));
+
+fn tls_config(http2: bool) -> Arc<rustls::ClientConfig> {
+    if http2 {
+        TLS_HTTP2.clone()
+    } else {
+        TLS_HTTP1.clone()
+    }
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+struct PreparedHttp2 {
+    request: http::Request<()>,
+    body: Vec<u8>,
+}
+
+fn authority_for(target: &Target) -> String {
+    let host = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    let default_port = (target.tls && target.port == 443) || (!target.tls && target.port == 80);
+    if default_port {
+        host
+    } else {
+        format!("{host}:{}", target.port)
+    }
+}
+
+fn prepare_http2(raw: &[u8], target: &Target, opts: &SendOptions) -> Result<PreparedHttp2> {
+    let mut parsed = parse_request(raw, target)?;
+    let body = std::mem::take(&mut parsed.body);
+    let scheme = if target.tls { "https" } else { "http" };
+    let path = if parsed.path.starts_with('/') { parsed.path.clone() } else { format!("/{}", parsed.path) };
+    let uri = format!("{scheme}://{}{path}", authority_for(target))
+        .parse::<http::Uri>()
+        .with_context(|| format!("invalid HTTP/2 URI for path {path:?}"))?;
+    let method = http::Method::from_bytes(parsed.method.as_bytes())
+        .with_context(|| format!("invalid HTTP/2 method {:?}", parsed.method))?;
+
+    let mut headers = http::HeaderMap::new();
+    let mut had_content_length = false;
+    for (name, value) in parsed.headers {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_str(), "connection" | "proxy-connection" | "keep-alive" | "upgrade") {
+            continue;
+        }
+        if opts.update_content_length && lower == "transfer-encoding" {
+            continue;
+        }
+        if lower == "content-length" {
+            had_content_length = true;
+            if opts.update_content_length {
+                continue;
+            }
+        }
+        let header_name = HeaderName::from_bytes(lower.as_bytes())
+            .with_context(|| format!("invalid HTTP/2 header name {name:?}"))?;
+        let header_value = HeaderValue::from_bytes(value.as_bytes())
+            .with_context(|| format!("invalid HTTP/2 header value for {name}"))?;
+        headers.append(header_name, header_value);
+    }
+    if opts.update_content_length {
+        let method_needs_length = matches!(parsed.method.as_str(), "POST" | "PUT" | "PATCH");
+        if had_content_length || method_needs_length || !body.is_empty() {
+            headers.append(
+                http::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&body.len().to_string()).expect("decimal content length"),
+            );
+        }
+    }
+
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .version(http::Version::HTTP_2);
+    *builder.headers_mut().expect("request builder headers") = headers;
+    let request = builder.body(()).context("build HTTP/2 request")?;
+    Ok(PreparedHttp2 { request, body })
+}
+
+async fn send_h2_exchange(
+    target: &Target,
+    prepared: PreparedHttp2,
+    opts: &SendOptions,
+    start: Instant,
+) -> Result<(HttpResponse, f64)> {
+    let tcp = TcpStream::connect((target.host.as_str(), target.port))
+        .await
+        .with_context(|| format!("connect {}:{}", target.host, target.port))?;
+    tcp.set_nodelay(true).ok();
+    let io: Box<dyn Io> = if target.tls {
+        let sni = opts.sni.clone().unwrap_or_else(|| target.host.clone());
+        let name = rustls::pki_types::ServerName::try_from(sni.clone())
+            .map_err(|_| anyhow!("invalid SNI {sni}"))?;
+        let stream = tokio_rustls::TlsConnector::from(tls_config(true))
+            .connect(name, tcp)
+            .await
+            .context("TLS handshake")?;
+        let alpn = stream.get_ref().1.alpn_protocol();
+        if alpn != Some(b"h2".as_slice()) {
+            bail!("server did not negotiate HTTP/2 via ALPN (got {alpn:?})");
+        }
+        Box::new(stream)
+    } else {
+        Box::new(tcp)
+    };
+
+    let (mut client, connection) = h2::client::handshake(io).await.context("HTTP/2 handshake failed")?;
+    let connection_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let result = async {
+        let PreparedHttp2 { request, body } = prepared;
+        let (response_future, mut stream) = client
+            .send_request(request, body.is_empty())
+            .context("HTTP/2 send request failed")?;
+        if !body.is_empty() {
+            let data = Bytes::from(body);
+            stream.reserve_capacity(data.len());
+            while stream.capacity() < data.len() {
+                match std::future::poll_fn(|context| stream.poll_capacity(context)).await {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(anyhow!("HTTP/2 request body flow control: {error}")),
+                    None => bail!("HTTP/2 stream closed before the request body was sent"),
+                }
+            }
+            stream.send_data(data, true).context("HTTP/2 send data failed")?;
+        }
+        let response = response_future.await.context("HTTP/2 response failed")?;
+        let ttfb = start.elapsed().as_secs_f64() * 1000.0;
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        let headers: Headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().map(String::from).unwrap_or_else(|_| String::from_utf8_lossy(value.as_bytes()).to_string()),
+                )
+            })
+            .collect();
+        let mut incoming = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = incoming.data().await {
+            let chunk = chunk.context("HTTP/2 response body failed")?;
+            if body.len() >= opts.max_response_bytes {
+                break;
+            }
+            let take = (opts.max_response_bytes - body.len()).min(chunk.len());
+            body.extend_from_slice(&chunk[..take]);
+        }
+        Ok((
+            HttpResponse {
+                status: status.as_u16(),
+                reason: status.canonical_reason().unwrap_or("").to_string(),
+                http_version: "HTTP/2.0".into(),
+                headers,
+                body,
+            },
+            ttfb,
+        ))
+    }
+    .await;
+    connection_task.abort();
+    result
+}
+
 /// Sends raw request bytes to `target` and reads one response.
 pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<RawExchange> {
-    let bytes = prepare(raw, opts.normalize_line_endings, opts.update_content_length);
-    let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
     let timeout = Duration::from_millis(opts.timeout_ms.max(100));
     let start = Instant::now();
+    if opts.http2 {
+        let prepared = prepare_http2(raw, target, opts)?;
+        let request_bytes = prepare(raw, true, opts.update_content_length);
+        let (response, ttfb) = tokio::time::timeout(timeout, send_h2_exchange(target, prepared, opts, start))
+            .await
+            .map_err(|_| anyhow!("timed out after {} ms", timeout.as_millis()))??;
+        return Ok(RawExchange {
+            target: target.clone(),
+            protocol: WireProtocol::Http2,
+            request_bytes,
+            response,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            ttfb_ms: ttfb,
+        });
+    }
+
+    let bytes = prepare(raw, opts.normalize_line_endings, opts.update_content_length);
+    let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
     let fut = async {
         let tcp = TcpStream::connect((target.host.as_str(), target.port))
             .await
@@ -354,7 +562,7 @@ pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<Raw
             let sni = opts.sni.clone().unwrap_or_else(|| target.host.clone());
             let name = rustls::pki_types::ServerName::try_from(sni.clone())
                 .map_err(|_| anyhow!("invalid SNI {sni}"))?;
-            let conn = tokio_rustls::TlsConnector::from(tls_config())
+            let conn = tokio_rustls::TlsConnector::from(tls_config(false))
                 .connect(name, tcp)
                 .await
                 .context("TLS handshake")?;
@@ -371,6 +579,7 @@ pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<Raw
         .map_err(|_| anyhow!("timed out after {} ms", timeout.as_millis()))??;
     Ok(RawExchange {
         target: target.clone(),
+        protocol: WireProtocol::Http1,
         request_bytes: bytes,
         response,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -552,6 +761,7 @@ mod tests {
         .unwrap();
         assert!(options.normalize_line_endings);
         assert!(!options.update_content_length);
+        assert!(!options.http2);
     }
 
     #[test]
@@ -607,6 +817,88 @@ mod tests {
         let exchange = send(&Target::new("127.0.0.1", port, false), raw, &options).await.unwrap();
         assert_eq!(exchange.response.status, 200);
         assert_eq!(rx.await.unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn http2_prior_knowledge_roundtrip() {
+        use bytes::Bytes;
+        use http::Response;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut tx = Some(tx);
+            while let Some(accepted) = connection.accept().await {
+                let (request, mut respond) = accepted.unwrap();
+                let tx = tx.take();
+                tokio::spawn(async move {
+                    let path = request.uri().path().to_string();
+                    let content_length = request
+                        .headers()
+                        .get("content-length")
+                        .and_then(|value| value.to_str().ok())
+                        .map(String::from);
+                    let mut request_body = request.into_body();
+                    let mut received = Vec::new();
+                    while let Some(chunk) = request_body.data().await {
+                        received.extend_from_slice(&chunk.unwrap());
+                    }
+                    if let Some(tx) = tx {
+                        let _ = tx.send((path, content_length, received));
+                    }
+                    let response = Response::builder()
+                        .status(200)
+                        .header("x-protocol", "h2")
+                        .body(())
+                        .unwrap();
+                    let mut stream = respond.send_response(response, false).unwrap();
+                    stream.send_data(Bytes::from_static(b"hello h2"), true).unwrap();
+                });
+            }
+        });
+
+        let raw = b"POST /h2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nhello";
+        let options = SendOptions {
+            http2: true,
+            update_content_length: true,
+            ..SendOptions::default()
+        };
+        let exchange = send(&Target::new("127.0.0.1", port, false), raw, &options).await.unwrap();
+        assert_eq!(exchange.protocol, WireProtocol::Http2);
+        assert_eq!(exchange.response.status, 200);
+        assert_eq!(exchange.response.http_version, "HTTP/2.0");
+        assert_eq!(exchange.response.body, b"hello h2");
+        let (path, content_length, body) = rx.await.unwrap();
+        assert_eq!(path, "/h2");
+        assert_eq!(content_length.as_deref(), Some("5"));
+        assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn http2_is_disabled_by_default() {
+        assert!(!SendOptions::default().http2);
+    }
+
+    #[test]
+    fn http2_preserves_mutated_content_length() {
+        let raw = b"POST /h2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nhello";
+        let target = Target::new("localhost", 80, false);
+        let opts = SendOptions { http2: true, update_content_length: false, ..SendOptions::default() };
+        let prepared = prepare_http2(raw, &target, &opts).unwrap();
+        assert_eq!(prepared.body, b"hello");
+        let lengths: Vec<&str> = prepared
+            .request
+            .headers()
+            .get_all(http::header::CONTENT_LENGTH)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(lengths, vec!["1", "2"]);
+        assert_eq!(prepared.request.uri().path(), "/h2");
     }
 
     #[tokio::test]

@@ -60,6 +60,9 @@ enum Cmd {
         /// Send exactly the bytes in the file: no CRLF normalization and no Content-Length rewrite
         #[arg(long)]
         exact: bool,
+        /// Experimental HTTP/2 transport (ALPN h2 or h2c prior knowledge)
+        #[arg(long)]
+        http2: bool,
     },
     /// Query captured flows using VQL
     Flows {
@@ -108,6 +111,9 @@ enum Cmd {
         /// Send exactly the bytes in the file: no CRLF normalization and no Content-Length rewrite
         #[arg(long)]
         exact: bool,
+        /// Experimental HTTP/2 transport (ALPN h2 or h2c prior knowledge)
+        #[arg(long)]
+        http2: bool,
     },
     /// List AI/operator security reports
     Findings {
@@ -274,7 +280,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
         Cmd::Logs => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/logs").await?)?);
         }
-        Cmd::Http { target, file, exact } => {
+        Cmd::Http { target, file, exact, http2 } => {
             let tgt = Target::parse(&target)?;
             let raw = if file == "-" {
                 let mut buf = String::new();
@@ -284,6 +290,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 std::fs::read_to_string(file)?
             };
             let options = SendOptions {
+                http2,
                 normalize_line_endings: !exact,
                 update_content_length: !exact,
                 ..SendOptions::default()
@@ -350,7 +357,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/intercept/resolve_all", &json!({ "action": "drop" })).await?)?);
             }
         },
-        Cmd::Repeater { target, file, from_flow, save, name, exact } => {
+        Cmd::Repeater { target, file, from_flow, save, name, exact, http2 } => {
             let (tgt, raw) = if let Some(fid) = from_flow {
                 let v = c.get(&format!("/api/v1/flows/{fid}")).await?;
                 let req = v.get("flow").and_then(|f| f.get("request")).ok_or_else(|| anyhow::anyhow!("missing request"))?;
@@ -372,6 +379,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 (tgt, raw)
             };
             let options = SendOptions {
+                http2,
                 normalize_line_endings: !exact,
                 update_content_length: !exact,
                 ..SendOptions::default()

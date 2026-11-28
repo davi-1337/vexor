@@ -166,9 +166,6 @@ enum BrowserCmd {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         url: Option<String>,
-        /// Launch a visible browser instead of the default headless mode
-        #[arg(long)]
-        headed: bool,
     },
     Stop { id: String },
     DataDir { id: String, path: PathBuf },
@@ -412,8 +409,8 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
         Cmd::Browser { action } => match action {
             BrowserCmd::List => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/browsers").await?)?),
             BrowserCmd::Detect => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/browsers/detected").await?)?),
-            BrowserCmd::Launch { name, executable, data_dir, url, headed } => {
-                let v = c.post("/api/v1/browsers/launch", &json!({ "name": name, "executable": executable, "data_dir": data_dir, "url": url, "headless": !headed })).await?;
+            BrowserCmd::Launch { name, executable, data_dir, url } => {
+                let v = c.post("/api/v1/browsers/launch", &json!({ "name": name, "executable": executable, "data_dir": data_dir, "url": url })).await?;
                 println!("{}", serde_json::to_string_pretty(&v)?);
             }
             BrowserCmd::Stop { id } => {

@@ -22,7 +22,6 @@ pub struct BrowsersTabState {
     pub new_url: String,
     pub new_executable: Option<String>,
     pub new_profile: Option<String>,
-    pub new_headless: bool,
     pub launching: bool,
     pub detected_browsers: Vec<DetectedBrowser>,
     pub browser_profiles: Vec<String>,
@@ -60,7 +59,6 @@ impl BrowsersTabState {
             new_url: "https://example.com".into(),
             new_executable: None,
             new_profile: None,
-            new_headless: true,
             launching: false,
             detected_browsers: engine.detected_browsers(),
             browser_profiles: engine.browser_profiles(),
@@ -270,16 +268,15 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
             ui.label(RichText::new("Initial URL:").small());
             ui.add(TextEdit::singleline(&mut app.browsers_state.new_url).font(egui::TextStyle::Monospace));
-            ui.checkbox(&mut app.browsers_state.new_headless, "Headless");
+            ui.label(
+                RichText::new("Managed browsers always run headless; the live page is rendered only inside Vexor.")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
 
-            let launch_label = if app.browsers_state.new_headless {
-                "▶ Launch Headless Browser"
-            } else {
-                "▶ Launch Browser"
-            };
             let launch_btn = ui.add_enabled(
                 !app.browsers_state.launching,
-                egui::Button::new(RichText::new(launch_label).color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
+                egui::Button::new(RichText::new("▶ Launch Headless Browser").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
             );
             if launch_btn.clicked() {
                 app.browsers_state.launching = true;
@@ -303,7 +300,6 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     },
                     width: None,
                     height: None,
-                    headless: Some(app.browsers_state.new_headless),
                 };
                 let eng = app.engine.clone();
                 app.rt.spawn(async move {

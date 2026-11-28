@@ -196,16 +196,16 @@ separately and requires consent when it changes shared state.
 |---|---|---|---|
 | `vexor_browser_detect` returns no executables | No Chromium-family browser installed; PATH/standard paths empty; invalid `VEXOR_BROWSER` | Detect output; `echo "$VEXOR_BROWSER"`; check the known install path | Install a supported browser or configure `browser_executable` in Vexor settings; do not silently install |
 | Launch: "No compatible Chromium/Chrome/Brave/Edge browser found" | Detection failed or explicit `executable` is wrong/nonexistent | Detect output; test the executable path exists | Pin a valid detected path, or report the missing browser |
-| Launch: "timed out waiting for Chrome DevTools endpoint on port N" | Profile lock/singleton, Chrome crashed, wrong executable, headed launch with no display, quarantine/permissions | `vexor_browser_list`; `ps aux \| rg -- '--user-data-dir=<DATA_DIR>'`; logs; try detection | Use a distinct `data_dir`; close the other Chrome **with consent**; use `headless:true` on a server; verify the executable. Do not delete the profile |
-| Browser registers then `running:false` | Chrome exited immediately (lock, display, crash) | Logs; `ps`; status browser entry | Relaunch with a new profile/headless setting; report if it persists |
-| Human cannot see the browser | `headless` defaults to `true`; they are looking at another window | Browser list `headless`; snapshot/screenshot still work | Relaunch headed (`headless:false`) for human interaction, or use an existing visible browser. Do not make a headless browser appear visible by editing state |
+| Launch: "timed out waiting for Chrome DevTools endpoint on port N" | Profile lock/singleton, Chrome crashed, wrong executable, quarantine/permissions | `vexor_browser_list`; `ps aux \| rg -- '--user-data-dir=<DATA_DIR>'`; logs; try detection | Use a distinct `data_dir`; close the other Chrome **with consent**; verify the executable. Do not delete the profile |
+| Browser registers then `running:false` | Chrome exited immediately (lock/crash) | Logs; `ps`; status browser entry | Relaunch with a new profile; report if it persists |
+| Chrome opens as a desktop window | An old build/request used headed mode, or an external Chrome was launched outside Vexor | `vexor_browser_list` headless flag; process args should contain `--headless=new` | Use the current build; all managed launches force `--headless=new` and ignore legacy `headless:false`. Close the stray external window and relaunch from Vexor |
+| Human needs to interact with the browser | Managed browsers are intentionally headless | Browser list; Vexor Browsers tab | Use the live viewport in the Browsers tab; do not request a headed browser |
 | Same profile is used by two identities | Incorrect `data_dir` choice | Browser list `data_dir` values | Use distinct profiles (`user-a`, `user-b`); change only the browser you own |
 | `vexor_browser_change_data_dir` loses login | It relaunches the browser with a new user-data-dir; cookies are per profile | Browser list before/after; snapshot URL/title | Re-login manually; preserve the original profile if you need the old session |
 | Human's own Chrome is open and launch fails | Chrome profile singleton lock; Vexor cannot share that user-data-dir | `ps` for the profile; detect output | Never attach to the human's personal profile. Use a project profile; close the other process only with consent |
 | `vexor_browser_stop` says browser not found | Already stopped; wrong ID; project switched | Browser list | Re-list; do not fabricate IDs |
 | Browser uses the main proxy port instead of its own | Not launched by Vexor, or the per-browser port mapping was lost | Status `proxy.listen` vs browser `proxy_port`; flows' `browser` field | Relaunch with `vexor_browser_launch`; never configure a personal browser manually |
 | Browser shows a certificate error | It is not a Vexor-managed browser (managed Chrome is launched with certificate-ignore) | Browser list; executable; `data_dir` | Use a Vexor-managed browser. Do not weaken the human's global certificate settings |
-| Headed launch fails on Linux server | No display server | `echo "$DISPLAY"`; logs | Use `headless:true`; do not install/start X automatically |
 
 ## No attributed traffic
 
@@ -363,7 +363,7 @@ intended.
 - The catalog has exactly 41 tools. Removed/never-present: `vexor_browser_control`,
   human/AI "control mode", passive scanner, `force` arguments.
 - Browser launch always auto-detects unless `executable` is supplied, and **always creates
-  a new browser ID/port**. `headless` defaults to `true`.
+  a new browser ID/port** in **headless mode**. The page is visible only in Vexor.
 - Snapshot returns the top document only, up to 150 visible interactive elements and 4000
   characters of text. No shadow-DOM or cross-origin iframe traversal.
 - Screenshot is viewport-only and returned as an image block over MCP.
@@ -403,7 +403,7 @@ After any fix, verify all of these:
 - [ ] `intercept_requests`/`intercept_responses` are in the intended state and
       `intercept_pending` is 0.
 - [ ] `vexor_browser_list` shows the expected browsers, `running:true`, distinct
-      `data_dir`/`proxy_port`, and the intended `headless` setting.
+      `data_dir`/`proxy_port`, and `headless:true` for every managed browser.
 - [ ] A navigation in each managed browser produces a flow with the matching
       `browser:<id>` and `source:proxy`.
 - [ ] A narrow VQL query returns the expected flows and `total`; no syntax errors.

@@ -454,7 +454,7 @@ fn tool_defs() -> Vec<Value> {
         })),
         tool("vexor_browser_list", "List active managed browsers, saved profiles, proxy ports, tabs, and data directories.", json!({ "type": "object", "properties": {} })),
         tool("vexor_browser_detect", "Auto-detect installed Chrome, Chromium, Brave, and Edge executables and list saved browser profiles for the active project.", json!({ "type": "object", "properties": {} })),
-        tool("vexor_browser_launch", "Launch a managed browser routed through Vexor with its own proxy port. Omit executable to auto-detect an installed browser. data_dir may be a project-relative profile name or an absolute directory.", json!({
+        tool("vexor_browser_launch", "Launch an always-headless managed browser routed through Vexor with its own proxy port; the page is visible only inside the Vexor Browsers viewport. Omit executable to auto-detect. data_dir may be a project-relative profile name or an absolute directory.", json!({
             "type": "object",
             "properties": {
                 "name": { "type": "string" },
@@ -462,8 +462,7 @@ fn tool_defs() -> Vec<Value> {
                 "data_dir": { "type": "string", "description": "Project-relative profile name or absolute browser data directory." },
                 "url": { "type": "string" },
                 "width": { "type": "integer" },
-                "height": { "type": "integer" },
-                "headless": { "type": "boolean" }
+                "height": { "type": "integer" }
             }
         })),
         tool("vexor_browser_stop", "Stop a managed browser by id (e.g. b1).", json!({

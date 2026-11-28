@@ -647,6 +647,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             .id_salt("http_history")
             .striped(true)
             .resizable(true)
+            .sense(egui::Sense::click())
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .auto_shrink([false, false])
             .max_scroll_height(table_max_height)
@@ -866,6 +867,24 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                         }
                         ui.label(RichText::new(info).small().color(text_muted(ui)));
                     });
+
+                    let row_response = row.response();
+                    if row_response.clicked() {
+                        click_select = Some(f.id);
+                    }
+                    row_response.on_hover_text(format!(
+                        "#{} {} {}\nStatus: {}\nHTTP: {} · {} · {} B request · {} B response\nMIME: {} · {} ms",
+                        f.id,
+                        f.method,
+                        f.url,
+                        f.status.map(|s| s.to_string()).unwrap_or_else(|| "pending".into()),
+                        f.http_version,
+                        f.scheme.to_uppercase(),
+                        f.req_len,
+                        f.resp_len.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                        f.mime.as_deref().unwrap_or("(unknown)"),
+                        f.duration_ms.map(|d| format!("{d:.0}")).unwrap_or_else(|| "-".into()),
+                    ));
                 });
             });
 
@@ -961,6 +980,13 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
     let mut act = None;
 
     ui.horizontal(|ui| {
+        if let Some(resp) = &flow.response {
+            pill(ui, &format!("{} {}", resp.status, resp.reason), status_color(Some(resp.status)));
+        } else if flow.error.is_some() {
+            pill(ui, "ERROR", RED);
+        } else {
+            pill(ui, "PENDING", AMBER);
+        }
         ui.strong(format!("#{} {} {}", flow.id, flow.request.method, flow.request.url()));
         if let Some(b) = &flow.browser {
             pill(ui, &format!("Browser {b}"), ACCENT_CYAN);

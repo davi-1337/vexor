@@ -69,7 +69,6 @@ pub struct LaunchBrowserOptions {
     pub url: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    pub headless: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -237,7 +236,9 @@ impl BrowserManager {
 
         let width = opts.width.unwrap_or(default_width).max(320);
         let height = opts.height.unwrap_or(default_height).max(240);
-        let headless = opts.headless.unwrap_or(true);
+        // Managed browsers are always headless. The live CDP screencast in vexor-gui is the
+        // only user-visible surface, so an external desktop window can never be opened.
+        let headless = true;
         let name = opts.name.unwrap_or_else(|| format!("Browser {id}"));
         let cdp_port = reserve_ephemeral_port()?;
 
@@ -254,10 +255,8 @@ impl BrowserManager {
             .map(String::from);
 
         let mut cmd = Command::new(&exe);
-        if headless {
-            cmd.arg("--headless=new");
-        }
-        cmd.arg(format!("--remote-debugging-port={cdp_port}"))
+        cmd.arg("--headless=new")
+            .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--user-data-dir={}", data_dir.display()))
             .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
             .arg("--proxy-bypass-list=<-loopback>")
@@ -645,7 +644,6 @@ impl BrowserManager {
                         b.proxy_port,
                         b.width,
                         b.height,
-                        b.headless,
                         b.active_tab
                             .as_ref()
                             .and_then(|t| b.tabs.get(t))
@@ -671,10 +669,9 @@ impl BrowserManager {
                 name: Some(prev.0),
                 executable: Some(prev.1),
                 data_dir: Some(new_data_dir),
-                url: prev.6,
+                url: prev.5,
                 width: Some(prev.3),
                 height: Some(prev.4),
-                headless: Some(prev.5),
             },
             on_ports_changed,
         )

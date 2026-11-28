@@ -347,7 +347,7 @@ Returns:
       "data_dir": "/path/.vexor/projects/p/browsers/user-a",
       "proxy_port": 52143,
       "cdp_port": 52144,
-      "headless": false,
+      "headless": true,
       "width": 1280,
       "height": 800,
       "running": true,
@@ -389,7 +389,8 @@ Args (all optional):
 | `url` | string | starts at `about:blank`, then navigates to `url` if provided |
 | `width` | integer | Settings `browser_width` (default `1280`), min `320` |
 | `height` | integer | Settings `browser_height` (default `800`), min `240` |
-| `headless` | boolean | `true` |
+
+Managed browsers are always headless; there is no visible-desktop mode. Any legacy `headless` field is ignored and `BrowserInfo.headless` is always `true`. The human sees and interacts with the page only through the Vexor Browsers viewport.
 
 Returns: `{ "browser": BrowserInfo }` with the allocated `id` (`b1`, `b2`, ...), `proxy_port`, `cdp_port`, `data_dir`, executable, tabs.
 
@@ -405,7 +406,7 @@ Gotchas:
   - a single relative name (`user-a`) → `<project>/browsers/user-a`;
   - an absolute path **or any path containing `/` or `\`** → used directly as a filesystem path. A relative multi-segment path is **not** rebased under the project.
 - Omit `executable` unless a specific detected binary is required. A supplied path that does not exist is not a hard error: `find_browser` falls back to `which`/the first detected browser, so check the returned `browser.executable`.
-- `headless: false` when the human must see/interact; `true` for automation only.
+- Browsers are always headless and are displayed only inside Vexor; do not look for a desktop Chrome window.
 - Never launch a second browser for the same identity to "check something"; it creates a different session and may confuse evidence.
 
 ### `vexor_browser_stop`
@@ -426,7 +427,7 @@ Args: `{ "id": "b1", "data_dir": "user-b" }` — both required.
 
 Returns: `{ "browser": BrowserInfo }` for the same browser ID.
 
-Behavior: stops the browser and relaunches it with the new `--user-data-dir`, preserving ID, name, executable, dedicated proxy port, headless state, dimensions, and the previous active-tab URL. The profile is resolved with the same rules as launch (single relative name under project; absolute/multi-segment used directly).
+Behavior: stops the browser and relaunches it with the new `--user-data-dir`, preserving ID, name, executable, dedicated proxy port, always-headless mode, dimensions, and the previous active-tab URL. The profile is resolved with the same rules as launch (single relative name under project; absolute/multi-segment used directly).
 
 Preconditions: browser ID exists and the new profile directory is creatable; executable still available.
 

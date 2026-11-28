@@ -178,8 +178,7 @@ Then launch:
   "data_dir": "user-a",
   "url": "https://target.example.com/login",
   "width": 1440,
-  "height": 1000,
-  "headless": false
+  "height": 1000
 }
 ```
 
@@ -189,8 +188,7 @@ to `vexor_browser_launch`.
 - `data_dir` is a project-relative profile name when it is a single name, or an absolute
   path for an intentional external profile. Prefer profile names such as `user-a`,
   `user-b`, `admin`.
-- `headless` defaults to `true`. Use `false` when the human must see or interact, and for
-  real login/MFA flows.
+- Managed browsers are always headless and displayed only through the Vexor Browsers viewport. Use that viewport for human interaction and real login/MFA flows; never look for a desktop Chrome window.
 - Never point two identities at the same profile in one test.
 - Never point Vexor at the human's everyday Chrome profile while their browser is open;
   Chrome's profile lock will break the launch and the profile contains personal data.
@@ -207,9 +205,8 @@ Failure branches:
   browser, set the executable explicitly, or have the human configure
   `browser_executable` in Vexor settings. Do not install software silently.
 - **"timed out waiting for Chrome DevTools endpoint"**: the profile is locked by another
-  Chrome process, the headed launch has no display, the executable is wrong, or Chrome
-  crashed. Use a distinct `data_dir`, verify the executable, or use `headless: true` on a
-  server. Do not delete the profile.
+  Chrome process, the executable is wrong, or Chrome crashed. Use a distinct `data_dir`
+  and verify the executable. Do not delete the profile.
 - **Browser appears in the list but `running` is false**: it failed after registration.
   Re-list, check logs, and relaunch with a new profile if necessary.
 

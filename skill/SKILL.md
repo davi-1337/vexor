@@ -14,17 +14,18 @@ This skill is intentionally operational. Read the sections relevant to the task,
 These rules override convenient alternatives.
 
 1. **Always use a Vexor-managed browser for browser work.** If the task requires browsing, logging in, interacting with a web UI, executing page JavaScript, testing an XSS/CSRF/OAuth flow, observing browser traffic, or using an authenticated session, use the `vexor_browser_*` tools. Do not silently switch to Playwright, Puppeteer, Selenium, a raw remote-debugging Chrome, `open`, or the user's personal browser. Vexor browsers are the only browsers whose traffic is attributed to the active project and captured by its proxy.
-2. **Reuse the live session before starting another engine.** The user normally has Vexor open. `vexor_status` is the first call. MCP attaches to the running GUI/daemon through `~/.vexor/api.json`. Do not start a second daemon, change `VEXOR_HOME`, or create a separate embedded session unless the user explicitly wants one.
-3. **Check the active project before collecting or writing evidence.** Projects isolate flows, findings, Repeater tabs, settings, and browser profiles. A project switch closes active browsers by design. Never switch projects casually, and never create a finding in the wrong project.
-4. **Prefer an existing browser for the same role/profile.** Call `vexor_browser_list` before `vexor_browser_launch`. Reuse a running browser if it matches the intended identity/profile. Do not open duplicate browsers or stop a browser the human may be using.
-5. **Human and AI share control simultaneously.** There is no human/AI control mode and no handoff tool. The human can use the live viewport while the AI calls browser tools. Do not close tabs, navigate away, submit destructive forms, or stop a browser while a human may be working unless the task requires it; coordinate first for risky actions.
-6. **Evidence is project-local and must be reproducible.** Capture the exact flow IDs that prove the behavior. Create findings only after verification, and only with confirmed `flow_ids`.
-7. **Logger is the default for raw one-off requests.** Use `vexor_http_send` for probes and verification. It records the exchange in HTTP History with `source=logger` and creates no Repeater tab. Use Repeater only for important persistent work.
-8. **No passive scanner exists.** Findings are authored by the AI/operator after verification, never generated automatically from ordinary traffic. Missing headers or a single suspicious response are leads, not findings.
-9. **Do not invent tools or parameters.** The current MCP catalog has browser, project, traffic, Logger, Repeater, findings, intercept, Intruder, decode, compare, scope, and match/replace tools. If a tool is missing, call `tools/list` or the CLI and report the mismatch. Never use the removed `vexor_browser_control` or obsolete `force` arguments.
-10. **Stay authorized and non-destructive.** Test only explicitly authorized targets. Avoid denial-of-service, destructive writes, mass exploitation, credential theft, or exfiltration. Do not place real secrets or customer data into findings.
-11. **Keep outputs focused.** Search history with narrow VQL and small limits before fetching full bodies. Do not dump thousands of flows or screenshots into the conversation.
-12. **Do not leak the API token or CA private material.** `~/.vexor/api.json` contains a bearer token. Use it in local clients; never print it into reports, findings, commits, or chat.
+2. **Managed browsers are always headless.** Never request, expect, or attempt to open a desktop Chrome window. The human sees and interacts with the page only through the live Vexor Browsers viewport; the AI uses MCP/CLI against the same headless session.
+3. **Reuse the live session before starting another engine.** The user normally has Vexor open. `vexor_status` is the first call. MCP attaches to the running GUI/daemon through `~/.vexor/api.json`. Do not start a second daemon, change `VEXOR_HOME`, or create a separate embedded session unless the user explicitly wants one.
+4. **Check the active project before collecting or writing evidence.** Projects isolate flows, findings, Repeater tabs, settings, and browser profiles. A project switch closes active browsers by design. Never switch projects casually, and never create a finding in the wrong project.
+5. **Prefer an existing browser for the same role/profile.** Call `vexor_browser_list` before `vexor_browser_launch`. Reuse a running browser if it matches the intended identity/profile. Do not open duplicate browsers or stop a browser the human may be using.
+6. **Human and AI share control simultaneously.** There is no human/AI control mode and no handoff tool. The human can use the live viewport while the AI calls browser tools. Do not close tabs, navigate away, submit destructive forms, or stop a browser while a human may be working unless the task requires it; coordinate first for risky actions.
+7. **Evidence is project-local and must be reproducible.** Capture the exact flow IDs that prove the behavior. Create findings only after verification, and only with confirmed `flow_ids`.
+8. **Logger is the default for raw one-off requests.** Use `vexor_http_send` for probes and verification. It records the exchange in HTTP History with `source=logger` and creates no Repeater tab. Use Repeater only for important persistent work.
+9. **No passive scanner exists.** Findings are authored by the AI/operator after verification, never generated automatically from ordinary traffic. Missing headers or a single suspicious response are leads, not findings.
+10. **Do not invent tools or parameters.** The current MCP catalog has browser, project, traffic, Logger, Repeater, findings, intercept, Intruder, decode, compare, scope, and match/replace tools. If a tool is missing, call `tools/list` or the CLI and report the mismatch. Never use the removed `vexor_browser_control` or obsolete `force` arguments.
+11. **Stay authorized and non-destructive.** Test only explicitly authorized targets. Avoid denial-of-service, destructive writes, mass exploitation, credential theft, or exfiltration. Do not place real secrets or customer data into findings.
+12. **Keep outputs focused.** Search history with narrow VQL and small limits before fetching full bodies. Do not dump thousands of flows or screenshots into the conversation.
+13. **Do not leak the API token or CA private material.** `~/.vexor/api.json` contains a bearer token. Use it in local clients; never print it into reports, findings, commits, or chat.
 
 ## Make Vexor usable first
 
@@ -105,7 +106,7 @@ Always inspect the live schema with `tools/list` or [references/mcp-tools.md](re
 
 | Tool | Use |
 |---|---|
-| `vexor_browser_list` | Recover IDs, tabs, ports, profiles, headless state |
+| `vexor_browser_list` | Recover IDs, tabs, ports, and profiles |
 | `vexor_browser_detect` | Discover Chrome/Chromium/Brave/Edge executables and project profiles |
 | `vexor_browser_launch` | Launch/reuse a role-specific browser; auto-detect executable |
 | `vexor_browser_navigate` | Navigate the active tab |
@@ -179,8 +180,7 @@ Launch example:
   "data_dir": "user-a",
   "url": "https://target.example.com/login",
   "width": 1440,
-  "height": 1000,
-  "headless": false
+  "height": 1000
 }
 ```
 
@@ -188,7 +188,7 @@ Call `vexor_browser_launch` with that object.
 
 - Omit `executable` to auto-detect.
 - `data_dir` relative to the project is preferred. Use an absolute path only for an intentional external profile.
-- `headless: false` when the human must see or interact; `true` for automation-only work.
+- Managed browsers are **always headless**. The window is rendered exclusively in the Vexor Browsers viewport; never ask for or expect a desktop Chrome window. The human interacts through the live viewport while the AI uses MCP/CLI simultaneously.
 - The response contains `browser.id`, `proxy_port`, `data_dir`, tabs, and executable. Record the browser ID.
 
 ### 2. Inspect before acting

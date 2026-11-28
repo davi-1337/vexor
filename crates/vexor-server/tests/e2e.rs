@@ -349,13 +349,14 @@ async fn full_stack_e2e() {
                         "name": "E2E Browser",
                         "data_dir": profile_a,
                         "url": format!("http://{target_addr}/app"),
-                        "headless": true
+                        "headless": false
                     }),
                 )
                 .await
                 .unwrap();
             let bid = launched["browser"]["id"].as_str().unwrap().to_string();
             assert_eq!(bid, "b1");
+            assert_eq!(launched["browser"]["headless"], true, "legacy headed requests must be ignored");
 
             // Wait for browser navigation flow attributed specifically to `browser:b1`
             let mut attributed = false;

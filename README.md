@@ -10,7 +10,7 @@
 - **Multiple Isolated Projects**: Switch the live engine between projects from the desktop dropdown or MCP/CLI. Each project has its own SQLite history, scope, findings, Repeater tabs, and `browsers/<profile>/` user-data-dirs.
 - **AI-First Findings**: Findings are concise, operator/AI-authored security reports with Summary, Steps to Reproduce, Impact, and one or more captured reproduction flows. Reports are created only after verification, never generated automatically from traffic.
 - **Shared Human + AI Browser Control**:
-  - Launch multiple isolated headless or visible Chrome/Chromium instances (`b1`, `b2`, …); humans and AI can drive the same browsers simultaneously, without mode handovers.
+  - Launch multiple isolated **always-headless** Chrome/Chromium instances (`b1`, `b2`, …), rendered only inside Vexor; humans and AI can drive the same browsers simultaneously, without mode handovers.
   - **Automatic Browser Detection**: Detects Chrome, Chromium, Brave, Edge, Vivaldi, Arc, Opera, and other Chromium-family executables on macOS, Linux, and Windows.
   - **Per-Project Profiles**: Every browser opens with a project-scoped `user-data-dir`; switch to another saved profile or any custom directory at runtime while keeping dedicated proxy routing.
   - **Per-Browser Attribution**: Each browser gets its own ephemeral proxy port so every captured request is tagged (`browser:b1`).
@@ -64,7 +64,7 @@ vexor flow 1
 vexor flow 1 --curl
 vexor browser detect
 vexor browser launch --name "UserA" --data-dir user-a --url https://example.com
-vexor browser launch --name "UserB" --data-dir /tmp/user-b --url https://example.com --headed
+vexor browser launch --name "UserB" --data-dir /tmp/user-b --url https://example.com
 vexor browser snapshot b1
 vexor browser data-dir b1 user-b
 vexor http https://api.example.com probe.http

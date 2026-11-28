@@ -128,7 +128,7 @@ vexor [--project NAME] <command>
   findings [--clear]
   browser list
   browser detect
-  browser launch [--name NAME] [--executable PATH] [--data-dir DIR] [--url URL] [--headed]
+  browser launch [--name NAME] [--executable PATH] [--data-dir DIR] [--url URL]
   browser stop <ID>
   browser data-dir <ID> <PATH>
   browser nav <ID> <URL>
@@ -284,7 +284,7 @@ The CLI cannot create/update/delete individual findings. Use MCP `vexor_findings
 vexor browser list
 vexor browser detect
 vexor browser launch --name "User A" --data-dir user-a --url https://example.test/login
-vexor browser launch --name "User B" --data-dir user-b --url https://example.test/login --headed
+vexor browser launch --name "User B" --data-dir user-b --url https://example.test/login
 vexor browser stop b1
 vexor browser data-dir b1 user-b
 vexor browser nav b1 https://example.test/account
@@ -298,7 +298,7 @@ vexor browser cookies b1
 
 Details:
 
-- `launch` auto-detects an executable unless `--executable` is given. It defaults to **headless**; `--headed` makes it visible. It has no width/height flags (Settings defaults apply). Every launch creates a new browser ID; reuse an existing one from `list`.
+- `launch` auto-detects an executable unless `--executable` is given. Managed browsers are always headless and visible only in the Vexor Browsers viewport; there is no headed mode. It has no width/height flags (Settings defaults apply). Every launch creates a new browser ID; reuse an existing one from `list`.
 - `--data-dir` is a profile name under the active project's `browsers/` directory or an explicit path. Prefer a simple profile name; treat absolute paths as intentional external profiles.
 - `data-dir` (subcommand) relaunches the same browser ID with a different profile, preserving proxy routing. Current page/login state may be lost.
 - `nav` acts on the active tab.
@@ -555,7 +555,7 @@ Notes:
 |---|---|---|---|
 | GET | `/api/v1/browsers` | List live browsers + profiles | `{browsers:[BrowserInfo],profiles:[...]}` |
 | GET | `/api/v1/browsers/detected` | Detect executables + profiles | `{detected:[{name,path}],profiles:[...]}` |
-| POST | `/api/v1/browsers/launch` | Launch browser | `{name?,executable?,data_dir?,url?,width?,height?,headless?}`; returns `{browser}` |
+| POST | `/api/v1/browsers/launch` | Launch always-headless browser | `{name?,executable?,data_dir?,url?,width?,height?}`; legacy `headless` is accepted but ignored; returns `{browser}` |
 | POST | `/api/v1/browsers/{id}/stop` | Stop browser | `{ok:true}`; profile remains |
 | POST | `/api/v1/browsers/{id}/data_dir` | Relaunch with profile | `{data_dir}`; same ID/port; returns `{browser}` |
 | POST | `/api/v1/browsers/{id}/navigate` | Navigate active tab | `{url}`; returns CDP navigate result |
@@ -574,9 +574,9 @@ Notes:
 | POST | `/api/v1/browsers/{id}/mouse` | Low-level mouse | `{kind,x,y,button?,click_count?,delta_x?,delta_y?}`; kind is `move`, `down`, `up`, or `wheel` |
 | POST | `/api/v1/browsers/{id}/key` | Low-level key | `{kind,key,code,text?,modifiers?}` |
 
-`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `proxy_port`, `cdp_port`, `headless`, `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
+`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `proxy_port`, `cdp_port`, `headless` (always `true`), `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
 
-Launch behavior matches MCP: executable auto-detection; `headless` defaults true; every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
+Launch behavior matches MCP: executable auto-detection; every browser is forced headless and rendered only in the Vexor viewport. Every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
 
 The reload/back/forward/press/scroll/mouse/key routes are intentionally not exposed as MCP tools; use them directly only when necessary.
 

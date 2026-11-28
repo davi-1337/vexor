@@ -42,17 +42,41 @@ fn finite_available_width(ui: &Ui) -> f32 {
     }
 }
 
+fn finite_available_height(ui: &Ui) -> f32 {
+    let height = ui.available_height();
+    if height.is_finite() && height > 0.0 {
+        height
+    } else {
+        160.0
+    }
+}
+
 /// Selectable, syntax-plain, horizontally and vertically scrollable read-only text.
 pub fn readonly_code_view(ui: &mut Ui, text: &str, id_salt: impl std::hash::Hash) {
+    let min_width = finite_available_width(ui);
+    let min_height = finite_available_height(ui);
+    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let code_bg = ui.visuals().extreme_bg_color;
     ScrollArea::both()
         .id_salt(id_salt)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(12.5))
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .selectable(true),
-            );
+            egui::Frame::none()
+                .fill(code_bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(
+                        (min_width - 18.0).max(160.0),
+                        (min_height - 18.0).max(80.0),
+                    ));
+                    ui.add(
+                        egui::Label::new(RichText::new(text).monospace().size(12.5))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .selectable(true),
+                    );
+                });
         });
 }
 
@@ -75,7 +99,7 @@ pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Re
 }
 
 /// Read-only, line-numbered, syntax-highlighted HTTP viewer.
-fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
+fn highlighted_http_pane(ui: &mut Ui, raw_text: &str, min_width: f32, min_height: f32) {
     let dark = is_dark(ui);
     let mut display = if raw_text.len() > 256 * 1024 {
         let mut s = raw_text[..256 * 1024].to_string();
@@ -86,7 +110,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
     };
 
     let line_count = display.lines().count().max(1);
-    let code_width = code_content_width(ui, &display);
+    let code_width = code_content_width(ui, &display).max(min_width - 64.0);
     let gutter_text: String = (1..=line_count).map(|n| format!("{n:>4}\n")).collect();
 
     let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
@@ -104,7 +128,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
         .rounding(Rounding::same(6.0))
         .inner_margin(egui::Margin::same(0.0))
         .show(ui, |ui| {
-            ui.set_min_width(code_width + 64.0);
+            ui.set_min_size(egui::vec2(code_width.max(min_width - 16.0), min_height.max(80.0)));
             ui.horizontal_top(|ui| {
                 // Line number gutter
                 egui::Frame::none()
@@ -136,7 +160,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
         });
 }
 
-fn plain_code_pane(ui: &mut Ui, text: &mut String) {
+fn plain_code_pane(ui: &mut Ui, text: &mut String, min_width: f32, min_height: f32) {
     let slice = if text.len() > 256 * 1024 {
         let mut s = text[..256 * 1024].to_string();
         s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
@@ -145,16 +169,26 @@ fn plain_code_pane(ui: &mut Ui, text: &mut String) {
     } else {
         text
     };
-    let desired_width = code_content_width(ui, slice);
+    let desired_width = code_content_width(ui, slice).max(min_width - 16.0);
     let rows = slice.lines().count().max(1);
-    ui.add(
-        TextEdit::multiline(slice)
-            .font(egui::TextStyle::Monospace)
-            .code_editor()
-            .desired_width(desired_width)
-            .desired_rows(rows)
-            .interactive(true),
-    );
+    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let code_bg = ui.visuals().extreme_bg_color;
+    egui::Frame::none()
+        .fill(code_bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+        .show(ui, |ui| {
+            ui.set_min_size(egui::vec2(desired_width, min_height.max(80.0)));
+            ui.add(
+                TextEdit::multiline(slice)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(desired_width)
+                    .desired_rows(rows)
+                    .interactive(true),
+            );
+        });
 }
 
 pub fn render_request_viewer(
@@ -189,22 +223,30 @@ pub fn render_request_viewer(
         if ui.small_button("Copy").clicked() {
             ui.output_mut(|o| o.copied_text = raw_str.clone());
         }
-        if ui.small_button("-> Decoder").clicked() {
-            act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&req.decoded_body()).to_string()));
-        }
-        if ui.small_button("-> Comp L").clicked() {
-            act = Some(InspectorAction::SendToComparerLeft(raw_str));
-        }
+        ui.menu_button("Send", |ui| {
+            if ui.button("Decoder").clicked() {
+                act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&req.decoded_body()).to_string()));
+                ui.close_menu();
+            }
+            if ui.button("Comparer (left)").clicked() {
+                act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
+                ui.close_menu();
+            }
+        });
     });
     ui.separator();
 
+    let pane_width = finite_available_width(ui);
+    let pane_height = finite_available_height(ui);
     ScrollArea::both()
         .id_salt(format!("req_scroll_{id_salt}"))
         .auto_shrink([false, false])
-        .show(ui, |ui| match *view {
+        .show(ui, |ui| {
+            ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
+            match *view {
             BodyView::Raw => {
                 let s = String::from_utf8_lossy(&req.to_raw()).to_string();
-                highlighted_http_pane(ui, &s);
+                highlighted_http_pane(ui, &s, pane_width, pane_height);
             }
             BodyView::Pretty => {
                 let decoded = req.decoded_body();
@@ -217,7 +259,7 @@ pub fn render_request_viewer(
                     head.push('\n');
                     head.push_str(&pretty_body);
                 }
-                highlighted_http_pane(ui, &head);
+                highlighted_http_pane(ui, &head, pane_width, pane_height);
             }
             BodyView::Headers => {
                 egui::Grid::new(format!("req_hdrs_{id_salt}"))
@@ -275,7 +317,8 @@ pub fn render_request_viewer(
             }
             BodyView::Hex => {
                 let mut h = hexdump(&req.to_raw(), 64 * 1024);
-                plain_code_pane(ui, &mut h);
+                plain_code_pane(ui, &mut h, pane_width, pane_height);
+            }
             }
         });
     act
@@ -317,15 +360,20 @@ pub fn render_response_viewer(
             if ui.small_button("Copy").clicked() {
                 ui.output_mut(|o| o.copied_text = raw_str.clone());
             }
-            if ui.small_button("-> Decoder").clicked() {
-                act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&r.decoded_body()).to_string()));
-            }
-            if ui.small_button("-> Comp R").clicked() {
-                act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
-            }
-            if ui.small_button("-> Comp L").clicked() {
-                act = Some(InspectorAction::SendToComparerLeft(raw_str));
-            }
+            ui.menu_button("Send", |ui| {
+                if ui.button("Decoder").clicked() {
+                    act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&r.decoded_body()).to_string()));
+                    ui.close_menu();
+                }
+                if ui.button("Comparer (left)").clicked() {
+                    act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
+                    ui.close_menu();
+                }
+                if ui.button("Comparer (right)").clicked() {
+                    act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
+                    ui.close_menu();
+                }
+            });
         }
     });
     ui.separator();
@@ -335,13 +383,17 @@ pub fn render_response_viewer(
         return None;
     };
 
+    let pane_width = finite_available_width(ui);
+    let pane_height = finite_available_height(ui);
     ScrollArea::both()
         .id_salt(format!("resp_scroll_{id_salt}"))
         .auto_shrink([false, false])
-        .show(ui, |ui| match *view {
+        .show(ui, |ui| {
+            ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
+            match *view {
             BodyView::Raw => {
                 let s = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-                highlighted_http_pane(ui, &s);
+                highlighted_http_pane(ui, &s, pane_width, pane_height);
             }
             BodyView::Pretty => {
                 let decoded = r.decoded_body();
@@ -354,7 +406,7 @@ pub fn render_response_viewer(
                     text.push('\n');
                     text.push_str(&pretty_body);
                 }
-                highlighted_http_pane(ui, &text);
+                highlighted_http_pane(ui, &text, pane_width, pane_height);
             }
             BodyView::Headers | BodyView::Params => {
                 egui::Grid::new(format!("resp_hdrs_{id_salt}"))
@@ -377,7 +429,8 @@ pub fn render_response_viewer(
             }
             BodyView::Hex => {
                 let mut h = hexdump(&r.to_raw(), 64 * 1024);
-                plain_code_pane(ui, &mut h);
+                plain_code_pane(ui, &mut h, pane_width, pane_height);
+            }
             }
         });
     act

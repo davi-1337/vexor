@@ -29,6 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Launch the Vexor desktop GUI application
+    Gui,
     /// Run Vexor headless engine + local API server
     Serve {
         #[arg(long)]
@@ -169,6 +171,16 @@ async fn main() -> Result<()> {
     let paths = Paths::new(None, &cli.project);
 
     match cli.cmd {
+        Cmd::Gui => {
+            let sibling = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "vexor-gui.exe" } else { "vexor-gui" })));
+            let bin = sibling.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("vexor-gui"));
+            let status = std::process::Command::new(bin).arg(&cli.project).status()?;
+            if !status.success() {
+                anyhow::bail!("vexor-gui exited with {status}");
+            }
+        }
         Cmd::Serve { listen, api, no_proxy } => {
             let engine = VexorEngine::open(paths)?;
             if let Some(addr) = listen {
@@ -369,7 +381,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
+        Cmd::Gui | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
     }
     Ok(())
 }

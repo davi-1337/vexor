@@ -137,6 +137,7 @@ impl BrowserEntry {
 
 pub struct BrowserManager {
     browsers: Arc<Mutex<HashMap<String, BrowserEntry>>>,
+    port_map: Arc<Mutex<HashMap<u16, String>>>,
     next_id: AtomicU64,
     frame_tx: broadcast::Sender<Frame>,
     event_tx: broadcast::Sender<Event>,
@@ -146,6 +147,7 @@ impl BrowserManager {
     pub fn new(event_tx: broadcast::Sender<Event>, frame_tx: broadcast::Sender<Frame>) -> Self {
         Self {
             browsers: Arc::new(Mutex::new(HashMap::new())),
+            port_map: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             frame_tx,
             event_tx,
@@ -164,15 +166,11 @@ impl BrowserManager {
     }
 
     pub fn proxy_ports(&self) -> Vec<u16> {
-        self.browsers.lock().values().map(|b| b.proxy_port).collect()
+        self.port_map.lock().keys().copied().collect()
     }
 
     pub fn browser_for_port(&self, port: u16) -> Option<String> {
-        self.browsers
-            .lock()
-            .values()
-            .find(|b| b.proxy_port == port)
-            .map(|b| b.id.clone())
+        self.port_map.lock().get(&port).cloned()
     }
 
     pub fn latest_frame(&self, browser_id: &str) -> Option<Frame> {
@@ -243,13 +241,17 @@ impl BrowserManager {
         let name = opts.name.unwrap_or_else(|| format!("Browser {id}"));
         let cdp_port = reserve_ephemeral_port()?;
 
-        // Ensure mitmdump is listening on proxy_port before Chrome starts loading initial URL.
-        let mut ports = self.proxy_ports();
-        if !ports.contains(&proxy_port) {
-            ports.push(proxy_port);
-        }
-        on_ports_changed(ports);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Register port -> browser ID immediately and wait for mitmdump to bind it.
+        self.port_map.lock().insert(proxy_port, id.clone());
+        on_ports_changed(self.proxy_ports());
+        wait_for_port_ready(proxy_port, Duration::from_millis(1200)).await;
+
+        let initial_url = opts
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "about:blank")
+            .map(String::from);
 
         let mut cmd = Command::new(&exe);
         if headless {
@@ -266,17 +268,12 @@ impl BrowserManager {
             .arg("--disable-sync")
             .arg("--disable-dev-shm-usage")
             .arg("--disable-features=Translate,OptimizationHints")
-            .arg(format!("--window-size={width},{height}"));
+            .arg(format!("--window-size={width},{height}"))
+            .arg("about:blank");
 
         #[cfg(target_os = "linux")]
         if std::env::var_os("VEXOR_NO_SANDBOX").is_some() {
             cmd.arg("--no-sandbox");
-        }
-
-        if let Some(u) = opts.url.as_deref().filter(|s| !s.trim().is_empty()) {
-            cmd.arg(u);
-        } else {
-            cmd.arg("about:blank");
         }
 
         cmd.stdin(Stdio::null())
@@ -284,13 +281,18 @@ impl BrowserManager {
             .stderr(Stdio::null())
             .kill_on_drop(true);
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to launch browser {}", exe.display()))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.port_map.lock().remove(&proxy_port);
+                return Err(e).with_context(|| format!("failed to launch browser {}", exe.display()));
+            }
+        };
 
         let ws_url = match wait_for_cdp_ws(cdp_port).await {
             Ok(u) => u,
             Err(e) => {
+                self.port_map.lock().remove(&proxy_port);
                 let _ = child.kill().await;
                 return Err(e);
             }
@@ -371,9 +373,13 @@ impl BrowserManager {
         if let Some(tab_id) = active_tab {
             let _ = self.enable_tab_streaming(&id, &tab_id).await;
         }
+        if let Some(u) = initial_url {
+            let _ = self.navigate(&id, &u).await;
+        }
 
         // Background CDP event listener for screencast frames, tab updates, dialogs and close.
         let browsers = self.browsers.clone();
+        let port_map = self.port_map.clone();
         let frame_tx = self.frame_tx.clone();
         let event_tx = self.event_tx.clone();
         let bid = id.clone();
@@ -538,7 +544,9 @@ impl BrowserManager {
                     "Vexor.closed" => {
                         let list = {
                             let mut map = browsers.lock();
-                            map.remove(&bid);
+                            if let Some(removed) = map.remove(&bid) {
+                                port_map.lock().remove(&removed.proxy_port);
+                            }
                             let mut v: Vec<BrowserInfo> = map.values().map(BrowserEntry::info).collect();
                             v.sort_by(|a, b| a.id.cmp(&b.id));
                             v
@@ -597,6 +605,7 @@ impl BrowserManager {
         let Some(entry) = entry else {
             bail!("browser {id} not found");
         };
+        self.port_map.lock().remove(&entry.proxy_port);
         let mut child = entry.child.lock().await;
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -606,6 +615,7 @@ impl BrowserManager {
     }
 
     pub async fn stop_all(&self) {
+        self.port_map.lock().clear();
         let entries: Vec<BrowserEntry> = self.browsers.lock().drain().map(|(_, v)| v).collect();
         for entry in entries {
             let mut child = entry.child.lock().await;
@@ -1045,6 +1055,16 @@ impl BrowserManager {
 fn reserve_ephemeral_port() -> Result<u16> {
     let l = std::net::TcpListener::bind("127.0.0.1:0")?;
     Ok(l.local_addr()?.port())
+}
+
+async fn wait_for_port_ready(port: u16, max_wait: Duration) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    while tokio::time::Instant::now() < deadline {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 }
 
 async fn wait_for_cdp_ws(port: u16) -> Result<String> {

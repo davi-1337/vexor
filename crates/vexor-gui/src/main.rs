@@ -1,0 +1,72 @@
+//! Vexor Desktop App entry point (macOS, Linux, Windows).
+
+mod app;
+mod tabs;
+mod theme;
+mod widgets;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use vexor_core::config::Paths;
+use vexor_core::VexorEngine;
+use vexor_server::start_api_server;
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let project = std::env::args().nth(1).unwrap_or_else(|| "default".into());
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?,
+    );
+
+    let paths = Paths::new(None, &project);
+    let engine = VexorEngine::open(paths)?;
+
+    let (api_handle, startup_err) = rt.block_on(async {
+        let proxy_res = engine.start_proxy().await;
+        let api_res = start_api_server(engine.clone(), None).await;
+        let err = proxy_res
+            .err()
+            .or_else(|| api_res.as_ref().err().map(|e| anyhow::anyhow!("{e}")));
+        (api_res.ok(), err.map(|e| e.to_string()))
+    });
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(format!("Vexor — [{}]", engine.paths.project))
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1024.0, 640.0]);
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let eng_for_shutdown = engine.clone();
+    let rt_for_shutdown = rt.clone();
+    let mut api_guard = api_handle;
+
+    let run_res = eframe::run_native(
+        "Vexor",
+        native_options,
+        Box::new(move |cc| {
+            theme::apply_theme(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            Ok(Box::new(app::VexorApp::new(engine, rt, startup_err)))
+        }),
+    );
+
+    if let Some(mut api) = api_guard.take() {
+        api.shutdown();
+    }
+    rt_for_shutdown.block_on(async {
+        eng_for_shutdown.shutdown().await;
+    });
+
+    run_res.map_err(|e| anyhow::anyhow!("eframe error: {e}"))
+}

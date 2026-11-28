@@ -4,6 +4,7 @@ members = [
     "crates/vexor-core",
     "crates/vexor-server",
     "crates/vexor-cli",
+    "crates/vexor-gui",
 ]
 
 [workspace.package]

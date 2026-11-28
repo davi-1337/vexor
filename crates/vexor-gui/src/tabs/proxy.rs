@@ -1,0 +1,914 @@
+//! Proxy tab: Intercept queue, HTTP History (VQL + TableBuilder), Site Map,
+//! and Match & Replace rules.
+
+use egui::{Color32, Context, RichText, ScrollArea, TextEdit, Ui};
+use egui_extras::{Column, TableBuilder};
+use vexor_core::config::{MatchReplaceRule, Settings};
+use vexor_core::http_raw::{parse_request, Target};
+use vexor_core::intercept::{InterceptAction, InterceptItem, InterceptPhase, InterceptResolution};
+use vexor_core::model::{Flow, FlowId, FlowSummary, HttpResponse, WsMessage};
+use vexor_core::sitemap::SiteMapNode;
+use vexor_core::VexorEngine;
+use vexor_server::to_curl;
+
+use crate::app::VexorApp;
+use crate::theme::{highlight_bg, method_color, pill, status_color, ACCENT, ACCENT_CYAN, AMBER, GREEN, RED, TEXT_MUTED};
+use crate::widgets::{render_request_viewer, render_response_viewer, BodyView};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxySubTab {
+    Intercept,
+    History,
+    SiteMap,
+    MatchReplace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailPane {
+    Split,
+    WebSockets,
+    Notes,
+}
+
+pub struct ProxyTabState {
+    pub subtab: ProxySubTab,
+    // Intercept
+    pub intercept_items: Vec<InterceptItem>,
+    pub selected_rid: Option<String>,
+    pub intercept_raw_edit: String,
+    pub intercept_filter_buf: String,
+    // History
+    pub query: String,
+    pub query_err: Option<String>,
+    pub scope_only: bool,
+    pub flows: Vec<FlowSummary>,
+    pub total_flows: usize,
+    pub selected_flow_id: Option<FlowId>,
+    pub selected_flow: Option<Flow>,
+    pub selected_ws: Vec<WsMessage>,
+    detail_pane: DetailPane,
+    req_view: BodyView,
+    resp_view: BodyView,
+    notes_buf: String,
+    tags_buf: String,
+    // SiteMap
+    pub sitemap_roots: Vec<SiteMapNode>,
+    pub sitemap_selected_flows: Vec<FlowId>,
+    // Match & Replace
+    pub mr_rules: Vec<MatchReplaceRule>,
+    pub new_mr: MatchReplaceRule,
+}
+
+impl ProxyTabState {
+    pub fn new(engine: &VexorEngine) -> Self {
+        let s = engine.settings();
+        Self {
+            subtab: ProxySubTab::History,
+            intercept_items: engine.intercept_list(),
+            selected_rid: None,
+            intercept_raw_edit: String::new(),
+            intercept_filter_buf: s.intercept_filter.clone(),
+            query: String::new(),
+            query_err: None,
+            scope_only: s.history_only_in_scope,
+            flows: Vec::new(),
+            total_flows: 0,
+            selected_flow_id: None,
+            selected_flow: None,
+            selected_ws: Vec::new(),
+            detail_pane: DetailPane::Split,
+            req_view: BodyView::Pretty,
+            resp_view: BodyView::Pretty,
+            notes_buf: String::new(),
+            tags_buf: String::new(),
+            sitemap_roots: Vec::new(),
+            sitemap_selected_flows: Vec::new(),
+            mr_rules: s.match_replace.clone(),
+            new_mr: MatchReplaceRule {
+                enabled: true,
+                target: "req_header".into(),
+                pattern: String::new(),
+                replace: String::new(),
+                regex: false,
+                comment: String::new(),
+            },
+        }
+    }
+
+    pub fn sync_settings(&mut self, engine: &VexorEngine) {
+        let s = engine.settings();
+        self.mr_rules = s.match_replace;
+        self.intercept_filter_buf = s.intercept_filter;
+    }
+
+    pub fn sync_intercept(&mut self, engine: &VexorEngine) {
+        self.intercept_items = engine.intercept_list();
+        if let Some(cur) = &self.selected_rid {
+            if !self.intercept_items.iter().any(|i| &i.rid == cur) {
+                self.selected_rid = None;
+            }
+        }
+        if self.selected_rid.is_none() {
+            if let Some(first) = self.intercept_items.first().cloned() {
+                self.selected_rid = Some(first.rid.clone());
+                self.load_intercept_editor(&first);
+            }
+        }
+    }
+
+    fn load_intercept_editor(&mut self, item: &InterceptItem) {
+        self.intercept_raw_edit = match item.phase {
+            InterceptPhase::Request => String::from_utf8_lossy(&item.request.to_raw()).to_string(),
+            InterceptPhase::Response => item
+                .response
+                .as_ref()
+                .map(|r| String::from_utf8_lossy(&r.to_raw_decoded()).to_string())
+                .unwrap_or_default(),
+        };
+    }
+
+    pub fn refresh_flows(&mut self, engine: &VexorEngine) {
+        match engine.query_flows(&self.query, 1000, 0, self.scope_only) {
+            Ok((flows, total)) => {
+                self.flows = flows;
+                self.total_flows = total;
+                self.query_err = None;
+            }
+            Err(e) => {
+                self.query_err = Some(e.to_string());
+            }
+        }
+        if self.subtab == ProxySubTab::SiteMap {
+            self.sitemap_roots = engine.sitemap(self.scope_only);
+        }
+    }
+
+    pub fn select_flow(&mut self, engine: &VexorEngine, id: FlowId) {
+        self.selected_flow_id = Some(id);
+        self.reload_selected_flow(engine, id);
+    }
+
+    pub fn reload_selected_flow(&mut self, engine: &VexorEngine, id: FlowId) {
+        if let Ok(Some(f)) = engine.get_flow(id) {
+            self.notes_buf = f.notes.clone();
+            self.tags_buf = f.tags.join(", ");
+            if f.is_websocket {
+                self.selected_ws = engine.get_ws_messages(Some(id), 500).unwrap_or_default();
+            } else {
+                self.selected_ws.clear();
+            }
+            self.selected_flow = Some(f);
+        }
+    }
+
+    pub fn refresh_selected_ws(&mut self, engine: &VexorEngine) {
+        if let Some(id) = self.selected_flow_id {
+            self.selected_ws = engine.get_ws_messages(Some(id), 500).unwrap_or_default();
+        }
+    }
+}
+
+pub fn show(app: &mut VexorApp, ctx: &Context) {
+    egui::TopBottomPanel::top("proxy_subtabs")
+        .frame(egui::Frame::none().fill(crate::theme::BG_PANEL).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let pending = app.proxy_state.intercept_items.len();
+                let ilabel = if pending > 0 {
+                    format!("Intercept ({pending})")
+                } else {
+                    "Intercept".into()
+                };
+                if ui.selectable_value(&mut app.proxy_state.subtab, ProxySubTab::Intercept, ilabel).clicked() {
+                    app.proxy_state.sync_intercept(&app.engine);
+                }
+                if ui
+                    .selectable_value(
+                        &mut app.proxy_state.subtab,
+                        ProxySubTab::History,
+                        format!("HTTP History ({})", app.proxy_state.total_flows),
+                    )
+                    .clicked()
+                {
+                    app.proxy_state.refresh_flows(&app.engine);
+                }
+                if ui.selectable_value(&mut app.proxy_state.subtab, ProxySubTab::SiteMap, "Site Map").clicked() {
+                    app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
+                }
+                ui.selectable_value(
+                    &mut app.proxy_state.subtab,
+                    ProxySubTab::MatchReplace,
+                    format!("Match & Replace ({})", app.proxy_state.mr_rules.len()),
+                );
+            });
+        });
+
+    match app.proxy_state.subtab {
+        ProxySubTab::Intercept => show_intercept(app, ctx),
+        ProxySubTab::History => show_history(app, ctx),
+        ProxySubTab::SiteMap => show_sitemap(app, ctx),
+        ProxySubTab::MatchReplace => show_match_replace(app, ctx),
+    }
+}
+
+fn show_intercept(app: &mut VexorApp, ctx: &Context) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        let mut settings: Settings = app.engine.settings();
+        let mut settings_dirty = false;
+
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut settings.intercept_requests, "Intercept Requests").changed() {
+                settings_dirty = true;
+            }
+            if ui.checkbox(&mut settings.intercept_responses, "Intercept Responses").changed() {
+                settings_dirty = true;
+            }
+            if ui.checkbox(&mut settings.intercept_only_in_scope, "In-Scope Only").changed() {
+                settings_dirty = true;
+            }
+            ui.separator();
+            ui.label("VQL Filter:");
+            let r = ui.add(
+                TextEdit::singleline(&mut app.proxy_state.intercept_filter_buf)
+                    .hint_text("e.g. method:POST or host:api")
+                    .desired_width(240.0),
+            );
+            if r.lost_focus() || (r.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                settings.intercept_filter = app.proxy_state.intercept_filter_buf.clone();
+                settings_dirty = true;
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(RichText::new("Drop All").color(RED)).clicked() {
+                    app.engine.intercept_resolve_all(InterceptAction::Drop);
+                    app.proxy_state.sync_intercept(&app.engine);
+                }
+                if ui.button("Forward All").clicked() {
+                    app.engine.intercept_resolve_all(InterceptAction::Forward);
+                    app.proxy_state.sync_intercept(&app.engine);
+                }
+            });
+        });
+
+        if settings_dirty {
+            let _ = app.engine.update_settings(settings);
+        }
+        ui.separator();
+
+        if app.proxy_state.intercept_items.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.heading("No intercepted flows waiting");
+                ui.label(
+                    RichText::new("Enable 'Intercept ON' in the top bar and browse through a Vexor browser or 127.0.0.1:8080.")
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        // Queue strip
+        ui.horizontal_wrapped(|ui| {
+            let items = app.proxy_state.intercept_items.clone();
+            for item in &items {
+                let label = format!(
+                    "[{}] {} {}{}",
+                    match item.phase {
+                        InterceptPhase::Request => "REQ",
+                        InterceptPhase::Response => "RESP",
+                    },
+                    item.request.method,
+                    item.request.host,
+                    item.request.path_only()
+                );
+                let selected = app.proxy_state.selected_rid.as_deref() == Some(item.rid.as_str());
+                if ui.selectable_label(selected, label).clicked() {
+                    app.proxy_state.selected_rid = Some(item.rid.clone());
+                    app.proxy_state.load_intercept_editor(item);
+                }
+            }
+        });
+        ui.separator();
+
+        let current = app
+            .proxy_state
+            .selected_rid
+            .as_ref()
+            .and_then(|rid| app.proxy_state.intercept_items.iter().find(|i| &i.rid == rid).cloned());
+
+        let Some(item) = current else { return };
+
+        ui.horizontal(|ui| {
+            pill(
+                ui,
+                match item.phase {
+                    InterceptPhase::Request => "INTERCEPTED REQUEST",
+                    InterceptPhase::Response => "INTERCEPTED RESPONSE",
+                },
+                AMBER,
+            );
+            if let Some(b) = &item.browser {
+                pill(ui, &format!("Browser {b}"), ACCENT_CYAN);
+            }
+            ui.label(RichText::new(item.request.url()).monospace());
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(RichText::new("✕ Drop").color(RED)).clicked() {
+                    app.engine.intercept_resolve(
+                        &item.rid,
+                        InterceptResolution {
+                            action: InterceptAction::Drop,
+                            request: None,
+                            response: None,
+                        },
+                    );
+                    app.proxy_state.sync_intercept(&app.engine);
+                }
+                if ui.button(RichText::new("▶ Forward").color(GREEN).strong()).clicked() {
+                    let res = build_edited_resolution(&item, &app.proxy_state.intercept_raw_edit);
+                    app.engine.intercept_resolve(&item.rid, res);
+                    app.proxy_state.sync_intercept(&app.engine);
+                }
+                if ui.button("-> Repeater").clicked() {
+                    let tab = vexor_core::repeater::RepeaterTab {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: format!("{} {}", item.request.method, item.request.path_only()),
+                        target: Target::from_request(&item.request),
+                        request_raw: String::from_utf8_lossy(&item.request.to_raw()).to_string(),
+                        options: Default::default(),
+                        history: vec![],
+                    };
+                    let tid = tab.id.clone();
+                    let _ = app.engine.repeater_update_tab(tab);
+                    app.repeater_state.sync_from_engine(&app.engine);
+                    app.repeater_state.selected_tab = Some(tid);
+                    app.tab = crate::app::MainTab::Repeater;
+                }
+            });
+        });
+
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(
+                TextEdit::multiline(&mut app.proxy_state.intercept_raw_edit)
+                    .font(egui::TextStyle::Monospace)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(28),
+            );
+        });
+    });
+}
+
+fn build_edited_resolution(item: &InterceptItem, raw_text: &str) -> InterceptResolution {
+    match item.phase {
+        InterceptPhase::Request => {
+            let tgt = Target::from_request(&item.request);
+            let edited_req = parse_request(raw_text.as_bytes(), &tgt).ok();
+            InterceptResolution {
+                action: InterceptAction::Forward,
+                request: edited_req,
+                response: None,
+            }
+        }
+        InterceptPhase::Response => {
+            let edited_resp = parse_raw_response(raw_text.as_bytes());
+            InterceptResolution {
+                action: InterceptAction::Forward,
+                request: None,
+                response: edited_resp,
+            }
+        }
+    }
+}
+
+fn parse_raw_response(raw: &[u8]) -> Option<HttpResponse> {
+    let mut hdrs = [httparse::EMPTY_HEADER; 128];
+    let mut r = httparse::Response::new(&mut hdrs);
+    if let Ok(httparse::Status::Complete(n)) = r.parse(raw) {
+        Some(HttpResponse {
+            status: r.code.unwrap_or(200),
+            reason: r.reason.unwrap_or("OK").to_string(),
+            http_version: format!("HTTP/1.{}", r.version.unwrap_or(1)),
+            headers: r
+                .headers
+                .iter()
+                .map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).to_string()))
+                .collect(),
+            body: raw[n..].to_vec(),
+        })
+    } else {
+        None
+    }
+}
+
+fn show_history(app: &mut VexorApp, ctx: &Context) {
+    // Bottom detail panel when a flow is selected
+    if app.proxy_state.selected_flow.is_some() {
+        egui::TopBottomPanel::bottom("history_detail_panel")
+            .resizable(true)
+            .default_height(350.0)
+            .min_height(180.0)
+            .show(ctx, |ui| {
+                show_flow_detail(app, ui);
+            });
+    }
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        // VQL Filter bar + Quick Chips
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("VQL:").strong().color(ACCENT));
+            let resp = ui.add(
+                TextEdit::singleline(&mut app.proxy_state.query)
+                    .hint_text("host:api method:POST status:2xx -ext:png browser:b1 resp:\"token\"")
+                    .desired_width(440.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if resp.changed() {
+                app.proxy_state.refresh_flows(&app.engine);
+            }
+            if !app.proxy_state.query.is_empty() && ui.small_button("✕").clicked() {
+                app.proxy_state.query.clear();
+                app.proxy_state.refresh_flows(&app.engine);
+            }
+            if ui.checkbox(&mut app.proxy_state.scope_only, "In-Scope").changed() {
+                app.proxy_state.refresh_flows(&app.engine);
+            }
+
+            ui.separator();
+            for (label, snippet) in [
+                ("2xx", "status:2xx"),
+                ("4xx/5xx", "status:>=400"),
+                ("POST", "method:POST"),
+                ("JSON", "mime:json"),
+                ("Params", "has:params"),
+                ("WS", "ws:true"),
+                ("-Assets", "-ext:png -ext:jpg -ext:css -ext:woff2 -ext:svg"),
+            ] {
+                if ui.small_button(label).clicked() {
+                    if app.proxy_state.query.trim().is_empty() {
+                        app.proxy_state.query = snippet.to_string();
+                    } else if !app.proxy_state.query.contains(snippet) {
+                        app.proxy_state.query.push(' ');
+                        app.proxy_state.query.push_str(snippet);
+                    }
+                    app.proxy_state.refresh_flows(&app.engine);
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear History").clicked() {
+                    let _ = app.engine.clear_flows();
+                    app.proxy_state.selected_flow = None;
+                    app.proxy_state.selected_flow_id = None;
+                    app.proxy_state.refresh_flows(&app.engine);
+                }
+            });
+        });
+
+        if let Some(err) = &app.proxy_state.query_err {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.separator();
+
+        // Virtualized Flows Table
+        let mut click_select: Option<FlowId> = None;
+        let mut to_repeater: Option<FlowId> = None;
+        let mut to_intruder: Option<FlowId> = None;
+        let mut add_scope_host: Option<String> = None;
+        let mut filter_browser: Option<String> = None;
+        let mut delete_id: Option<FlowId> = None;
+        let mut set_color: Option<(FlowId, Option<String>)> = None;
+
+        let rows = &app.proxy_state.flows;
+        let selected_id = app.proxy_state.selected_flow_id;
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(52.0).at_least(40.0)) // #
+            .column(Column::initial(58.0).at_least(45.0)) // Browser/Src
+            .column(Column::initial(64.0).at_least(50.0)) // Method
+            .column(Column::initial(180.0).at_least(90.0)) // Host
+            .column(Column::remainder().at_least(180.0)) // Path
+            .column(Column::initial(58.0).at_least(48.0)) // Status
+            .column(Column::initial(72.0).at_least(55.0)) // Length
+            .column(Column::initial(64.0).at_least(48.0)) // MIME
+            .column(Column::initial(68.0).at_least(50.0)) // Time
+            .column(Column::initial(140.0).at_least(70.0)) // Title / Tags
+            .header(22.0, |mut header| {
+                for h in ["#", "Src", "Method", "Host", "Path", "Status", "Length", "MIME", "Time", "Title / Tags"] {
+                    header.col(|ui| {
+                        ui.strong(h);
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, rows.len(), |mut row| {
+                    let f = &rows[row.index()];
+                    row.set_selected(selected_id == Some(f.id));
+
+                    let bg = highlight_bg(f.highlight.as_deref());
+                    let cell_paint = |ui: &mut Ui| {
+                        if let Some(c) = bg {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, c);
+                        }
+                    };
+
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        if ui.selectable_label(selected_id == Some(f.id), format!("{}", f.id)).clicked() {
+                            click_select = Some(f.id);
+                        }
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let src_txt = f.browser.as_deref().unwrap_or_else(|| f.source.as_str());
+                        let col = if f.browser.is_some() { ACCENT_CYAN } else { TEXT_MUTED };
+                        ui.label(RichText::new(src_txt).color(col).small().monospace());
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        ui.label(RichText::new(&f.method).color(method_color(&f.method)).strong().monospace());
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        ui.label(RichText::new(&f.host).monospace());
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let r = ui.selectable_label(selected_id == Some(f.id), RichText::new(&f.path).monospace());
+                        if r.clicked() {
+                            click_select = Some(f.id);
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Send to Repeater").clicked() {
+                                to_repeater = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Send to Intruder").clicked() {
+                                to_intruder = Some(f.id);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(format!("Add {} to Scope", f.host)).clicked() {
+                                add_scope_host = Some(f.host.clone());
+                                ui.close_menu();
+                            }
+                            if let Some(b) = &f.browser {
+                                if ui.button(format!("Filter by browser:{b}")).clicked() {
+                                    filter_browser = Some(b.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            if ui.button("Copy URL").clicked() {
+                                ui.output_mut(|o| o.copied_text = f.url.clone());
+                                ui.close_menu();
+                            }
+                            ui.menu_button("Highlight", |ui| {
+                                for c in ["red", "orange", "yellow", "green", "blue", "purple"] {
+                                    if ui.button(c).clicked() {
+                                        set_color = Some((f.id, Some(c.to_string())));
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.button("Clear highlight").clicked() {
+                                    set_color = Some((f.id, None));
+                                    ui.close_menu();
+                                }
+                            });
+                            ui.separator();
+                            if ui.button(RichText::new("Delete").color(RED)).clicked() {
+                                delete_id = Some(f.id);
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let st = f.status.map(|s| s.to_string()).unwrap_or_else(|| "…".into());
+                        ui.label(RichText::new(st).color(status_color(f.status)).strong().monospace());
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let l = f.resp_len.map(|n| format!("{n}")).unwrap_or_else(|| "-".into());
+                        ui.label(RichText::new(l).monospace().color(TEXT_MUTED));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        ui.label(RichText::new(&f.mime_kind).small().color(TEXT_MUTED));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let ms = f.duration_ms.map(|d| format!("{d:.0}ms")).unwrap_or_else(|| "-".into());
+                        ui.label(RichText::new(ms).small().monospace().color(TEXT_MUTED));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let mut info = f.title.clone().unwrap_or_default();
+                        if !f.tags.is_empty() {
+                            info = format!("[{}] {info}", f.tags.join(","));
+                        }
+                        ui.label(RichText::new(info).small().color(TEXT_MUTED));
+                    });
+                });
+            });
+
+        if let Some(id) = click_select {
+            app.proxy_state.select_flow(&app.engine, id);
+        }
+        if let Some(id) = to_repeater {
+            app.send_flow_to_repeater(id);
+        }
+        if let Some(id) = to_intruder {
+            app.send_flow_to_intruder(id);
+        }
+        if let Some(host) = add_scope_host {
+            let mut sc = app.engine.settings().scope;
+            if !sc.include.contains(&host) {
+                sc.include.push(host);
+                let _ = app.engine.set_scope(sc);
+            }
+        }
+        if let Some(b) = filter_browser {
+            app.filter_history_by_browser(&b);
+        }
+        if let Some(id) = delete_id {
+            let _ = app.engine.delete_flows(&[id]);
+            app.proxy_state.refresh_flows(&app.engine);
+        }
+        if let Some((id, col)) = set_color {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                let _ = app.engine.annotate_flow(id, fl.tags, fl.notes, col);
+                app.proxy_state.refresh_flows(&app.engine);
+            }
+        }
+    });
+}
+
+fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
+    let Some(flow) = app.proxy_state.selected_flow.clone() else { return };
+    let mut act = None;
+
+    ui.horizontal(|ui| {
+        ui.strong(format!("#{} {} {}", flow.id, flow.request.method, flow.request.url()));
+        if let Some(b) = &flow.browser {
+            pill(ui, &format!("Browser {b}"), ACCENT_CYAN);
+        }
+        ui.separator();
+        ui.selectable_value(&mut app.proxy_state.detail_pane, DetailPane::Split, "Request / Response");
+        if flow.is_websocket {
+            ui.selectable_value(
+                &mut app.proxy_state.detail_pane,
+                DetailPane::WebSockets,
+                format!("WebSocket Frames ({})", app.proxy_state.selected_ws.len()),
+            );
+        }
+        ui.selectable_value(&mut app.proxy_state.detail_pane, DetailPane::Notes, "Notes & Tags");
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("✕ Close").clicked() {
+                app.proxy_state.selected_flow = None;
+                app.proxy_state.selected_flow_id = None;
+            }
+            if ui.small_button("Copy cURL").clicked() {
+                ui.output_mut(|o| o.copied_text = to_curl(&flow.request));
+            }
+            if ui.small_button("-> Intruder").clicked() {
+                app.send_flow_to_intruder(flow.id);
+            }
+            if ui.small_button(RichText::new("-> Repeater").color(ACCENT)).clicked() {
+                app.send_flow_to_repeater(flow.id);
+            }
+        });
+    });
+    ui.separator();
+
+    match app.proxy_state.detail_pane {
+        DetailPane::Split => {
+            ui.columns(2, |cols| {
+                if let Some(a) = render_request_viewer(&mut cols[0], "hist", &flow.request, &mut app.proxy_state.req_view) {
+                    act = Some(a);
+                }
+                if let Some(a) = render_response_viewer(
+                    &mut cols[1],
+                    "hist",
+                    flow.response.as_ref(),
+                    &mut app.proxy_state.resp_view,
+                ) {
+                    act = Some(a);
+                }
+            });
+        }
+        DetailPane::WebSockets => {
+            ScrollArea::vertical().show(ui, |ui| {
+                for m in &app.proxy_state.selected_ws {
+                    let dir = if m.from_client { "▲ Client -> Server" } else { "▼ Server -> Client" };
+                    let col = if m.from_client { ACCENT } else { GREEN };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(dir).color(col).strong());
+                        ui.label(RichText::new(format!("({} B)", m.content.len())).small().color(TEXT_MUTED));
+                    });
+                    let txt = String::from_utf8_lossy(&m.content);
+                    ui.label(RichText::new(txt.chars().take(1000).collect::<String>()).monospace());
+                    ui.separator();
+                }
+            });
+        }
+        DetailPane::Notes => {
+            ui.horizontal(|ui| {
+                ui.label("Tags (comma-separated):");
+                ui.text_edit_singleline(&mut app.proxy_state.tags_buf);
+                if ui.button("Save Annotations").clicked() {
+                    let tags: Vec<String> = app
+                        .proxy_state
+                        .tags_buf
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let _ = app
+                        .engine
+                        .annotate_flow(flow.id, tags, app.proxy_state.notes_buf.clone(), flow.highlight.clone());
+                    app.proxy_state.reload_selected_flow(&app.engine, flow.id);
+                }
+            });
+            ui.add(
+                TextEdit::multiline(&mut app.proxy_state.notes_buf)
+                    .hint_text("Write bug bounty notes, auth observations, or parameter behavior here...")
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(8),
+            );
+        }
+    }
+
+    app.handle_inspector_action(act);
+}
+
+fn show_sitemap(app: &mut VexorApp, ctx: &Context) {
+    egui::SidePanel::left("sitemap_tree_panel")
+        .resizable(true)
+        .default_width(360.0)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Hosts & Endpoints");
+                if ui.small_button("Refresh").clicked() {
+                    app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
+                }
+            });
+            ui.separator();
+            ScrollArea::vertical().show(ui, |ui| {
+                let roots = app.proxy_state.sitemap_roots.clone();
+                for root in &roots {
+                    render_sitemap_node(ui, root, &mut app.proxy_state.sitemap_selected_flows);
+                }
+            });
+        });
+
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.strong(format!("Selected Endpoint Flows ({})", app.proxy_state.sitemap_selected_flows.len()));
+        ui.separator();
+        let mut jump = None;
+        ScrollArea::vertical().show(ui, |ui| {
+            for fid in &app.proxy_state.sitemap_selected_flows {
+                if let Ok(Some(f)) = app.engine.get_flow(*fid) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("#{}", f.id)).monospace().color(TEXT_MUTED));
+                        ui.label(RichText::new(&f.request.method).color(method_color(&f.request.method)).strong().monospace());
+                        if let Some(r) = &f.response {
+                            pill(ui, &r.status.to_string(), status_color(Some(r.status)));
+                        }
+                        ui.label(RichText::new(f.request.url()).monospace());
+                        if ui.small_button("Inspect in History").clicked() {
+                            jump = Some(f.id);
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(id) = jump {
+            app.jump_to_flow(id);
+        }
+    });
+}
+
+fn render_sitemap_node(ui: &mut Ui, node: &SiteMapNode, selected: &mut Vec<FlowId>) {
+    let methods: Vec<&str> = node.methods.iter().map(|s| s.as_str()).collect();
+    let badge = if methods.is_empty() {
+        format!("{} ({})", node.name, node.count)
+    } else {
+        format!("{} [{}] ({})", node.name, methods.join(","), node.count)
+    };
+    if node.children.is_empty() {
+        if ui.selectable_label(!node.flow_ids.is_empty() && *selected == node.flow_ids, badge).clicked() {
+            *selected = node.flow_ids.clone();
+        }
+    } else {
+        let header = egui::CollapsingHeader::new(badge).default_open(node.path == "/");
+        let resp = header.show(ui, |ui| {
+            for child in node.children.values() {
+                render_sitemap_node(ui, child, selected);
+            }
+        });
+        if resp.header_response.clicked() && !node.flow_ids.is_empty() {
+            *selected = node.flow_ids.clone();
+        }
+    }
+}
+
+fn show_match_replace(app: &mut VexorApp, ctx: &Context) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.heading("Wire-Level Match & Replace Rules");
+        ui.label(RichText::new("Applied automatically by mitmproxy to live proxy traffic.").color(TEXT_MUTED));
+        ui.separator();
+
+        // Preset buttons
+        ui.horizontal(|ui| {
+            ui.label("Presets:");
+            if ui.small_button("+ Strip CSP").clicked() {
+                app.proxy_state.mr_rules.push(MatchReplaceRule {
+                    enabled: true,
+                    target: "resp_header".into(),
+                    pattern: "^(?i)content-security-policy:.*$".into(),
+                    replace: String::new(),
+                    regex: true,
+                    comment: "Remove Content-Security-Policy response header".into(),
+                });
+                let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            }
+            if ui.small_button("+ X-Forwarded-For: 127.0.0.1").clicked() {
+                app.proxy_state.mr_rules.push(MatchReplaceRule {
+                    enabled: true,
+                    target: "req_header".into(),
+                    pattern: String::new(),
+                    replace: "X-Forwarded-For: 127.0.0.1".into(),
+                    regex: false,
+                    comment: "Append X-Forwarded-For header".into(),
+                });
+                let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            }
+        });
+        ui.separator();
+
+        // Add rule form
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("mr_target_combo")
+                .selected_text(&app.proxy_state.new_mr.target)
+                .show_ui(ui, |ui| {
+                    for t in ["req_header", "req_body", "req_first_line", "resp_header", "resp_body"] {
+                        ui.selectable_value(&mut app.proxy_state.new_mr.target, t.to_string(), t);
+                    }
+                });
+            ui.add(TextEdit::singleline(&mut app.proxy_state.new_mr.pattern).hint_text("Match pattern (empty = append header)").desired_width(220.0));
+            ui.add(TextEdit::singleline(&mut app.proxy_state.new_mr.replace).hint_text("Replacement").desired_width(220.0));
+            ui.checkbox(&mut app.proxy_state.new_mr.regex, "Regex");
+            ui.add(TextEdit::singleline(&mut app.proxy_state.new_mr.comment).hint_text("Comment").desired_width(160.0));
+            if ui.button("+ Add Rule").clicked() {
+                app.proxy_state.mr_rules.push(app.proxy_state.new_mr.clone());
+                app.proxy_state.new_mr.pattern.clear();
+                app.proxy_state.new_mr.replace.clear();
+                app.proxy_state.new_mr.comment.clear();
+                let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            }
+        });
+        ui.separator();
+
+        let mut changed = false;
+        let mut remove_idx = None;
+        ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("mr_rules_grid").striped(true).num_columns(6).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.strong("On");
+                ui.strong("Target");
+                ui.strong("Match");
+                ui.strong("Replace");
+                ui.strong("Comment");
+                ui.strong("");
+                ui.end_row();
+                for (i, r) in app.proxy_state.mr_rules.iter_mut().enumerate() {
+                    if ui.checkbox(&mut r.enabled, "").changed() {
+                        changed = true;
+                    }
+                    ui.label(RichText::new(&r.target).monospace());
+                    ui.label(RichText::new(if r.pattern.is_empty() { "(append)" } else { &r.pattern }).monospace());
+                    ui.label(RichText::new(&r.replace).monospace());
+                    ui.label(RichText::new(&r.comment).color(TEXT_MUTED));
+                    if ui.small_button(RichText::new("✕").color(RED)).clicked() {
+                        remove_idx = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+
+        if let Some(i) = remove_idx {
+            app.proxy_state.mr_rules.remove(i);
+            changed = true;
+        }
+        if changed {
+            let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+        }
+    });
+}
+
+#[allow(dead_code)]
+const _: Color32 = Color32::WHITE;

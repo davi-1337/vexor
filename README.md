@@ -18,7 +18,7 @@
 - **VQL (Vexor Query Language)**: Slice HTTP history with host/method/status/source/browser-aware filters (`host:api method:POST source:logger browser:b1 -ext:png`).
 - **Burp-Class Tooling**:
   - **Proxy**: Filterable, paginated virtualized HTTP history, Intercept Queue, hierarchical Site Map, and Match & Replace rules.
-  - **Repeater & Logger**: Multi-tab byte-exact raw HTTP/1.x replay with Raw, Escaped and Hex byte views, independent CRLF/Content-Length controls, and Safe/Exact Wire modes for request-smuggling and malformed-request testing. Optional experimental HTTP/2 (ALPN h2 / h2c prior knowledge) is off by default. AI probes can be sent through the Logger without creating tabs; persistent Repeater tabs are reserved for important workflows.
+  - **Repeater & Logger**: Multi-tab byte-exact raw HTTP/1.x replay with Raw, Escaped and Hex byte views, independent CRLF/Content-Length controls, and Safe/Exact Wire modes for request-smuggling and malformed-request testing. Tabs are organized in a searchable, vertically scrollable collection sidebar; closing a tab keeps it saved in its collection. Optional experimental HTTP/2 (ALPN h2 / h2c prior knowledge) is off by default. AI probes can be sent through the Logger without creating tabs; persistent Repeater tabs are reserved for important workflows.
   - **Intruder**: `Sniper`, `BatteringRam`, `Pitchfork`, and `ClusterBomb` attacks using `§payload§` markers, concurrency controls, and response grep matching.
   - **Decoder & Comparer**: Smart multi-layer decoder (JWT, URL, Base64, Hex, HTML, Unicode, MD5/SHA hashes) and line-level response diffing.
   - **Themes**: Light theme by default, dark theme, and a persisted custom palette editor.

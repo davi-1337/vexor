@@ -45,12 +45,13 @@ pub struct RepeaterTabState {
     request_view: RequestByteView,
     resp_view: BodyView,
     sni_buf: String,
+    tab_filter: String,
 }
 
 impl RepeaterTabState {
     pub fn new(engine: &VexorEngine) -> Self {
         let tabs = engine.repeater_tabs();
-        let selected_tab = tabs.first().map(|t| t.id.clone());
+        let selected_tab = tabs.iter().find(|tab| tab.open).map(|t| t.id.clone());
         Self {
             tabs,
             selected_tab,
@@ -59,19 +60,35 @@ impl RepeaterTabState {
             request_view: RequestByteView::Raw,
             resp_view: BodyView::Pretty,
             sni_buf: String::new(),
+            tab_filter: String::new(),
         }
     }
 
     pub fn sync_from_engine(&mut self, engine: &VexorEngine) {
         self.tabs = engine.repeater_tabs();
-        if let Some(sel) = &self.selected_tab {
-            if !self.tabs.iter().any(|t| &t.id == sel) {
-                self.selected_tab = self.tabs.first().map(|t| t.id.clone());
-            }
+        let selected_open = self
+            .selected_tab
+            .as_deref()
+            .and_then(|id| self.tabs.iter().find(|tab| tab.id == id))
+            .is_some_and(|tab| tab.open);
+        if !selected_open {
+            self.selected_tab = self.tabs.iter().find(|tab| tab.open).map(|tab| tab.id.clone());
+        }
+        if let Some(id) = self.selected_tab.clone() {
+            self.refresh_sni(&id);
         } else {
-            self.selected_tab = self.tabs.first().map(|t| t.id.clone());
+            self.sni_buf.clear();
         }
         self.sending = false;
+    }
+
+    fn refresh_sni(&mut self, id: &str) {
+        self.sni_buf = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.options.sni.clone())
+            .unwrap_or_default();
     }
 
     pub fn active_collection(&self) -> String {
@@ -86,10 +103,10 @@ impl RepeaterTabState {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
             return;
         };
-        self.sni_buf = tab.options.sni.clone().unwrap_or_default();
         self.selected_tab = Some(tab.id.clone());
         self.history_cursor = None;
         self.request_view = RequestByteView::Raw;
+        self.refresh_sni(id);
     }
 }
 
@@ -106,111 +123,218 @@ fn select_repeater_tab(app: &mut VexorApp, id: String) {
     app.repeater_state.select(&id);
 }
 
-pub fn show(app: &mut VexorApp, ctx: &Context) {
-    // Sub-header with scrollable, grouped Repeater tabs
-    egui::TopBottomPanel::top("repeater_tabs_bar")
-        .frame(egui::Frame::none().fill(ctx.style().visuals.window_fill).inner_margin(egui::Margin::symmetric(12.0, 5.0)))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let collection = app.repeater_state.active_collection();
-                if ui
-                    .button("+ New Tab")
-                    .on_hover_text(format!("Create a tab in collection \"{collection}\""))
-                    .clicked()
-                {
-                    let tab = app.engine.repeater_new_tab_in_collection(None, collection);
-                    app.repeater_state.sync_from_engine(&app.engine);
-                    select_repeater_tab(app, tab.id);
-                }
-                ui.separator();
+fn hide_repeater_tab(app: &mut VexorApp, id: String) {
+    if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
+        tab.open = false;
+        let _ = app.engine.repeater_update_tab(tab);
+        app.repeater_state.sync_from_engine(&app.engine);
+    }
+}
 
-                let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-                for tab in &app.repeater_state.tabs {
-                    groups
-                        .entry(normalize_collection(&tab.collection))
-                        .or_default()
-                        .push((tab.id.clone(), tab.name.clone()));
-                }
-                let collections: Vec<String> = groups.keys().cloned().collect();
-                let tab_count = app.repeater_state.tabs.len();
-                let selected = app.repeater_state.selected_tab.clone();
-                let mut select_id = None;
-                let mut close_id = None;
-                let mut move_tab = None;
+fn reopen_repeater_tab(app: &mut VexorApp, id: String) {
+    if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
+        tab.open = true;
+        let _ = app.engine.repeater_update_tab(tab);
+        app.repeater_state.sync_from_engine(&app.engine);
+        app.repeater_state.select(&id);
+    }
+}
 
-                ScrollArea::horizontal()
-                    .id_salt("repeater_tabs_hscroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (group_idx, (collection, tabs)) in groups.iter().enumerate() {
-                                if group_idx > 0 {
-                                    ui.separator();
+fn show_repeater_sidebar(app: &mut VexorApp, ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("COLLECTIONS").small().strong().color(TEXT_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let open = app.repeater_state.tabs.iter().filter(|tab| tab.open).count();
+            ui.label(
+                RichText::new(format!("{open}/{} open", app.repeater_state.tabs.len()))
+                    .small()
+                    .monospace()
+                    .color(TEXT_MUTED),
+            );
+        });
+    });
+    ui.add_space(4.0);
+
+    let collection = app.repeater_state.active_collection();
+    if ui
+        .button("+ New Tab")
+        .on_hover_text(format!("Create an open tab in \"{collection}\""))
+        .clicked()
+    {
+        let tab = app.engine.repeater_new_tab_in_collection(None, collection);
+        app.repeater_state.sync_from_engine(&app.engine);
+        select_repeater_tab(app, tab.id);
+    }
+
+    ui.horizontal(|ui| {
+        let clear_width = if app.repeater_state.tab_filter.is_empty() { 0.0 } else { 24.0 };
+        let width = (ui.available_width() - clear_width).max(80.0);
+        ui.add_sized(
+            [width, 22.0],
+            TextEdit::singleline(&mut app.repeater_state.tab_filter).hint_text("Filter tabs..."),
+        );
+        if !app.repeater_state.tab_filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
+            app.repeater_state.tab_filter.clear();
+        }
+    });
+    ui.add_space(2.0);
+    ui.separator();
+
+    let filter = app.repeater_state.tab_filter.trim().to_lowercase();
+    let mut groups: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    for tab in &app.repeater_state.tabs {
+        let collection = normalize_collection(&tab.collection);
+        if !filter.is_empty()
+            && !tab.name.to_lowercase().contains(&filter)
+            && !collection.to_lowercase().contains(&filter)
+        {
+            continue;
+        }
+        groups
+            .entry(collection)
+            .or_default()
+            .push((tab.id.clone(), tab.name.clone(), tab.open));
+    }
+    let mut collection_names: Vec<String> = app
+        .repeater_state
+        .tabs
+        .iter()
+        .map(|tab| normalize_collection(&tab.collection))
+        .collect();
+    collection_names.sort();
+    collection_names.dedup();
+    let selected = app.repeater_state.selected_tab.clone();
+    let mut select_id = None;
+    let mut close_id = None;
+    let mut open_id = None;
+    let mut move_tab = None;
+
+    ScrollArea::vertical()
+        .id_salt("repeater_collection_scroll")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if groups.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("No tabs match this filter.").small().color(TEXT_MUTED));
+            }
+            for (collection, tabs) in &groups {
+                let open_count = tabs.iter().filter(|(_, _, open)| *open).count();
+                ui.add_space(7.0);
+                ui.label(
+                    RichText::new(format!("{collection}   {open_count}/{}", tabs.len()))
+                        .small()
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                for (id, name, open) in tabs {
+                    let is_selected = selected.as_deref() == Some(id.as_str());
+                    ui.horizontal(|ui| {
+                        let color = if !open {
+                            TEXT_MUTED
+                        } else if is_selected {
+                            crate::theme::accent(ui)
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let label = format!("{} {name}", if *open { "●" } else { "○" });
+                        let row_width = (ui.available_width() - if *open { 24.0 } else { 0.0 }).max(60.0);
+                        let response = ui
+                            .add_sized(
+                                [row_width, 21.0],
+                                egui::Button::new(RichText::new(label).small().color(color))
+                                    .frame(false)
+                                    .selected(is_selected)
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!(
+                                "{name}\n{collection}\n{}",
+                                if *open {
+                                    "Click to select"
+                                } else {
+                                    "Closed and saved — click to reopen"
                                 }
-                                ui.label(
-                                    RichText::new(collection)
-                                        .small()
-                                        .strong()
-                                        .color(TEXT_MUTED),
-                                );
-                                for (id, name) in tabs {
-                                    let is_selected = selected.as_deref() == Some(id.as_str());
-                                    ui.horizontal(|ui| {
-                                        let response = ui.selectable_label(is_selected, name);
-                                        if response.clicked() {
-                                            select_id = Some(id.clone());
-                                        }
-                                        if response.middle_clicked() && tab_count > 1 {
-                                            close_id = Some(id.clone());
-                                        }
-                                        response.context_menu(|ui| {
-                                            if ui
-                                                .add_enabled(tab_count > 1, egui::Button::new("Close tab"))
-                                                .clicked()
-                                            {
-                                                close_id = Some(id.clone());
-                                                ui.close_menu();
-                                            }
-                                            ui.menu_button("Move to collection", |ui| {
-                                                for target in &collections {
-                                                    if ui.button(target).clicked() {
-                                                        move_tab = Some((id.clone(), target.clone()));
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            });
-                                        });
-                                        if tab_count > 1 && ui.small_button("×").clicked() {
-                                            close_id = Some(id.clone());
-                                        }
-                                    });
-                                }
+                            ));
+                        if response.clicked() {
+                            if *open {
+                                select_id = Some(id.clone());
+                            } else {
+                                open_id = Some(id.clone());
                             }
+                        }
+                        response.context_menu(|ui| {
+                            if *open {
+                                if ui.button("Close tab (keeps it in collection)").clicked() {
+                                    close_id = Some(id.clone());
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("Open tab").clicked() {
+                                open_id = Some(id.clone());
+                                ui.close_menu();
+                            }
+                            ui.menu_button("Move to collection", |ui| {
+                                for target in &collection_names {
+                                    if ui.button(target).clicked() {
+                                        move_tab = Some((id.clone(), target.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                         });
+                        if *open
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Close tab; it stays saved in this collection")
+                                .clicked()
+                        {
+                            close_id = Some(id.clone());
+                        }
                     });
-
-                if let Some(id) = select_id {
-                    select_repeater_tab(app, id);
                 }
-                if let Some(cid) = close_id {
-                    app.engine.repeater_close_tab(&cid);
-                    app.repeater_state.sync_from_engine(&app.engine);
-                    if let Some(id) = app.repeater_state.selected_tab.clone() {
-                        select_repeater_tab(app, id);
-                    }
-                }
-                if let Some((id, collection)) = move_tab {
-                    if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
-                        tab.collection = collection;
-                        let _ = app.engine.repeater_update_tab(tab);
-                        app.repeater_state.sync_from_engine(&app.engine);
-                    }
-                }
-            });
+            }
         });
 
+    if let Some(id) = select_id {
+        select_repeater_tab(app, id);
+    }
+    if let Some(id) = open_id {
+        reopen_repeater_tab(app, id);
+    }
+    if let Some(id) = close_id {
+        hide_repeater_tab(app, id);
+    }
+    if let Some((id, collection)) = move_tab {
+        if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
+            tab.collection = collection;
+            let _ = app.engine.repeater_update_tab(tab);
+            app.repeater_state.sync_from_engine(&app.engine);
+        }
+    }
+}
+
+pub fn show(app: &mut VexorApp, ctx: &Context) {
+    egui::SidePanel::left("repeater_sidebar")
+        .resizable(true)
+        .default_width(240.0)
+        .width_range(190.0..=380.0)
+        .frame(
+            egui::Frame::none()
+                .fill(ctx.style().visuals.window_fill)
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+        )
+        .show(ctx, |ui| show_repeater_sidebar(app, ui));
+
     egui::CentralPanel::default().show(ctx, |ui| {
-        let Some(sel_id) = app.repeater_state.selected_tab.clone() else { return };
+        let Some(sel_id) = app.repeater_state.selected_tab.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("All Repeater tabs are closed.\nOpen one from a collection in the sidebar.")
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        };
         let Some(tab_idx) = app.repeater_state.tabs.iter().position(|t| t.id == sel_id) else { return };
         let mut collection_names: Vec<String> = app
             .repeater_state

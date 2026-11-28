@@ -818,6 +818,7 @@ impl VexorEngine {
             tab.name = name;
         }
         tab.collection = collection;
+        tab.open = true;
         tab.history.reserve(8);
         st.tabs.push(tab.clone());
         drop(st);
@@ -836,6 +837,7 @@ impl VexorEngine {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             collection: crate::repeater::DEFAULT_COLLECTION.to_string(),
+            open: true,
             target,
             request_raw: raw_request,
             options: options.unwrap_or_default(),

@@ -11,6 +11,10 @@ fn default_collection() -> String {
     DEFAULT_COLLECTION.to_string()
 }
 
+fn default_open() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepeaterEntry {
     pub id: String,
@@ -32,6 +36,9 @@ pub struct RepeaterTab {
     pub name: String,
     #[serde(default = "default_collection")]
     pub collection: String,
+    /// Closed tabs stay in their collection; closing only removes them from the workspace.
+    #[serde(default = "default_open")]
+    pub open: bool,
     pub target: Target,
     pub request_raw: String,
     pub options: SendOptions,
@@ -44,6 +51,7 @@ impl RepeaterTab {
             id: uuid::Uuid::new_v4().to_string(),
             name: format!("Tab {idx}"),
             collection: default_collection(),
+            open: true,
             target: Target::new("example.com", 443, true),
             request_raw: "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Vexor/0.1\r\nAccept: */*\r\n\r\n".into(),
             options: SendOptions::default(),
@@ -58,6 +66,7 @@ impl RepeaterTab {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             collection: default_collection(),
+            open: true,
             target: Target::from_request(req),
             request_raw: String::from_utf8_lossy(&req.to_raw()).to_string(),
             options: SendOptions::default(),
@@ -140,5 +149,22 @@ pub fn make_entry(
             ttfb_ms: None,
             error: Some(e.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_tab_defaults_to_open_in_default_collection() {
+        let tab = RepeaterTab::blank(1);
+        let mut value = serde_json::to_value(tab).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("open");
+        object.remove("collection");
+        let decoded: RepeaterTab = serde_json::from_value(value).unwrap();
+        assert!(decoded.open);
+        assert_eq!(decoded.collection, DEFAULT_COLLECTION);
     }
 }

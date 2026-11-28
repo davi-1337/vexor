@@ -397,6 +397,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
                         id: uuid::Uuid::new_v4().to_string(),
                         name: format!("{} {}", item.request.method, item.request.path_only()),
                         collection: vexor_core::repeater::DEFAULT_COLLECTION.to_string(),
+                        open: true,
                         target: Target::from_request(&item.request),
                         request_raw: String::from_utf8_lossy(&item.request.to_raw()).to_string(),
                         options: Default::default(),

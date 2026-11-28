@@ -497,7 +497,7 @@ Toggling off does not drain the queue. `resolve_all` is REST/CLI-only (no MCP to
 
 | Method | Path | Purpose | Body highlights / response |
 |---|---|---|---|
-| GET | `/api/v1/repeater` | List persistent tabs | `{tabs:[{id,name,target,request_raw,options,history:[entry]}]}` |
+| GET | `/api/v1/repeater` | List persistent tabs | `{tabs:[{id,name,collection,open,target,request_raw,options,history:[entry]}]}` |
 | POST | `/api/v1/repeater/tabs` | Create tab | `{name?,from_flow?,target?,raw_request?,options?}`; returns `{tab}` |
 | DELETE | `/api/v1/repeater/tabs/{id}` | Delete tab | `{ok:true}`; Repeater state keeps at least one tab |
 | POST | `/api/v1/repeater/send` | Send via a tab | `{tab_id?,target,raw_request,options?}`; returns `{entry,resp_raw}`; source=repeater |

@@ -3,10 +3,11 @@
 //! input, traffic inspection, and JS/DOM tooling.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, Context, Key, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit};
 use vexor_core::browser::{BrowserInfo, DetectedBrowser, LaunchBrowserOptions, MouseKind};
+use vexor_core::model::FlowSummary;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
@@ -37,9 +38,13 @@ pub struct BrowsersTabState {
     // Viewport pointer / click-streak state
     pressed_mask: i32,
     last_device_pos: Option<(f32, f32)>,
+    last_move_sent: Option<Instant>,
     last_click_at: Option<Instant>,
     last_click_pos: Option<(f32, f32)>,
     click_streak: i32,
+    // Cached per-browser drawer flows (avoid querying VQL on every UI frame!)
+    drawer_flows: Vec<FlowSummary>,
+    drawer_browser_id: Option<String>,
 }
 
 impl BrowsersTabState {
@@ -68,9 +73,25 @@ impl BrowsersTabState {
             refresh_profiles: false,
             pressed_mask: 0,
             last_device_pos: None,
+            last_move_sent: None,
             last_click_at: None,
             last_click_pos: None,
             click_streak: 0,
+            drawer_flows: Vec::new(),
+            drawer_browser_id: None,
+        }
+    }
+
+    pub fn refresh_drawer_flows(&mut self, engine: &VexorEngine) {
+        if let Some(bid) = &self.selected {
+            self.drawer_flows = engine
+                .query_flows(&format!("browser:{bid}"), 30, 0, false)
+                .map(|(v, _)| v)
+                .unwrap_or_default();
+            self.drawer_browser_id = Some(bid.clone());
+        } else {
+            self.drawer_flows.clear();
+            self.drawer_browser_id = None;
         }
     }
 
@@ -593,9 +614,15 @@ fn handle_human_canvas_input(
         if let Some(pos) = pointer_pos {
             let (x, y) = to_device(pos);
 
-            // Track live pointer movement (including drag-to-select with buttons bitmask!)
-            if state.last_device_pos != Some((x, y)) {
+            // Track live pointer movement (throttle idle hover to ~60Hz so CDP queue never backs up)
+            let can_send_move = state.pressed_mask != 0
+                || state
+                    .last_move_sent
+                    .map(|t| t.elapsed() >= Duration::from_millis(16))
+                    .unwrap_or(true);
+            if state.last_device_pos != Some((x, y)) && can_send_move {
                 state.last_device_pos = Some((x, y));
+                state.last_move_sent = Some(Instant::now());
                 let active_btn = if (state.pressed_mask & 1) != 0 {
                     "left"
                 } else if (state.pressed_mask & 2) != 0 {
@@ -802,8 +829,11 @@ fn map_egui_key(k: Key) -> Option<&'static str> {
 }
 
 fn show_browser_drawer(app: &mut VexorApp, ui: &mut egui::Ui, browser: &BrowserInfo) {
+    if app.browsers_state.drawer_browser_id.as_deref() != Some(browser.id.as_str()) {
+        app.browsers_state.refresh_drawer_flows(&app.engine);
+    }
     ui.columns(2, |cols| {
-        // Left: Live traffic attributed to this specific browser
+        // Left: Live traffic attributed to this specific browser (cached, zero per-frame VQL scan)
         cols[0].horizontal(|ui| {
             ui.strong(format!("Live Proxy Flows from [{}]", browser.id));
             if ui.small_button("Open Full Filter in History").clicked() {
@@ -811,14 +841,9 @@ fn show_browser_drawer(app: &mut VexorApp, ui: &mut egui::Ui, browser: &BrowserI
             }
         });
         cols[0].separator();
-        let flows = app
-            .engine
-            .query_flows(&format!("browser:{}", browser.id), 30, 0, false)
-            .map(|(v, _)| v)
-            .unwrap_or_default();
         let mut jump = None;
         ScrollArea::vertical().id_salt("b_drawer_flows").show(&mut cols[0], |ui| {
-            for f in flows {
+            for f in &app.browsers_state.drawer_flows {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("#{}", f.id)).small().monospace().color(TEXT_MUTED));
                     ui.label(RichText::new(&f.method).small().monospace().color(method_color(&f.method)).strong());

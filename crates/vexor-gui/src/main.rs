@@ -58,7 +58,7 @@ fn main() -> Result<()> {
         "Vexor",
         native_options,
         Box::new(move |cc| {
-            let app = app::VexorApp::new(engine, rt, startup_err);
+            let app = app::VexorApp::new(engine, rt, startup_err, cc.egui_ctx.clone());
             theme::apply_theme(&cc.egui_ctx, &app.theme_settings);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(app))

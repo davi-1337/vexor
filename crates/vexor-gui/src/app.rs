@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{ColorImage, Context, RichText, TextureHandle, TextureOptions};
+use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
-use vexor_core::events::{Event, Frame, ProxyStatus};
+use vexor_core::events::{Event, ProxyStatus};
 use vexor_core::model::FlowId;
 use vexor_core::VexorEngine;
 
@@ -39,6 +41,12 @@ pub struct LiveTexture {
     pub device_height: f32,
 }
 
+struct DecodedFrame {
+    image: ColorImage,
+    device_width: f32,
+    device_height: f32,
+}
+
 pub struct VexorApp {
     pub engine: Arc<VexorEngine>,
     pub rt: Arc<Runtime>,
@@ -57,14 +65,63 @@ pub struct VexorApp {
     theme_editor_open: bool,
     pub focus_filter: bool,
     pub browser_textures: HashMap<String, LiveTexture>,
+    decoded_frames: Arc<Mutex<HashMap<String, DecodedFrame>>>,
     events_rx: broadcast::Receiver<Event>,
-    frames_rx: broadcast::Receiver<Frame>,
+    flows_dirty: bool,
+    last_flow_refresh: Instant,
 }
 
 impl VexorApp {
-    pub fn new(engine: Arc<VexorEngine>, rt: Arc<Runtime>, startup_err: Option<String>) -> Self {
+    pub fn new(engine: Arc<VexorEngine>, rt: Arc<Runtime>, startup_err: Option<String>, egui_ctx: Context) -> Self {
         let events_rx = engine.subscribe_events();
-        let frames_rx = engine.subscribe_frames();
+        let mut frames_rx = engine.subscribe_frames();
+        let decoded_frames: Arc<Mutex<HashMap<String, DecodedFrame>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        // Dedicated off-thread JPEG decoder that wakes egui immediately on every frame!
+        {
+            let slots = decoded_frames.clone();
+            let ctx_wake = egui_ctx.clone();
+            rt.spawn(async move {
+                loop {
+                    let first = match frames_rx.recv().await {
+                        Ok(f) => f,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    // Drain any queued frames so we only decode the freshest frame per browser.
+                    let mut latest = HashMap::new();
+                    latest.insert(first.browser.clone(), first);
+                    while let Ok(f) = frames_rx.try_recv() {
+                        latest.insert(f.browser.clone(), f);
+                    }
+                    for (bid, frame) in latest {
+                        let jpeg = frame.jpeg;
+                        let dw = frame.device_width;
+                        let dh = frame.device_height;
+                        if let Ok(Some(color_img)) = tokio::task::spawn_blocking(move || {
+                            image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok().map(|img| {
+                                let rgba = img.to_rgba8();
+                                let size = [rgba.width() as usize, rgba.height() as usize];
+                                ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice())
+                            })
+                        })
+                        .await
+                        {
+                            slots.lock().insert(
+                                bid,
+                                DecodedFrame {
+                                    image: color_img,
+                                    device_width: dw,
+                                    device_height: dh,
+                                },
+                            );
+                            ctx_wake.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+
         let proxy_status = engine.proxy_status();
         let mut proxy_state = ProxyTabState::new(&engine);
         proxy_state.refresh_flows(&engine);
@@ -93,8 +150,10 @@ impl VexorApp {
             theme_editor_open: false,
             focus_filter: false,
             browser_textures: HashMap::new(),
+            decoded_frames,
             events_rx,
-            frames_rx,
+            flows_dirty: false,
+            last_flow_refresh: Instant::now(),
         }
     }
 
@@ -285,45 +344,48 @@ impl VexorApp {
         }
 
         if dirty_flows {
+            self.flows_dirty = true;
+        }
+
+        if self.flows_dirty && self.last_flow_refresh.elapsed() >= Duration::from_millis(120) {
+            self.flows_dirty = false;
+            self.last_flow_refresh = Instant::now();
             self.proxy_state.refresh_flows(&self.engine);
             if let Some(id) = self.proxy_state.selected_flow_id {
                 self.proxy_state.reload_selected_flow(&self.engine, id);
             }
-        }
-
-        // Decode only the latest frame per browser in this tick so UI stays 60fps.
-        let mut latest_frames: HashMap<String, Frame> = HashMap::new();
-        while let Ok(frame) = self.frames_rx.try_recv() {
-            latest_frames.insert(frame.browser.clone(), frame);
-        }
-        for (bid, frame) in latest_frames {
-            if let Ok(img) = image::load_from_memory_with_format(&frame.jpeg, image::ImageFormat::Jpeg) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_flat_samples().as_slice());
-                if let Some(tex) = self.browser_textures.get_mut(&bid) {
-                    tex.handle.set(color_img, TextureOptions::LINEAR);
-                    tex.device_width = frame.device_width;
-                    tex.device_height = frame.device_height;
-                } else {
-                    let handle = ctx.load_texture(format!("browser_{bid}"), color_img, TextureOptions::LINEAR);
-                    self.browser_textures.insert(
-                        bid,
-                        LiveTexture {
-                            handle,
-                            device_width: frame.device_width,
-                            device_height: frame.device_height,
-                        },
-                    );
-                }
-                repaint = true;
+            if self.tab == MainTab::Browsers && self.browsers_state.show_drawer {
+                self.browsers_state.refresh_drawer_flows(&self.engine);
             }
         }
 
-        if repaint || self.tab == MainTab::Browsers {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // Upload already-decoded frames straight to GPU texture (zero JPEG work on UI thread!).
+        let ready: Vec<(String, DecodedFrame)> = self.decoded_frames.lock().drain().collect();
+        for (bid, frame) in ready {
+            if let Some(tex) = self.browser_textures.get_mut(&bid) {
+                tex.handle.set(frame.image, TextureOptions::LINEAR);
+                tex.device_width = frame.device_width;
+                tex.device_height = frame.device_height;
+            } else {
+                let handle = ctx.load_texture(format!("browser_{bid}"), frame.image, TextureOptions::LINEAR);
+                self.browser_textures.insert(
+                    bid,
+                    LiveTexture {
+                        handle,
+                        device_width: frame.device_width,
+                        device_height: frame.device_height,
+                    },
+                );
+            }
+            repaint = true;
+        }
+
+        if repaint {
+            ctx.request_repaint();
+        } else if self.flows_dirty {
+            ctx.request_repaint_after(Duration::from_millis(120));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 }

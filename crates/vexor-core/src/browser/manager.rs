@@ -589,7 +589,7 @@ impl BrowserManager {
             "Page.startScreencast",
             json!({
                 "format": "jpeg",
-                "quality": 78,
+                "quality": 65,
                 "maxWidth": width,
                 "maxHeight": height,
                 "everyNthFrame": 1,

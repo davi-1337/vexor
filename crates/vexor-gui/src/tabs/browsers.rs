@@ -28,6 +28,7 @@ pub struct BrowsersTabState {
     pub browser_profiles: Vec<String>,
     // Active browser controls
     pub address_bar: String,
+    pub focus_address_bar: bool,
     pub change_data_dir_buf: String,
     pub change_profile: Option<String>,
     pub js_expr: String,
@@ -64,6 +65,7 @@ impl BrowsersTabState {
             detected_browsers: engine.detected_browsers(),
             browser_profiles: engine.browser_profiles(),
             address_bar: String::new(),
+            focus_address_bar: false,
             change_data_dir_buf: String::new(),
             change_profile: None,
             js_expr: "document.title".into(),
@@ -446,6 +448,10 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     .desired_width((ui.available_width() - 210.0).max(100.0))
                     .font(egui::TextStyle::Monospace),
             );
+            if app.browsers_state.focus_address_bar {
+                url_edit.request_focus();
+                app.browsers_state.focus_address_bar = false;
+            }
             let nav_now = (url_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) || ui.button("Go").clicked();
             if nav_now {
                 let mut url = app.browsers_state.address_bar.trim().to_string();

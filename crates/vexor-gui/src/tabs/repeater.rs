@@ -1,18 +1,46 @@
 //! Repeater tab: multi-tab raw HTTP/1.x request editor and response viewer.
 
 use egui::{Context, RichText, ScrollArea, TextEdit};
+use vexor_core::codec::hexdump;
+use vexor_core::http_raw::prepare;
 use vexor_core::repeater::RepeaterTab;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, GREEN, RED, TEXT_MUTED};
-use crate::widgets::{http_code_editor, render_response_viewer, BodyView};
+use crate::theme::{pill, AMBER, GREEN, RED, TEXT_MUTED};
+use crate::widgets::{http_code_editor, readonly_code_view, render_response_viewer, BodyView};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RequestByteView {
+    Raw,
+    Escaped,
+    Hex,
+}
+
+fn escaped_wire(bytes: &[u8], max: usize) -> String {
+    let mut out = String::with_capacity(bytes.len().min(max) * 2);
+    for &byte in bytes.iter().take(max) {
+        match byte {
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n\n"),
+            b'\t' => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            0x20..=0x7e => out.push(byte as char),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    if bytes.len() > max {
+        out.push_str(&format!("\n... {} bytes omitted ...", bytes.len() - max));
+    }
+    out
+}
 
 pub struct RepeaterTabState {
     pub tabs: Vec<RepeaterTab>,
     pub selected_tab: Option<String>,
     pub history_cursor: Option<usize>,
     pub sending: bool,
+    request_view: RequestByteView,
     resp_view: BodyView,
     sni_buf: String,
 }
@@ -26,6 +54,7 @@ impl RepeaterTabState {
             selected_tab,
             history_cursor: None,
             sending: false,
+            request_view: RequestByteView::Raw,
             resp_view: BodyView::Pretty,
             sni_buf: String::new(),
         }
@@ -57,6 +86,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         if ui.selectable_label(is_sel, &t.name).clicked() {
                             app.repeater_state.selected_tab = Some(t.id.clone());
                             app.repeater_state.history_cursor = None;
+                            app.repeater_state.request_view = RequestByteView::Raw;
                             app.repeater_state.sni_buf = t.options.sni.clone().unwrap_or_default();
                         }
                         if app.repeater_state.tabs.len() > 1 && ui.small_button("×").clicked() {
@@ -87,13 +117,17 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         // Target + Send controls
         {
             let tab = &mut app.repeater_state.tabs[tab_idx];
-            ui.horizontal(|ui| {
-                let send_shortcut = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+            ui.horizontal_wrapped(|ui| {
+                let send_shortcut = !app.repeater_state.sending
+                    && ui.input(|i| {
+                        let primary = i.modifiers.command || i.modifiers.ctrl;
+                        primary && (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter))
+                    });
                 let send_btn = ui.add_enabled(
                     !app.repeater_state.sending,
                     egui::Button::new(RichText::new("▶ Send").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
                 );
-                if send_btn.clicked() || send_shortcut {
+                if send_btn.on_hover_text("Send request · Ctrl/Cmd+Space or Ctrl/Cmd+Enter").clicked() || send_shortcut {
                     trigger_send = true;
                 }
 
@@ -120,8 +154,39 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     }
                     save_tab = true;
                 }
-                if ui.checkbox(&mut tab.options.update_content_length, "Auto Content-Length").changed() {
+                ui.separator();
+                if ui
+                    .checkbox(&mut tab.options.normalize_line_endings, "Normalize CRLF")
+                    .on_hover_text("Rebuild request headers with CRLF line endings. Disable to preserve the bytes you typed.")
+                    .changed()
+                {
                     save_tab = true;
+                }
+                if ui
+                    .checkbox(&mut tab.options.update_content_length, "Recalculate Content-Length")
+                    .on_hover_text("Update Content-Length automatically. Disable to keep a wrong, duplicate, or missing length for wire-level testing.")
+                    .changed()
+                {
+                    save_tab = true;
+                }
+                if ui.small_button("Safe auto").on_hover_text("Normalize CRLF and recalculate Content-Length").clicked() {
+                    tab.options.normalize_line_endings = true;
+                    tab.options.update_content_length = true;
+                    save_tab = true;
+                }
+                if ui
+                    .small_button(RichText::new("Exact wire").color(AMBER))
+                    .on_hover_text("Send exactly the bytes in the editor: no CRLF rewrite, no Content-Length recalculation")
+                    .clicked()
+                {
+                    tab.options.normalize_line_endings = false;
+                    tab.options.update_content_length = false;
+                    save_tab = true;
+                }
+                if !tab.options.normalize_line_endings && !tab.options.update_content_length {
+                    pill(ui, "EXACT BYTES", AMBER);
+                } else if !tab.options.normalize_line_endings || !tab.options.update_content_length {
+                    pill(ui, "MUTATION MODE", AMBER);
                 }
                 ui.label("SNI:");
                 if ui
@@ -164,34 +229,90 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
         // Split Pane: Request Editor | Response Viewer
         let mut inspector_act = None;
+        let pane_height = ui.available_height();
         ui.columns(2, |cols| {
-            // Left: Editable Raw Request
+            cols[0].set_min_height(pane_height);
+            cols[1].set_min_height(pane_height);
+            // Left: Raw / Escaped / Hex request
             {
-                let tab = &mut app.repeater_state.tabs[tab_idx];
-                cols[0].horizontal(|ui| {
-                    ui.strong("Raw Request");
-                    ui.label(RichText::new("(Cmd/Ctrl+Enter to Send)").small().color(TEXT_MUTED));
+                let mut request_view = app.repeater_state.request_view;
+                let mut to_intruder = false;
+                let mut to_decoder = false;
+                cols[0].horizontal_wrapped(|ui| {
+                    ui.strong("Request Bytes");
+                    ui.label(RichText::new("(Ctrl/Cmd+Space or Enter to Send)").small().color(TEXT_MUTED));
+                    ui.separator();
+                    ui.selectable_value(&mut request_view, RequestByteView::Raw, "Raw");
+                    ui.selectable_value(&mut request_view, RequestByteView::Escaped, "Escaped");
+                    ui.selectable_value(&mut request_view, RequestByteView::Hex, "Hex");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("-> Intruder").clicked() {
-                            app.intruder_state.target = tab.target.clone();
-                            app.intruder_state.template = tab.request_raw.clone();
-                            app.tab = crate::app::MainTab::Intruder;
+                            to_intruder = true;
                         }
                         if ui.small_button("-> Decoder").clicked() {
-                            inspector_act = Some(crate::widgets::InspectorAction::SendToDecoder(tab.request_raw.clone()));
+                            to_decoder = true;
                         }
                     });
                 });
+                app.repeater_state.request_view = request_view;
                 cols[0].separator();
-                ScrollArea::vertical()
-                    .id_salt("repeater_req_scroll")
-                    .auto_shrink([false, false])
-                    .show(&mut cols[0], |ui| {
-                        let r = http_code_editor(ui, &mut tab.request_raw, 34);
-                        if r.lost_focus() {
-                            save_tab = true;
-                        }
-                    });
+
+                match request_view {
+                    RequestByteView::Raw => {
+                        let tab = &mut app.repeater_state.tabs[tab_idx];
+                        ScrollArea::both()
+                            .id_salt("repeater_req_scroll")
+                            .auto_shrink([false, false])
+                            .show(&mut cols[0], |ui| {
+                                let r = http_code_editor(ui, &mut tab.request_raw, 34);
+                                if r.lost_focus() {
+                                    save_tab = true;
+                                }
+                            });
+                    }
+                    RequestByteView::Escaped | RequestByteView::Hex => {
+                        let (wire, normalize, update_cl) = {
+                            let tab = &app.repeater_state.tabs[tab_idx];
+                            let wire = prepare(
+                                tab.request_raw.as_bytes(),
+                                tab.options.normalize_line_endings,
+                                tab.options.update_content_length,
+                            );
+                            (wire, tab.options.normalize_line_endings, tab.options.update_content_length)
+                        };
+                        let text = match request_view {
+                            RequestByteView::Escaped => escaped_wire(&wire, 256 * 1024),
+                            RequestByteView::Hex => hexdump(&wire, 256 * 1024),
+                            RequestByteView::Raw => unreachable!(),
+                        };
+                        cols[0].horizontal_wrapped(|ui| {
+                            pill(ui, &format!("{} wire bytes", wire.len()), AMBER);
+                            if !normalize {
+                                pill(ui, "line endings preserved", AMBER);
+                            }
+                            if !update_cl {
+                                pill(ui, "Content-Length untouched", AMBER);
+                            }
+                            if ui.small_button("Copy view").clicked() {
+                                ui.ctx().copy_text(text.clone());
+                            }
+                        });
+                        let id_salt = (format!("repeater-wire-{}", app.repeater_state.tabs[tab_idx].id), request_view);
+                        readonly_code_view(&mut cols[0], &text, id_salt);
+                    }
+                }
+
+                if to_intruder {
+                    let tab = &app.repeater_state.tabs[tab_idx];
+                    app.intruder_state.target = tab.target.clone();
+                    app.intruder_state.template = tab.request_raw.clone();
+                    app.tab = crate::app::MainTab::Intruder;
+                }
+                if to_decoder {
+                    inspector_act = Some(crate::widgets::InspectorAction::SendToDecoder(
+                        app.repeater_state.tabs[tab_idx].request_raw.clone(),
+                    ));
+                }
             }
 
             // Right: Response

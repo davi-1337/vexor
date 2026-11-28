@@ -118,8 +118,9 @@ Checks:
 - If you only need to hide noise, prefer a narrow VQL query over rewriting the human's
   scope.
 
-Failure branch: 400 for malformed JSON/shape. Both `include` and `exclude` arrays are
-required by the tool schema then.
+Failure branch: malformed JSON is rejected as a bad request, and missing fields are
+rejected during JSON deserialization. Both `include` and `exclude` arrays are required by
+the tool schema.
 
 ### 5. Establish the evidence baseline
 
@@ -296,6 +297,22 @@ Use this loop for every interaction:
    ```
 
 7. If the DOM is ambiguous, take `vexor_browser_screenshot` and inspect the image.
+
+Each `elements[]` entry contains:
+
+| Field | Meaning |
+|---|---|
+| `ref` | Short reference such as `e1` for this snapshot only |
+| `selector` | Generated CSS selector, preferred for actions |
+| `tag` | Lowercase tag name |
+| `type` | Input type when present |
+| `name` | `name` attribute when present |
+| `text` | Visible text/value/aria-label, up to 120 chars |
+| `x`, `y` | CSS viewport pixel center coordinates |
+| `href` | Link target when present |
+
+Additional attributes such as `role` or `placeholder` may appear. Treat `ref` as
+snapshot-scoped; re-snapshot after the DOM changes.
 
 Snapshot limitations:
 
@@ -520,9 +537,9 @@ Failure branches:
 - `vexor_browser_screenshot { "id": "b1" }` returns an image content block in MCP (the
   CLI writes a PNG). Use it when DOM/text is ambiguous or for human handoff. A screenshot
   is supporting evidence, not a substitute for flow IDs.
-- `vexor_browser_cookies { "id": "b1" }` returns `{cookies:[...]}`. Treat values as
-  secrets. Do not paste them into notes, findings, or chat; summarize attributes and
-  domain scope only.
+- `vexor_browser_cookies { "id": "b1" }` returns `{cookies:[...]}` for the browser
+  context (not only the current page). Treat values as secrets. Do not paste them into
+  notes, findings, or chat; summarize attributes and domain scope only.
 - `vexor_browser_eval { "id": "b1", "expression": "<expression>" }` returns
   `{result:<value>}`. Keep expressions small and read-only unless the user explicitly
   asked for a page action. Do not inject controls, rewrite application state, or hide
@@ -570,6 +587,8 @@ Raw request rules:
 - Include the body exactly; keep `Content-Type`.
 - Leave `update_content_length: true` unless you are deliberately testing a malformed
   length.
+- Leave `normalize_line_endings: true` for conventional CRLF requests. Set it false to
+  preserve LF-only or mixed line endings.
 - Raw mode is HTTP/1.1 only; HTTP/2-specific framing cannot be reproduced.
 - For virtual hosts or IP targets where the certificate/SNI name differs, set
   `options.sni`.
@@ -582,6 +601,7 @@ Example:
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer <USER_B_TOKEN>\r\nAccept: application/json\r\n\r\n",
   "options": {
     "timeout_ms": 30000,
+    "normalize_line_endings": true,
     "update_content_length": true,
     "max_response_bytes": 67108864
   }
@@ -589,6 +609,31 @@ Example:
 ```
 
 to `vexor_http_send`.
+
+### Wire-level and request-smuggling tests
+
+For smuggler/parser-differential work, do not rely on a normalized request. Use the
+Repeater GUI's **Raw**, **Escaped**, and **Hex** views to inspect the rendered bytes, or
+send through MCP with both normalization controls off:
+
+```json
+"options": {
+  "normalize_line_endings": false,
+  "update_content_length": false,
+  "timeout_ms": 30000
+}
+```
+
+This preserves exact LF/CRLF/header/body bytes. If you only want to preserve line endings
+but repair the length, set `normalize_line_endings:false, update_content_length:true`.
+If you only want to test a stale or duplicate length, keep normalization true and set
+`update_content_length:false`. The CLI exposes the same full mutation as `--exact` on
+`vexor http` and `vexor repeater`.
+
+Use dedicated, authorized test infrastructure for CL.TE/TE.CL or desync experiments.
+Record the prepared bytes (Raw/Escaped/Hex) and the resulting flow IDs; a malformed
+request that cannot be parsed may not yield a citable flow. Keep concurrency and request
+rate low, and stop if the server or shared proxy becomes unstable.
 
 ### 3. Verify the result
 
@@ -672,7 +717,7 @@ to `vexor_repeater_create`. Or create a custom tab:
   "name": "Account object replay",
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer <TOKEN>\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true }
 }
 ```
 
@@ -690,7 +735,7 @@ request and preserves the raw body; check compressed bodies and headers before r
   "tab_id": "<TAB_ID>",
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer <USER_B_TOKEN>\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true }
 }
 ```
 
@@ -760,7 +805,7 @@ Use Logger with B's token/cookie and the exact A-object path:
 {
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer <USER_B_TOKEN>\r\nAccept: application/json\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true }
 }
 ```
 
@@ -886,7 +931,7 @@ enabling it.
 
    to `vexor_intercept_list`. Expected: `{ "items": [ { rid, uid, phase, browser, ts,
    request, response } ] }`. `request`/`response` are structured; bodies are base64.
-5. Resolve promptly. Forward unchanged:
+5. Resolve promptly with `vexor_intercept_resolve`. Forward unchanged:
 
    ```json
    { "rid": "<RID>", "action": "forward" }

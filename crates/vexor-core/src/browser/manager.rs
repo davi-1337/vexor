@@ -1215,6 +1215,7 @@ async fn wait_for_cdp_ws(port: u16) -> Result<String> {
     let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let opts = SendOptions {
         timeout_ms: 1_500,
+        normalize_line_endings: true,
         update_content_length: false,
         sni: None,
         max_response_bytes: 1024 * 1024,

@@ -28,7 +28,7 @@ use crate::intruder::{
     SavedIntruderJob,
 };
 use crate::mitm::{serialize_request_edit, serialize_response_edit, BridgeIn, MitmHandle};
-use crate::model::{now, Finding, Flow, FlowId, FlowSource, FlowSummary, LogEntry, Severity, WsMessage};
+use crate::model::{now, sort_flow_summaries, Finding, Flow, FlowId, FlowSort, FlowSource, FlowSummary, LogEntry, Severity, WsMessage};
 use crate::repeater::{make_entry, RepeaterEntry, RepeaterState, RepeaterTab};
 use crate::sitemap::{build_sitemap, SiteMapNode};
 use crate::store::Store;
@@ -558,6 +558,18 @@ impl VexorEngine {
 
     // --------------------------------------------------------- Flows & History
     pub fn query_flows(&self, query: &str, limit: usize, offset: usize, scope_only: bool) -> Result<(Vec<FlowSummary>, usize)> {
+        self.query_flows_sorted(query, limit, offset, scope_only, FlowSort::Id, true)
+    }
+
+    pub fn query_flows_sorted(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        scope_only: bool,
+        sort: FlowSort,
+        descending: bool,
+    ) -> Result<(Vec<FlowSummary>, usize)> {
         let filter = Filter::parse(query).map_err(|e| anyhow!("VQL syntax error: {e}"))?;
         let store = self.store();
         let sums = self.summaries.lock();
@@ -574,6 +586,9 @@ impl VexorEngine {
             if ok {
                 matched.push(s.clone());
             }
+        }
+        if sort != FlowSort::Id || !descending {
+            sort_flow_summaries(&mut matched, sort, descending);
         }
         let total = matched.len();
         let page = matched.into_iter().skip(offset).take(limit).collect();

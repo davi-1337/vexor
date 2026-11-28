@@ -25,9 +25,41 @@ pub enum InspectorAction {
     SendToComparerRight(String),
 }
 
+fn code_content_width(ui: &Ui, text: &str) -> f32 {
+    let char_width = ui
+        .fonts(|fonts| fonts.glyph_width(&egui::FontId::monospace(12.5), 'M'))
+        .max(1.0);
+    let longest_line = text.lines().map(|line| line.chars().count()).max().unwrap_or(1);
+    (longest_line as f32 * char_width + 32.0).max(240.0)
+}
+
+fn finite_available_width(ui: &Ui) -> f32 {
+    let width = ui.available_width();
+    if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        240.0
+    }
+}
+
+/// Selectable, syntax-plain, horizontally and vertically scrollable read-only text.
+pub fn readonly_code_view(ui: &mut Ui, text: &str, id_salt: impl std::hash::Hash) {
+    ScrollArea::both()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(12.5))
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(true),
+            );
+        });
+}
+
 /// Editable multiline HTTP code editor with live Burp/Caido syntax highlighting.
 pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Response {
     let dark = is_dark(ui);
+    let desired_width = code_content_width(ui, text).max(finite_available_width(ui));
     let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
         let job = highlight_http(string, dark, wrap_width);
         ui.fonts(|f| f.layout_job(job))
@@ -36,7 +68,7 @@ pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Re
         TextEdit::multiline(text)
             .font(egui::TextStyle::Monospace)
             .code_editor()
-            .desired_width(f32::INFINITY)
+            .desired_width(desired_width)
             .desired_rows(rows)
             .layouter(&mut layouter),
     )
@@ -54,6 +86,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
     };
 
     let line_count = display.lines().count().max(1);
+    let code_width = code_content_width(ui, &display);
     let gutter_text: String = (1..=line_count).map(|n| format!("{n:>4}\n")).collect();
 
     let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
@@ -71,6 +104,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
         .rounding(Rounding::same(6.0))
         .inner_margin(egui::Margin::same(0.0))
         .show(ui, |ui| {
+            ui.set_min_width(code_width + 64.0);
             ui.horizontal_top(|ui| {
                 // Line number gutter
                 egui::Frame::none()
@@ -92,7 +126,8 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str) {
                             TextEdit::multiline(&mut display)
                                 .font(egui::TextStyle::Monospace)
                                 .frame(false)
-                                .desired_width(f32::INFINITY)
+                                .desired_width(code_width)
+                                .desired_rows(line_count)
                                 .interactive(true)
                                 .layouter(&mut layouter),
                         );
@@ -110,11 +145,14 @@ fn plain_code_pane(ui: &mut Ui, text: &mut String) {
     } else {
         text
     };
+    let desired_width = code_content_width(ui, slice);
+    let rows = slice.lines().count().max(1);
     ui.add(
         TextEdit::multiline(slice)
             .font(egui::TextStyle::Monospace)
             .code_editor()
-            .desired_width(f32::INFINITY)
+            .desired_width(desired_width)
+            .desired_rows(rows)
             .interactive(true),
     );
 }
@@ -129,32 +167,38 @@ pub fn render_request_viewer(
     let dark = is_dark(ui);
     let sc = SyntaxColors::for_theme(dark);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         inline_icon(ui, Icon::ArrowRight, 13.0, method_color_for(&req.method, dark));
         ui.strong("Request");
         mini_badge(ui, &req.method, method_color_for(&req.method, dark));
+        ui.label(RichText::new(format!("{} B body", req.body.len())).small().color(text_muted(ui)));
+        if let Some(cl) = req.header("content-length") {
+            mini_badge(ui, &format!("CL {cl}"), sc.header_name);
+        }
+        if let Some(te) = req.header("transfer-encoding") {
+            mini_badge(ui, &format!("TE {te}"), sc.header_sec);
+        }
         ui.separator();
         ui.selectable_value(view, BodyView::Pretty, "Pretty");
         ui.selectable_value(view, BodyView::Raw, "Raw");
         ui.selectable_value(view, BodyView::Headers, "Headers");
         ui.selectable_value(view, BodyView::Params, "Params");
         ui.selectable_value(view, BodyView::Hex, "Hex");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
-            if ui.small_button("Copy").clicked() {
-                ui.output_mut(|o| o.copied_text = raw_str.clone());
-            }
-            if ui.small_button("-> Decoder").clicked() {
-                act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&req.decoded_body()).to_string()));
-            }
-            if ui.small_button("-> Comp L").clicked() {
-                act = Some(InspectorAction::SendToComparerLeft(raw_str));
-            }
-        });
+        ui.separator();
+        let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
+        if ui.small_button("Copy").clicked() {
+            ui.output_mut(|o| o.copied_text = raw_str.clone());
+        }
+        if ui.small_button("-> Decoder").clicked() {
+            act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&req.decoded_body()).to_string()));
+        }
+        if ui.small_button("-> Comp L").clicked() {
+            act = Some(InspectorAction::SendToComparerLeft(raw_str));
+        }
     });
     ui.separator();
 
-    ScrollArea::vertical()
+    ScrollArea::both()
         .id_salt(format!("req_scroll_{id_salt}"))
         .auto_shrink([false, false])
         .show(ui, |ui| match *view {
@@ -230,7 +274,7 @@ pub fn render_request_viewer(
                 }
             }
             BodyView::Hex => {
-                let mut h = hexdump(&req.to_raw(), 32 * 1024);
+                let mut h = hexdump(&req.to_raw(), 64 * 1024);
                 plain_code_pane(ui, &mut h);
             }
         });
@@ -247,11 +291,20 @@ pub fn render_response_viewer(
     let dark = is_dark(ui);
     let sc = SyntaxColors::for_theme(dark);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.strong("Response");
         if let Some(r) = resp {
             pill(ui, &format!("{} {}", r.status, r.reason), status_color_for(Some(r.status), dark));
-            ui.label(RichText::new(format!("{} B", r.body.len())).color(text_muted(ui)).small());
+            ui.label(RichText::new(format!("{} B body", r.body.len())).color(text_muted(ui)).small());
+            if let Some(cl) = r.header("content-length") {
+                mini_badge(ui, &format!("CL {cl}"), sc.header_name);
+            }
+            if let Some(te) = r.header("transfer-encoding") {
+                mini_badge(ui, &format!("TE {te}"), sc.header_sec);
+            }
+            if let Some(ce) = r.header("content-encoding") {
+                mini_badge(ui, &format!("CE {ce}"), sc.muted);
+            }
         }
         ui.separator();
         ui.selectable_value(view, BodyView::Pretty, "Pretty");
@@ -259,21 +312,20 @@ pub fn render_response_viewer(
         ui.selectable_value(view, BodyView::Headers, "Headers");
         ui.selectable_value(view, BodyView::Hex, "Hex");
         if let Some(r) = resp {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-                if ui.small_button("Copy").clicked() {
-                    ui.output_mut(|o| o.copied_text = raw_str.clone());
-                }
-                if ui.small_button("-> Decoder").clicked() {
-                    act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&r.decoded_body()).to_string()));
-                }
-                if ui.small_button("-> Comp R").clicked() {
-                    act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
-                }
-                if ui.small_button("-> Comp L").clicked() {
-                    act = Some(InspectorAction::SendToComparerLeft(raw_str));
-                }
-            });
+            ui.separator();
+            let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
+            if ui.small_button("Copy").clicked() {
+                ui.output_mut(|o| o.copied_text = raw_str.clone());
+            }
+            if ui.small_button("-> Decoder").clicked() {
+                act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&r.decoded_body()).to_string()));
+            }
+            if ui.small_button("-> Comp R").clicked() {
+                act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
+            }
+            if ui.small_button("-> Comp L").clicked() {
+                act = Some(InspectorAction::SendToComparerLeft(raw_str));
+            }
         }
     });
     ui.separator();
@@ -283,7 +335,7 @@ pub fn render_response_viewer(
         return None;
     };
 
-    ScrollArea::vertical()
+    ScrollArea::both()
         .id_salt(format!("resp_scroll_{id_salt}"))
         .auto_shrink([false, false])
         .show(ui, |ui| match *view {
@@ -324,7 +376,7 @@ pub fn render_response_viewer(
                     });
             }
             BodyView::Hex => {
-                let mut h = hexdump(&r.decoded_body(), 32 * 1024);
+                let mut h = hexdump(&r.to_raw(), 64 * 1024);
                 plain_code_pane(ui, &mut h);
             }
         });

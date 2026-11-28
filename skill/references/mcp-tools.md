@@ -78,7 +78,7 @@ Call shape:
 
 Successful results contain one or more MCP content items. Almost every tool returns a single `text` item containing pretty-printed JSON. `vexor_browser_screenshot` returns an `image` item with base64 PNG data instead. Engine/REST failures are returned as `isError: true` with text beginning `Error: ...`; MCP clients should surface that rather than pretending the call succeeded.
 
-If `api.json` is absent or unreadable, `vexor mcp` starts an **embedded** engine and API server for the resolved project. That is a fallback, not the normal shared-session model. Prefer starting/using `vexor gui` or `vexor serve` and letting MCP attach. A stale `addr` in an otherwise valid file does not trigger fallback; calls simply fail to connect. A stale MCP client catalog or a restarted API token requires restarting that MCP server.
+If `api.json` is absent or unreadable, `vexor mcp` starts an **embedded** engine and API server for the resolved project. It also does this when the file is readable but the API health check fails, and the new server rewrites `api.json`. That is a fallback, not the normal shared-session model, and it can leave two engines fighting over one home. Prefer starting/using `vexor gui` or `vexor serve`, verify `/health` through `vexor status` before starting/restarting an MCP client, and let MCP attach. A stale MCP client catalog or a restarted API token requires restarting that MCP server.
 
 ## Shared conventions
 
@@ -108,9 +108,10 @@ Rules and behavior:
 
 - Start with `METHOD /path?query HTTP/1.1`.
 - Include a `Host` header. The raw client does not add one.
-- Use CRLF (`\r\n`) in JSON. The sender normalizes header line endings to CRLF before connecting.
+- Use CRLF (`\r\n`) in JSON for conventional requests. By default the sender normalizes header line endings to CRLF; disable `options.normalize_line_endings` to preserve typed LF/CRLF bytes.
 - Put the body after the blank line. Binary bodies cannot be represented safely as JSON text; base64/encode them deliberately if the endpoint expects that.
-- `options.update_content_length` defaults to `true`, which recomputes `Content-Length` from the body unless `Transfer-Encoding: chunked` is present. Set it to `false` only when testing a deliberately wrong length.
+- `options.update_content_length` defaults to `true`, which recomputes `Content-Length` from the body unless `Transfer-Encoding: chunked` is present. Set it to `false` when testing a deliberately wrong, duplicated, or missing length.
+- **Exact wire mode:** set both `normalize_line_endings: false` and `update_content_length: false`. The raw client then writes the provided bytes verbatim (headers, malformed separators, duplicate lengths, body). This is the mode for request-smuggling and parser-differential tests. Setting only one false is also supported for controlled mutations.
 - The reader supports `Content-Encoding` decoding for gzip/deflate/br/zstd in captured responses.
 - Raw replay is HTTP/1.1 over TCP/TLS. It does not reproduce HTTP/2 or HTTP/3 framing, priorities, or multiplexing, even when the original flow shows `http_version: HTTP/2`.
 - TLS certificate verification is disabled for the raw client (through Vexor's local tooling); this is not proof that a target's certificate is valid to normal clients.
@@ -122,9 +123,12 @@ Rules and behavior:
 | Field | Default | Meaning |
 |---|---|---|
 | `timeout_ms` | `30000` | Whole exchange timeout. |
-| `update_content_length` | `true` | Recompute body length in the prepared request. |
+| `normalize_line_endings` | `true` | Rebuild headers with CRLF. `false` preserves typed line endings (including LF-only or mixed). |
+| `update_content_length` | `true` | Recompute body length in the prepared request. `false` preserves a wrong, duplicated, or missing length (unless chunked, where CL is never synthesized). |
 | `sni` | target host | Override TLS server name. |
 | `max_response_bytes` | `67108864` | Truncate/limit response body reading. |
+
+With `normalize_line_endings:false` and `update_content_length:false`, no byte reconstruction occurs. When normalization is false but CL update is true, CRLF/LF layout is preserved and only `Content-Length` lines are rewritten (or one inserted).
 
 ### Identifiers and flow sources
 
@@ -175,6 +179,7 @@ Do not start with an unrestricted dump. Use narrow VQL, small limits, and fetch 
 ### JSON bodies and raw text
 
 - `HttpRequest`/`HttpResponse` `body` fields in flow JSON are **base64 strings**.
+- `FlowSummary` exposes `req_content_length` and `resp_content_length` as the raw header value(s), joined with `" | "` when duplicated; `req_transfer_encoding`, `resp_transfer_encoding`, and `resp_content_encoding` are also available. `req_len` and `resp_len` are decoded body byte lengths, not header values. Amber CL cells in the GUI indicate duplicate lengths or a present Transfer-Encoding.
 - `vexor_flow_get` adds decoded conveniences: `req_raw`, `resp_raw`, `req_body_decoded`, `resp_body_decoded`, `curl`.
 - `req_raw` is rendered as HTTP/1.1 with CRLF, even for captured HTTP/2 traffic.
 - `resp_raw` is decoded (content-encoding removed when possible) and includes headers.
@@ -320,6 +325,8 @@ Preconditions: none.
 
 Use it for browser launch/CDP, proxy startup/TLS, project switching, and request-processing errors. Do not dump the whole log when a targeted status/browser query answers the question.
 
+Gotchas: the buffer is in-memory and per engine process; it resets on restart and is not a durable audit trail. It has no query/filter argument, so search the returned lines client-side.
+
 ## Managed browsers
 
 All browser tools require an existing browser ID except `vexor_browser_list`, `vexor_browser_detect`, and `vexor_browser_launch`. Most act on the **active tab**.
@@ -397,7 +404,7 @@ Gotchas:
   - omitted → `<project>/browsers/<new-id>` (e.g. `b3`);
   - a single relative name (`user-a`) → `<project>/browsers/user-a`;
   - an absolute path **or any path containing `/` or `\`** → used directly as a filesystem path. A relative multi-segment path is **not** rebased under the project.
-- Omit `executable` unless a specific detected binary is required.
+- Omit `executable` unless a specific detected binary is required. A supplied path that does not exist is not a hard error: `find_browser` falls back to `which`/the first detected browser, so check the returned `browser.executable`.
 - `headless: false` when the human must see/interact; `true` for automation only.
 - Never launch a second browser for the same identity to "check something"; it creates a different session and may confuse evidence.
 
@@ -586,14 +593,14 @@ Example:
 
 ### `vexor_flow_get`
 
-Args: `{ "id": 2255 }` — `id` required.
+Args: `{ "id": 42 }` — `id` required.
 
 Returns:
 
 ```json
 {
   "flow": {
-    "id": 2255,
+    "id": 42,
     "uid": "...",
     "ts": 1700000000.0,
     "source": "proxy",
@@ -623,11 +630,11 @@ Gotchas: `response` is `null` for pending, errored, or failed-tunnel flows; insp
 
 ### `vexor_flow_ws_messages`
 
-Args: `{ "id": 2255 }` — `id` required.
+Args: `{ "id": 42 }` — `id` required.
 
-Returns: `{ "messages": [{ "id": 1, "flow_id": 2255, "ts": 1700000000.0, "from_client": true, "is_text": true, "content": "<base64>" }] }`.
+Returns: `{ "messages": [{ "id": 1, "flow_id": 42, "ts": 1700000000.0, "from_client": true, "is_text": true, "content": "<base64>" }] }`.
 
-The engine returns at most the most recent 500 frames for that flow, newest first.
+The engine returns at most the 500 most recent frames for that flow, ordered chronologically within that recent window (oldest to newest). Older frames outside the window are unavailable through this tool.
 
 Preconditions: flow ID exists; if it is not a WebSocket flow, expect an empty list.
 
@@ -747,7 +754,9 @@ Gotchas:
 - If the raw request cannot be parsed into a request for history, the bytes may still be sent but `entry.flow_id` can be `null`; there is no evidence flow to cite.
 - `entry.flow_id` is the evidence handle; search with `source:logger`.
 - Raw HTTP/1.1 only; do not claim HTTP/2 reproduction.
-- `update_content_length` defaults to true, so the wire request is normalized. Set false to test length mismatches.
+- `normalize_line_endings` defaults to true, so headers are rebuilt with CRLF. Set false to preserve typed LF/CRLF bytes.
+- `update_content_length` defaults to true, so the wire request is normalized. Set false to test a stale, duplicate, or missing length.
+- With both false, bytes are sent exactly as supplied. This is the smuggling/parser-differential mode; use it only against authorized targets and capture the resulting `entry.flow_id` when parsing permits.
 - Supply `Host` and all required auth/CSRF headers from the captured request. Do not paste real secrets into chat.
 
 Example:
@@ -756,7 +765,7 @@ Example:
 {
   "target": { "host": "api.example.test", "port": 443, "tls": true },
   "raw_request": "GET /v1/me HTTP/1.1\r\nHost: api.example.test\r\nAccept: application/json\r\nAuthorization: Bearer USER_B_TOKEN\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true }
 }
 ```
 

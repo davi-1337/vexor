@@ -62,7 +62,7 @@ The CLI and `vexor mcp` read `api.json` automatically. Never print the token int
 ### CLI/mcp attachment behavior
 
 - `vexor <remote command>` requires a readable `api.json`; otherwise it fails with `could not read ... (is Vexor running?)`.
-- `vexor mcp` attaches to the running API when `api.json` is valid. If it is absent/invalid, it starts an **embedded** engine and API for the resolved project. Embedded mode is a fallback and creates a separate session; prefer attaching to the user's GUI/daemon.
+- `vexor mcp` attaches to the running API when `api.json` is valid **and its health check succeeds**. If it is absent, unreadable, or points at a dead API, it starts an **embedded** engine/API for the resolved project and rewrites `api.json`. Embedded mode is a fallback and creates a separate session; prefer starting the user's GUI/daemon and verifying it with `vexor status` before starting/restarting MCP.
 - The global `--project` flag resolves paths for local commands (`serve`, `mcp`, `gui`, `ca`) and selects the project for an embedded MCP engine. It does **not** retarget remote commands to another project on an already-running engine: those still use whatever project the live engine has active. Use `vexor project switch` for that. Resolution of an explicit `--project` also updates `~/.vexor/state.json` `active_project`, so a remote command with `--project` can change the locally remembered project without changing the live engine.
 
 ### REST authentication
@@ -113,7 +113,7 @@ vexor [--project NAME] <command>
   project list
   project switch <NAME>
   logs
-  http <TARGET> <FILE|->
+  http <TARGET> <FILE|-> [--exact]
   flows [QUERY] [--limit N] [--scope] [--json]
   flow <ID> [--curl] [--json]
   sitemap [--scope]
@@ -124,7 +124,7 @@ vexor [--project NAME] <command>
   intercept drop <RID>
   intercept forward-all
   intercept drop-all
-  repeater [TARGET] [FILE|-] [--from-flow ID] [--save] [--name NAME]
+  repeater [TARGET] [FILE|-] [--from-flow ID] [--save] [--name NAME] [--exact]
   findings [--clear]
   browser list
   browser detect
@@ -174,14 +174,17 @@ vexor project switch other-project
 
 Prints `{logs:[{ts,level,source,msg}]}` from the in-memory ring buffer (most recent 500). Use it for proxy/browser startup and TLS diagnostics. It is not persisted across restarts.
 
-#### `vexor http <TARGET> <FILE|->`
+#### `vexor http <TARGET> <FILE|-> [--exact]`
 
 Sends a raw HTTP/1.1 request through the Logger path. `TARGET` is parsed by the CLI (`https://host:port`, `http://host:port`, `host:port`, or `host`); no scheme means TLS, and an omitted port defaults to 443 for TLS or 80 for `http://`. This differs from MCP, where `Target` is explicit. `FILE` is a raw request file, or `-` to read stdin.
 
 ```bash
 vexor http https://api.example.test probe.http
 printf 'GET /health HTTP/1.1\r\nHost: api.example.test\r\n\r\n' | vexor http https://api.example.test -
+vexor http https://api.example.test malformed.http --exact
 ```
+
+`--exact` sets `normalize_line_endings:false` and `update_content_length:false`: the file bytes are sent verbatim. Without it, CRLF and Content-Length are normalized by default.
 
 Behavior:
 
@@ -196,7 +199,7 @@ Queries captured flows. `QUERY` defaults empty. `--limit` defaults `50`; `--scop
 Default output is a table:
 
 ```text
-#2255  [b2] GET     200  https://example.test/account
+#42  [b2] GET     200  https://example.test/account
 ```
 
 `--json` prints `{total, flows:[FlowSummary]}`.
@@ -211,9 +214,9 @@ vexor flows 'host:api.example.test method:POST mime:json' --json
 Without flags, prints request raw text and response raw text. `--curl` prints the generated cURL command. `--json` prints the full flow object with decoded fields.
 
 ```bash
-vexor flow 2255
-vexor flow 2255 --curl
-vexor flow 2255 --json
+vexor flow 42
+vexor flow 42 --curl
+vexor flow 42 --json
 ```
 
 `--json` includes `flow`, `req_raw`, `resp_raw`, `req_body_decoded`, `resp_body_decoded`, and `curl`. Bodies inside `flow` are base64.
@@ -248,6 +251,7 @@ Interception affects live traffic. Resolve quickly and avoid enabling it while a
 ```bash
 vexor repeater https://api.example.test request.http
 vexor repeater https://api.example.test request.http --save --name "Important request"
+vexor repeater https://api.example.test malformed.http --exact
 vexor repeater --from-flow 42 --save --name "Cross-user account read"
 vexor repeater --from-flow 42
 ```
@@ -258,6 +262,7 @@ Behavior:
 - Without `--save`, sends the request and records a `source=repeater` flow but creates no persistent tab.
 - With `--save`, creates a persistent tab (from flow or custom target/request), then sends with that `tab_id` so the send is attached to tab history.
 - `--name` is used only when `--save` creates a tab.
+- `--exact` sends the file bytes verbatim: no CRLF normalization and no Content-Length rewrite. It applies to both saved and unsaved sends.
 - Prints only `resp_raw` (or `(no response)`).
 
 Use Logger (`vexor http`) for routine probes; use Repeater for important reusable requests.
@@ -357,7 +362,7 @@ Launches the sibling `vexor-gui` binary (or `vexor-gui` from `PATH`) and waits f
 
 #### `vexor mcp`
 
-Runs the MCP stdio JSON-RPC server described in [mcp-tools.md](mcp-tools.md). It attaches to the live engine via `api.json`; if unavailable, it starts an embedded engine/API for the resolved project. Keep stdout for JSON-RPC; diagnostics go to stderr.
+Runs the MCP stdio JSON-RPC server described in [mcp-tools.md](mcp-tools.md). It attaches to the live engine via `api.json` when its health check succeeds; otherwise it starts an embedded engine/API for the resolved project and rewrites `api.json`. Verify the intended engine with `vexor status` before starting MCP. Keep stdout for JSON-RPC; diagnostics go to stderr.
 
 ### CLI limitations
 
@@ -399,7 +404,8 @@ Common statuses: `400` for engine/bad-input errors, `401` unauthorized, and `404
 JSON conventions:
 
 - `Target`: `{ "host": "...", "port": 443, "tls": true }`.
-- Raw request: HTTP/1.1 string with CRLF; `Host` required; `options` recomputes `Content-Length` by default.
+- Raw request: HTTP/1.1 string with CRLF; `Host` required; `options.normalize_line_endings` rebuilds headers with CRLF, and `options.update_content_length` recomputes the length. Set both false for exact-wire/smuggling tests.
+- `SendOptions`: `timeout_ms`, `normalize_line_endings`, `update_content_length`, `sni`, `max_response_bytes`; omitted fields default safely for existing clients.
 - Request/response bodies in flow/entry/intercept JSON are base64.
 - `raw_request`/`request_raw` are plain text.
 - Screenshot route returns `{ "png_base64": "..." }`.
@@ -536,7 +542,7 @@ Notes:
   "concurrency": 8,
   "delay_ms": 0,
   "grep": "private",
-  "options": { "timeout_ms": 30000, "update_content_length": true },
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true },
   "record_flows": true
 }
 ```
@@ -602,7 +608,7 @@ Deleting flows, clearing findings, deleting tabs, and cancelling jobs are destru
 
 ## Safe diagnostic examples
 
-These examples read `api.json` with `jq` and pass the token directly to `curl` without echoing it. Do not add `set -x`, `curl -v`, or anything that prints the token. Do not paste the resulting token/env into chat.
+These examples read `api.json` with `jq` and pass the token directly to `curl` without echoing it. The expanded token still appears briefly in the local process argument list, so do not run them on a shared host or with shell tracing. Do not add `set -x`, `curl -v`, or anything that prints the token. Do not paste the resulting token/env into chat.
 
 ```bash
 API_FILE="${VEXOR_HOME:-$HOME/.vexor}/api.json"
@@ -633,7 +639,7 @@ curl -fsS -G \
 Fetch one flow and print only the URL, status, and cURL (avoid dumping bodies):
 
 ```bash
-FLOW_ID=2255
+FLOW_ID=42
 curl -fsS \
   -H "Authorization: Bearer $(jq -r '.token' "$API_FILE")" \
   "http://$ADDR/api/v1/flows/$FLOW_ID" \

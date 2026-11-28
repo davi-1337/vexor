@@ -57,6 +57,9 @@ enum Cmd {
         target: String,
         /// Raw request file path, or '-' for stdin
         file: String,
+        /// Send exactly the bytes in the file: no CRLF normalization and no Content-Length rewrite
+        #[arg(long)]
+        exact: bool,
     },
     /// Query captured flows using VQL
     Flows {
@@ -102,6 +105,9 @@ enum Cmd {
         /// Name for the persistent Repeater tab
         #[arg(long)]
         name: Option<String>,
+        /// Send exactly the bytes in the file: no CRLF normalization and no Content-Length rewrite
+        #[arg(long)]
+        exact: bool,
     },
     /// List AI/operator security reports
     Findings {
@@ -271,7 +277,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
         Cmd::Logs => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/logs").await?)?);
         }
-        Cmd::Http { target, file } => {
+        Cmd::Http { target, file, exact } => {
             let tgt = Target::parse(&target)?;
             let raw = if file == "-" {
                 let mut buf = String::new();
@@ -280,8 +286,13 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
             } else {
                 std::fs::read_to_string(file)?
             };
+            let options = SendOptions {
+                normalize_line_endings: !exact,
+                update_content_length: !exact,
+                ..SendOptions::default()
+            };
             let res = c
-                .post("/api/v1/http/send", &json!({ "target": tgt, "raw_request": raw, "options": SendOptions::default() }))
+                .post("/api/v1/http/send", &json!({ "target": tgt, "raw_request": raw, "options": options }))
                 .await?;
             println!("{}", res.get("resp_raw").and_then(|x| x.as_str()).unwrap_or("(no response)"));
         }
@@ -342,7 +353,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/intercept/resolve_all", &json!({ "action": "drop" })).await?)?);
             }
         },
-        Cmd::Repeater { target, file, from_flow, save, name } => {
+        Cmd::Repeater { target, file, from_flow, save, name, exact } => {
             let (tgt, raw) = if let Some(fid) = from_flow {
                 let v = c.get(&format!("/api/v1/flows/{fid}")).await?;
                 let req = v.get("flow").and_then(|f| f.get("request")).ok_or_else(|| anyhow::anyhow!("missing request"))?;
@@ -363,11 +374,16 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 };
                 (tgt, raw)
             };
+            let options = SendOptions {
+                normalize_line_endings: !exact,
+                update_content_length: !exact,
+                ..SendOptions::default()
+            };
             let tab_id = if save {
                 let body = if let Some(fid) = from_flow {
-                    json!({ "from_flow": fid, "name": name })
+                    json!({ "from_flow": fid, "name": name, "options": &options })
                 } else {
-                    json!({ "target": &tgt, "raw_request": &raw, "name": name })
+                    json!({ "target": &tgt, "raw_request": &raw, "name": name, "options": &options })
                 };
                 let tab = c.post("/api/v1/repeater/tabs", &body).await?;
                 Some(
@@ -381,7 +397,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 None
             };
             let res = c
-                .post("/api/v1/repeater/send", &json!({ "tab_id": tab_id, "target": tgt, "raw_request": raw, "options": SendOptions::default() }))
+                .post("/api/v1/repeater/send", &json!({ "tab_id": tab_id, "target": tgt, "raw_request": raw, "options": options }))
                 .await?;
             println!("{}", res.get("resp_raw").and_then(|x| x.as_str()).unwrap_or("(no response)"));
         }

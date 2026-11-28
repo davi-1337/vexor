@@ -63,6 +63,7 @@ pub struct VexorApp {
     pub new_project: String,
     project_switching: bool,
     theme_editor_open: bool,
+    shortcuts_open: bool,
     pub focus_filter: bool,
     pub browser_textures: HashMap<String, LiveTexture>,
     decoded_frames: Arc<Mutex<HashMap<String, DecodedFrame>>>,
@@ -148,6 +149,7 @@ impl VexorApp {
             new_project: String::new(),
             project_switching: false,
             theme_editor_open: false,
+            shortcuts_open: false,
             focus_filter: false,
             browser_textures: HashMap::new(),
             decoded_frames,
@@ -253,37 +255,141 @@ impl VexorApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        if !ctx.input(|i| i.modifiers.command) {
-            return;
-        }
-        let target = ctx.input(|i| {
-            if i.key_pressed(egui::Key::Num1) {
-                Some(MainTab::Proxy)
-            } else if i.key_pressed(egui::Key::Num2) {
-                Some(MainTab::Repeater)
-            } else if i.key_pressed(egui::Key::Num3) {
-                Some(MainTab::Intruder)
-            } else if i.key_pressed(egui::Key::Num4) {
-                Some(MainTab::Browsers)
-            } else if i.key_pressed(egui::Key::Num5) {
-                Some(MainTab::Findings)
-            } else if i.key_pressed(egui::Key::Num6) {
-                Some(MainTab::Decoder)
-            } else if i.key_pressed(egui::Key::Num7) {
-                Some(MainTab::Comparer)
-            } else if i.key_pressed(egui::Key::Num8) {
-                Some(MainTab::Settings)
-            } else {
-                None
-            }
+        let wants_text = ctx.wants_keyboard_input();
+        let input = ctx.input(|i| {
+            (
+                i.modifiers.command || i.modifiers.ctrl,
+                i.modifiers.shift,
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::F1),
+                i.key_pressed(egui::Key::Questionmark),
+            )
         });
-        if let Some(tab) = target {
-            self.tab = tab;
+        let (primary, shift, escape, arrow_down, arrow_up, f1, question) = input;
+
+        if f1 || (!wants_text && question) {
+            self.shortcuts_open = !self.shortcuts_open;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::K)) {
-            self.tab = MainTab::Proxy;
-            self.proxy_state.subtab = ProxySubTab::History;
-            self.focus_filter = true;
+        if escape {
+            if self.shortcuts_open {
+                self.shortcuts_open = false;
+            } else if self.toast.is_some() {
+                self.toast = None;
+            } else if self.tab == MainTab::Proxy && !wants_text && self.proxy_state.selected_flow_id.is_some() {
+                self.proxy_state.selected_flow = None;
+                self.proxy_state.selected_flow_id = None;
+            }
+        }
+
+        if primary {
+            let shortcut = ctx.input(|i| {
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(MainTab::Proxy)
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(MainTab::Repeater)
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(MainTab::Intruder)
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(MainTab::Browsers)
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(MainTab::Findings)
+                } else if i.key_pressed(egui::Key::Num6) {
+                    Some(MainTab::Decoder)
+                } else if i.key_pressed(egui::Key::Num7) {
+                    Some(MainTab::Comparer)
+                } else if i.key_pressed(egui::Key::Num8) {
+                    Some(MainTab::Settings)
+                } else {
+                    None
+                }
+            });
+            if let Some(tab) = shortcut {
+                self.tab = tab;
+            }
+
+            let (focus_filter, send_repeater, send_intruder, copy_url, refresh, new_repeater, focus_address) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::R) && !shift,
+                    i.key_pressed(egui::Key::I) && !shift,
+                    i.key_pressed(egui::Key::C) && shift,
+                    i.key_pressed(egui::Key::R) && shift,
+                    i.key_pressed(egui::Key::T) && !shift,
+                    i.key_pressed(egui::Key::L) && !shift,
+                )
+            });
+
+            if focus_filter {
+                self.tab = MainTab::Proxy;
+                self.proxy_state.subtab = ProxySubTab::History;
+                self.focus_filter = true;
+            }
+            if refresh {
+                self.proxy_state.refresh_flows(&self.engine);
+                self.tools.refresh_findings(&self.engine);
+                self.toast = Some("History refreshed.".into());
+            }
+            if send_repeater && self.tab == MainTab::Proxy {
+                match self.proxy_state.selected_flow_id {
+                    Some(id) => self.send_flow_to_repeater(id),
+                    None => self.toast = Some("Select a flow first to send it to Repeater.".into()),
+                }
+            }
+            if send_intruder && self.tab == MainTab::Proxy {
+                match self.proxy_state.selected_flow_id {
+                    Some(id) => self.send_flow_to_intruder(id),
+                    None => self.toast = Some("Select a flow first to send it to Intruder.".into()),
+                }
+            }
+            if copy_url {
+                if let Some(id) = self.proxy_state.selected_flow_id {
+                    if let Some(url) = self
+                        .proxy_state
+                        .flows
+                        .iter()
+                        .find(|flow| flow.id == id)
+                        .map(|flow| flow.url.clone())
+                    {
+                        ctx.copy_text(url);
+                        self.toast = Some("Flow URL copied.".into());
+                    }
+                }
+            }
+            if new_repeater && self.tab == MainTab::Repeater {
+                let tab = self.engine.repeater_new_tab(None);
+                self.repeater_state.sync_from_engine(&self.engine);
+                self.repeater_state.selected_tab = Some(tab.id);
+                self.repeater_state.history_cursor = None;
+            }
+            if focus_address && self.tab == MainTab::Browsers {
+                self.browsers_state.focus_address_bar = true;
+            }
+        }
+
+        if !wants_text
+            && self.tab == MainTab::Proxy
+            && self.proxy_state.subtab == ProxySubTab::History
+            && (arrow_down || arrow_up)
+        {
+            let len = self.proxy_state.flows.len();
+            if len > 0 {
+                let current = self
+                    .proxy_state
+                    .selected_flow_id
+                    .and_then(|id| self.proxy_state.flows.iter().position(|flow| flow.id == id));
+                let next = if arrow_down {
+                    current.map(|idx| (idx + 1).min(len - 1)).unwrap_or(0)
+                } else {
+                    current.map(|idx| idx.saturating_sub(1)).unwrap_or(0)
+                };
+                if current != Some(next) {
+                    let id = self.proxy_state.flows[next].id;
+                    self.proxy_state.select_flow(&self.engine, id);
+                    self.proxy_state.scroll_to_selected = true;
+                }
+            }
         }
     }
 
@@ -603,8 +709,12 @@ impl eframe::App for VexorApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let modifier = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+                        if ui.small_button("Shortcuts F1").clicked() {
+                            self.shortcuts_open = true;
+                        }
+                        ui.separator();
                         ui.label(
-                            RichText::new(format!("{modifier}+1…8 tabs · {modifier}+K filter"))
+                            RichText::new(format!("{modifier}+K filter · {modifier}+R repeater · ↑↓ flows"))
                                 .small()
                                 .color(text_muted(ui)),
                         );
@@ -641,6 +751,53 @@ impl eframe::App for VexorApp {
             MainTab::Settings => crate::tabs::tools::show_settings(self, ctx),
         }
 
+        let mut shortcuts_open = self.shortcuts_open;
+        egui::Window::new("Keyboard shortcuts")
+            .id(egui::Id::new("vexor_shortcuts"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .open(&mut shortcuts_open)
+            .show(ctx, |ui| {
+                shortcut_section(
+                    ui,
+                    "Global",
+                    &[
+                        ("Ctrl/Cmd + 1…8", "Switch workspace tabs"),
+                        ("Ctrl/Cmd + K or F", "Focus VQL / history filter"),
+                        ("Ctrl/Cmd + Shift + R", "Refresh history and findings"),
+                        ("F1 or ?", "Show or hide this shortcut panel"),
+                        ("Esc", "Close help, toast, or selected flow detail"),
+                    ],
+                );
+                shortcut_section(
+                    ui,
+                    "Proxy / HTTP History",
+                    &[
+                        ("Ctrl/Cmd + R", "Send selected flow to Repeater"),
+                        ("Ctrl/Cmd + I", "Send selected flow to Intruder"),
+                        ("Ctrl/Cmd + Shift + C", "Copy selected flow URL"),
+                        ("↑ / ↓", "Select previous / next visible flow"),
+                        ("Click a column header", "Sort all matching flows; click again to invert"),
+                    ],
+                );
+                shortcut_section(
+                    ui,
+                    "Repeater",
+                    &[
+                        ("Ctrl/Cmd + Space", "Send current request"),
+                        ("Ctrl/Cmd + Enter", "Send current request"),
+                        ("Ctrl/Cmd + T", "Create a new Repeater tab"),
+                    ],
+                );
+                shortcut_section(
+                    ui,
+                    "Browsers",
+                    &[("Ctrl/Cmd + L", "Focus the browser address bar")],
+                );
+            });
+        self.shortcuts_open = shortcuts_open;
+
         let mut theme_open = self.theme_editor_open;
         let mut theme_changed = false;
         egui::Window::new("Custom theme")
@@ -665,4 +822,20 @@ impl eframe::App for VexorApp {
             self.apply_theme(ctx);
         }
     }
+}
+
+fn shortcut_section(ui: &mut egui::Ui, title: &str, rows: &[(&str, &str)]) {
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).strong().color(accent(ui)));
+    egui::Grid::new(format!("shortcuts_{title}"))
+        .num_columns(2)
+        .spacing([18.0, 5.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for (keys, description) in rows {
+                ui.label(RichText::new(*keys).monospace().strong());
+                ui.label(RichText::new(*description).color(text_muted(ui)));
+                ui.end_row();
+            }
+        });
 }

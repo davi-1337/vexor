@@ -42,6 +42,8 @@ The current live engine, when present, has an API record in `~/.vexor/api.json` 
 
 Do not print the token. The CLI and MCP client read this file automatically.
 
+**MCP fallback trap:** `vexor mcp` attaches only when the file's API answers its health check. If `api.json` exists but that engine is dead, MCP can start an embedded engine for the resolved project and overwrite `api.json`, creating a second session that does not contain the human's browsers or current tabs. Before starting/restarting an MCP client, verify the intended engine with `vexor status`/the CLI. If it is dead, report and restart the real GUI/daemon; do not assume a successful MCP start means you attached to the human's session. This exact failure mode is covered in [references/troubleshooting.md](references/troubleshooting.md).
+
 ### First calls for every new task
 
 1. `vexor_status` with `{}`.
@@ -326,7 +328,7 @@ Payload:
 {
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer USER_B_TOKEN\r\nAccept: application/json\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true, "max_response_bytes": 67108864 }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true, "max_response_bytes": 67108864 }
 }
 ```
 
@@ -360,7 +362,7 @@ Send with the returned tab ID:
   "tab_id": "TAB_ID",
   "target": { "host": "api.target.example.com", "port": 443, "tls": true },
   "raw_request": "GET /v1/account/123 HTTP/1.1\r\nHost: api.target.example.com\r\nAuthorization: Bearer USER_B_TOKEN\r\n\r\n",
-  "options": { "timeout_ms": 30000, "update_content_length": true }
+  "options": { "timeout_ms": 30000, "normalize_line_endings": true, "update_content_length": true }
 }
 ```
 
@@ -373,9 +375,29 @@ List saved tabs with `vexor_repeater_tabs`. Keep tab names meaningful; they are 
 - Use CRLF line endings in JSON as `\r\n`.
 - Include required `Authorization`, `Cookie`, `Content-Type`, `Accept`, and CSRF headers from the captured flow.
 - Include the body exactly; let `update_content_length` recalculate unless testing a malformed length.
+- Choose line-ending behavior explicitly: `normalize_line_endings: true` for conventional CRLF requests; `false` to preserve LF-only or mixed bytes.
 - Match `target.tls` and port to the URL scheme.
 - Use `options.sni` when TLS SNI must differ from the target host.
 - Raw Repeater is HTTP/1.1; do not claim it reproduces HTTP/2-specific framing.
+
+### Exact wire and request-smuggling mode
+
+The GUI Repeater exposes **Raw**, **Escaped**, and **Hex** request views. Use Escaped to see `\r`, `\n`, `\0`, `\t`, and non-printable `\xNN` bytes; use Hex to inspect the full byte sequence. The History `Hex` tabs show full request/response bytes, and the `Req CL` / `Resp CL` columns surface Content-Length and Transfer-Encoding anomalies.
+
+For ordinary requests, use **Safe auto**: normalize CRLF and recalculate Content-Length. For smuggling, parser-differential, or deliberately malformed requests, use **Exact wire** or MCP:
+
+```json
+"options": {
+  "timeout_ms": 30000,
+  "normalize_line_endings": false,
+  "update_content_length": false,
+  "max_response_bytes": 67108864
+}
+```
+
+With both options false, the raw client writes precisely the supplied bytes. With only normalization false, existing line endings are preserved while Content-Length is updated. With only Content-Length false, headers are normalized but the length stays as written. Rows with duplicate CL or a present Transfer-Encoding are highlighted amber in History.
+
+The CLI equivalents are `vexor http --exact` and `vexor repeater ... --exact`. Exact mode bypasses the safety normalization; use it only on authorized targets and keep the request rate controlled. A malformed request may not produce a citable flow if it cannot be parsed for history, so inspect `entry.flow_id` and `entry.error`.
 
 Full details: [references/mcp-tools.md](references/mcp-tools.md).
 

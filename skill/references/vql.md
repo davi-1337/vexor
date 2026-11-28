@@ -84,7 +84,8 @@ resp:"access_token" mime:json browser:b2 scope:true
 - Parentheses at a token boundary group expressions. Parentheses inside a word (for
   example regex groups) are kept as part of the value; whitespace resets that nesting.
   Quote regexes that contain spaces or ambiguous parentheses.
-- Key names are case-insensitive. String matching is case-insensitive.
+- Key names are case-insensitive. String matching is case-insensitive for `:`/`=`/`!=`
+  (ASCII folding); regexes are compiled with `(?i)`.
 - `key:` with an empty value is a contains-empty test and matches everything. Do not use
   it as "field present"; use `has:...` or a positive value.
 
@@ -104,6 +105,8 @@ Important details:
   Prefer `host=api.target.example.com` when exactness matters.
 - For header fields, any matching header line satisfies a positive operator. `!=` means
   "no header line contains the value". Prefer `-reqheader:"x-csrf-token"` for absence.
+- For the multi-valued `tag` field, a positive operator matches any tag. `tag!=x` is true
+  if any tag differs from `x`, so use `-tag:x` to mean "no tag matches x".
 - Boolean values are false for `false`, `no`, `0`, `n` (case-insensitive); any other
   value is true. `!=` inverts the boolean comparison.
 - A numeric field that is absent (pending response, no duration) never matches a numeric
@@ -157,7 +160,8 @@ Important details:
 | `tags` / `tag` | At least one tag exists |
 | `error` | An error string exists |
 
-Anything else in `has:` is false. There is no `notes:` text field, no `host:port`
+Anything else in `has:` is false. `has` ignores the operator; negate the whole term with
+`-has:resp` or `not has:note`. There is no `notes:` text field, no `host:port`
 combination, and no `workspace`/`project` field: projects are isolated by the active
 project, not filtered inside one query.
 
@@ -169,7 +173,7 @@ These load the complete flow from SQLite.
 |---|---|---|
 | `req` | Raw HTTP/1.1-style request: request line, headers, body. HTTP/2/3 is normalized to HTTP/1.1 and a `Host` header is synthesized if absent | Scans headers and raw body |
 | `reqbody` | Decoded request body only (`Content-Encoding` removed) | Narrower than `req` |
-| `resp` | Decoded raw response: status line, headers, body. `Content-Encoding` is removed when it changes the body and `Content-Length` is adjusted | Scans all headers plus body; expensive |
+| `resp` | Decoded raw response: status line, headers, body. `Content-Encoding` is removed when decoding changes the body and `Content-Length` is adjusted; unsupported encodings fall back to raw bytes | Scans all headers plus body; expensive |
 | `body` | Decoded response body only | Preferred over `resp` for body-only searches |
 | `header` | Request **and** response header lines formatted as `Name: value` | Scans both directions |
 | `reqheader` | Request header lines only | Narrower than `header` |
@@ -441,18 +445,18 @@ wrong identity/object and the negative control behaves as expected.
 
 | Anti-pattern | Problem | Correct approach |
 |---|---|---|
-| `status!=2xx` | Numeric minus-class comparison returns true for every flow | `-status:2xx` |
+| `status!=2xx` | Numeric minus-class comparison returns true for every completed flow | `-status:2xx` |
 | `host:example.com` | Substring also matches lookalike domains | `host=example.com` or scope |
-| `browser:b1` for "all browser traffic" | It excludes unattributed Logger/Repeater/Intruder flows | `source:proxy` when you mean proxy traffic; list browser IDs explicitly |
+| `browser:b1` for "all browser traffic" | It excludes unattributed Logger/Repeater/Intruder flows, and `b1` also matches `b10` | `browser=b1` for one exact ID; `source:proxy` when you mean proxy traffic |
 | `browser:` (empty value) | Contains-empty matches every flow | Use positive IDs or source terms |
 | `mime:` (empty value) | Matches everything | Use a concrete MIME or `has:resp` |
 | `resp:"token"` first in a broad query | Loads and scans every body | Narrow with host/path/status/source first |
 | `header:"cookie"` | Scans both directions | `reqheader:"cookie"` or `respheader:"set-cookie"` |
 | `param:redirect_uri=https://...` | `param` matches names, not values | `param:redirect_uri` then inspect the flow |
 | `notes:"admin"` | No notes text field exists | `has:notes` then `vexor_flow_get` |
-| `path:"foo bar"` | Fine, but `"path:foo bar"` quotes the whole term and becomes a URL phrase | Quote only the value |
+| `"path:foo bar"` | Quoting the whole term makes it a bare URL phrase, not a `path` term | Quote only the value: `path:"foo bar"` |
 | `a or b and c` | AND binds tighter than OR | Parenthesize |
 | Huge `limit` / no pagination | Floods context and hides the evidence | Count with `limit:0`, page small, fetch exact IDs |
-| Regex with nested quantifiers | No backtracking guard; can stall on long bodies | Anchor and keep regexes simple |
+| Large unanchored regex over full bodies | Each candidate scans bytes; many full-body candidates multiply cost | Anchor and simplify; narrow with summary fields first |
 | Searching binary with text terms | Lossy UTF-8 conversion | Inspect metadata or decode explicitly |
 | Citing flow IDs from another project | IDs are project-local and can collide | Verify `vexor_status.project`, re-query in the active project |

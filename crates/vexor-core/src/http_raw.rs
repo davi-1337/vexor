@@ -132,8 +132,97 @@ pub fn parse_request(raw: &[u8], target: &Target) -> Result<HttpRequest> {
     })
 }
 
-/// Normalizes the head to CRLF and (optionally) recomputes `Content-Length`.
-pub fn prepare(raw: &[u8], update_content_length: bool) -> Vec<u8> {
+/// Returns the end of the head (excluding the blank-line separator) and the first body byte.
+fn head_span(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = find(raw, b"\r\n\r\n") {
+        Some((pos, pos + 4))
+    } else {
+        find(raw, b"\n\n").map(|pos| (pos, pos + 2))
+    }
+}
+
+fn starts_with_ascii_case(line: &[u8], prefix: &[u8]) -> bool {
+    line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Rewrites Content-Length while preserving the request's existing line endings and body.
+fn update_content_length_exact(raw: &mut Vec<u8>) {
+    let Some((head_end, body_start)) = head_span(raw) else {
+        return;
+    };
+    let head = raw[..head_end].to_vec();
+    let body_len = raw.len().saturating_sub(body_start);
+    let head_text = String::from_utf8_lossy(&head);
+    let mut lines = head_text.lines();
+    let request_line = lines.next().unwrap_or("").trim_end_matches('\r');
+    let method = request_line
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let has_content_length = lines.clone().any(|line| {
+        starts_with_ascii_case(line.trim_end_matches('\r').as_bytes(), b"content-length:")
+    });
+    let chunked = lines.any(|line| {
+        let line = line.trim_end_matches('\r').to_ascii_lowercase();
+        line.starts_with("transfer-encoding:") && line.contains("chunked")
+    });
+    let needs_content_length = !chunked
+        && (body_len > 0 || matches!(method.as_str(), "POST" | "PUT" | "PATCH"));
+    if chunked || (!has_content_length && !needs_content_length) {
+        return;
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + 32);
+    let mut position = 0usize;
+    while position < head.len() {
+        let line_feed = find(&head[position..], b"\n");
+        let line_end = line_feed.map(|offset| position + offset).unwrap_or(head.len());
+        let content_end = if line_end > position && head[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let ending_end = if line_feed.is_some() { line_end + 1 } else { line_end };
+        let content = &head[position..content_end];
+        if starts_with_ascii_case(content, b"content-length:") {
+            out.extend_from_slice(b"Content-Length: ");
+            out.extend_from_slice(body_len.to_string().as_bytes());
+        } else {
+            out.extend_from_slice(content);
+        }
+        out.extend_from_slice(&head[content_end..ending_end]);
+        position = ending_end;
+    }
+
+    if !has_content_length {
+        let separator: &[u8] = if find(&head, b"\r\n").is_some() { b"\r\n" } else { b"\n" };
+        if !out.ends_with(b"\n") {
+            out.extend_from_slice(separator);
+        }
+        out.extend_from_slice(format!("Content-Length: {body_len}").as_bytes());
+    }
+    out.extend_from_slice(&raw[head_end..]);
+    *raw = out;
+}
+
+/// Prepares a request for the wire.
+///
+/// - `normalize_line_endings`: rewrite the head with CRLF separators.
+/// - `update_content_length`: recompute `Content-Length` unless chunked. When normalization is
+///   disabled this preserves the existing line endings and updates only the header value.
+///
+/// With both options disabled the original bytes are sent verbatim, including malformed
+/// separators, duplicate headers, and an incorrect or missing `Content-Length`.
+pub fn prepare(raw: &[u8], normalize_line_endings: bool, update_content_length: bool) -> Vec<u8> {
+    if !normalize_line_endings {
+        let mut out = raw.to_vec();
+        if update_content_length {
+            update_content_length_exact(&mut out);
+        }
+        return out;
+    }
+
     let (head, body) = split_head(raw);
     let head = String::from_utf8_lossy(head);
     let mut lines: Vec<String> = head.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
@@ -162,8 +251,12 @@ pub fn prepare(raw: &[u8], update_content_length: bool) -> Vec<u8> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SendOptions {
     pub timeout_ms: u64,
+    /// Normalize request line endings to CRLF and reconstruct the head.
+    pub normalize_line_endings: bool,
+    /// Recompute Content-Length. Disable for exact/malformed wire tests.
     pub update_content_length: bool,
     /// Override SNI (defaults to the target host).
     pub sni: Option<String>,
@@ -172,7 +265,13 @@ pub struct SendOptions {
 
 impl Default for SendOptions {
     fn default() -> Self {
-        SendOptions { timeout_ms: 30_000, update_content_length: true, sni: None, max_response_bytes: 64 * 1024 * 1024 }
+        SendOptions {
+            timeout_ms: 30_000,
+            normalize_line_endings: true,
+            update_content_length: true,
+            sni: None,
+            max_response_bytes: 64 * 1024 * 1024,
+        }
     }
 }
 
@@ -242,7 +341,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Sends raw request bytes to `target` and reads one response.
 pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<RawExchange> {
-    let bytes = prepare(raw, opts.update_content_length);
+    let bytes = prepare(raw, opts.normalize_line_endings, opts.update_content_length);
     let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
     let timeout = Duration::from_millis(opts.timeout_ms.max(100));
     let start = Instant::now();
@@ -410,8 +509,49 @@ mod tests {
     #[test]
     fn prepare_fixes_length_and_crlf() {
         let raw = b"POST /x HTTP/1.1\nHost: a\nContent-Length: 1\n\nhello";
-        let out = prepare(raw, true);
+        let out = prepare(raw, true, true);
         assert_eq!(out, b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello");
+    }
+
+    #[test]
+    fn prepare_exact_wire_preserves_bytes() {
+        let raw = b"POST /x HTTP/1.1\nHost: a\nContent-Length: 1\n\nhello";
+        let out = prepare(raw, false, false);
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn prepare_exact_wire_can_update_only_content_length() {
+        let raw = b"POST /x HTTP/1.1\nHost: a\nContent-Length: 1\n\nhello";
+        let out = prepare(raw, false, true);
+        assert_eq!(out, b"POST /x HTTP/1.1\nHost: a\nContent-Length: 5\n\nhello");
+    }
+
+    #[test]
+    fn prepare_exact_wire_inserts_missing_content_length() {
+        let raw = b"POST /x HTTP/1.1\r\nHost: a\r\n\r\nhello";
+        let out = prepare(raw, false, true);
+        assert_eq!(out, b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello");
+    }
+
+    #[test]
+    fn prepare_exact_wire_rewrites_duplicate_lengths_and_preserves_crlf() {
+        let raw = b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nhello";
+        let out = prepare(raw, false, true);
+        assert_eq!(
+            out,
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+        );
+    }
+
+    #[test]
+    fn old_send_options_deserialize_with_safe_defaults() {
+        let options: SendOptions = serde_json::from_str(
+            r#"{"timeout_ms":1500,"update_content_length":false,"sni":null,"max_response_bytes":1024}"#,
+        )
+        .unwrap();
+        assert!(options.normalize_line_endings);
+        assert!(!options.update_content_length);
     }
 
     #[test]
@@ -428,6 +568,45 @@ mod tests {
         assert_eq!(Target::parse("https://a.com").unwrap(), Target::new("a.com", 443, true));
         assert_eq!(Target::parse("http://a.com:8080/x").unwrap(), Target::new("a.com", 8080, false));
         assert_eq!(Target::parse("a.com:8443").unwrap(), Target::new("a.com", 8443, true));
+    }
+
+    #[tokio::test]
+    async fn exact_wire_roundtrip_sends_lf_verbatim() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let raw = b"POST /smuggle HTTP/1.1\nHost: localhost\nContent-Length: 1\n\nhello";
+        let expected = raw.to_vec();
+        let expected_len = expected.len();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while captured.len() < expected_len {
+                let len = socket.read(&mut chunk).await.unwrap();
+                if len == 0 {
+                    break;
+                }
+                captured.extend_from_slice(&chunk[..len]);
+            }
+            let _ = tx.send(captured);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let options = SendOptions {
+            normalize_line_endings: false,
+            update_content_length: false,
+            ..SendOptions::default()
+        };
+        let exchange = send(&Target::new("127.0.0.1", port, false), raw, &options).await.unwrap();
+        assert_eq!(exchange.response.status, 200);
+        assert_eq!(rx.await.unwrap(), expected);
     }
 
     #[tokio::test]

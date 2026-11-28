@@ -6,7 +6,7 @@ use egui_extras::{Column, TableBuilder};
 use vexor_core::config::{MatchReplaceRule, Settings};
 use vexor_core::http_raw::{parse_request, Target};
 use vexor_core::intercept::{InterceptAction, InterceptItem, InterceptPhase, InterceptResolution};
-use vexor_core::model::{Flow, FlowId, FlowSummary, HttpResponse, WsMessage};
+use vexor_core::model::{Flow, FlowId, FlowSort, FlowSummary, HttpResponse, WsMessage};
 use vexor_core::sitemap::SiteMapNode;
 use vexor_core::VexorEngine;
 use vexor_server::to_curl;
@@ -35,6 +35,26 @@ enum DetailPane {
     Notes,
 }
 
+#[derive(Clone, Copy)]
+struct HistoryColumn {
+    sort: FlowSort,
+    default_desc: bool,
+}
+
+const HISTORY_COLUMNS: [HistoryColumn; 11] = [
+    HistoryColumn { sort: FlowSort::Id, default_desc: true },
+    HistoryColumn { sort: FlowSort::Source, default_desc: false },
+    HistoryColumn { sort: FlowSort::Method, default_desc: false },
+    HistoryColumn { sort: FlowSort::Host, default_desc: false },
+    HistoryColumn { sort: FlowSort::Path, default_desc: false },
+    HistoryColumn { sort: FlowSort::Status, default_desc: true },
+    HistoryColumn { sort: FlowSort::RequestLength, default_desc: true },
+    HistoryColumn { sort: FlowSort::Length, default_desc: true },
+    HistoryColumn { sort: FlowSort::Mime, default_desc: false },
+    HistoryColumn { sort: FlowSort::Time, default_desc: true },
+    HistoryColumn { sort: FlowSort::Title, default_desc: false },
+];
+
 pub struct ProxyTabState {
     pub subtab: ProxySubTab,
     // Intercept
@@ -48,6 +68,9 @@ pub struct ProxyTabState {
     pub scope_only: bool,
     pub limit: usize,
     pub offset: usize,
+    pub sort: FlowSort,
+    pub sort_desc: bool,
+    pub scroll_to_selected: bool,
     pub flows: Vec<FlowSummary>,
     pub total_flows: usize,
     pub selected_flow_id: Option<FlowId>,
@@ -80,6 +103,9 @@ impl ProxyTabState {
             scope_only: s.history_only_in_scope,
             limit: 250,
             offset: 0,
+            sort: FlowSort::Id,
+            sort_desc: true,
+            scroll_to_selected: false,
             flows: Vec::new(),
             total_flows: 0,
             selected_flow_id: None,
@@ -137,7 +163,14 @@ impl ProxyTabState {
     }
 
     pub fn refresh_flows(&mut self, engine: &VexorEngine) {
-        match engine.query_flows(&self.query, self.limit, self.offset, self.scope_only) {
+        match engine.query_flows_sorted(
+            &self.query,
+            self.limit,
+            self.offset,
+            self.scope_only,
+            self.sort,
+            self.sort_desc,
+        ) {
             Ok((flows, total)) => {
                 self.flows = flows;
                 self.total_flows = total;
@@ -377,7 +410,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
             });
         });
 
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             http_code_editor(ui, &mut app.proxy_state.intercept_raw_edit, 28);
         });
     });
@@ -603,25 +636,73 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let rows = &app.proxy_state.flows;
         let selected_id = app.proxy_state.selected_flow_id;
         let dark = is_dark(ui);
+        let selected_row = app
+            .proxy_state
+            .selected_flow_id
+            .and_then(|id| rows.iter().position(|flow| flow.id == id));
+        let mut new_sort: Option<(FlowSort, bool)> = None;
+        let table_max_height = (ui.available_height() - 44.0).max(140.0);
 
-        TableBuilder::new(ui)
+        let mut table = TableBuilder::new(ui)
+            .id_salt("http_history")
             .striped(true)
             .resizable(true)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::initial(52.0).at_least(40.0)) // #
-            .column(Column::initial(58.0).at_least(45.0)) // Browser/Src
-            .column(Column::initial(64.0).at_least(50.0)) // Method
-            .column(Column::initial(180.0).at_least(90.0)) // Host
-            .column(Column::remainder().at_least(180.0)) // Path
-            .column(Column::initial(58.0).at_least(48.0)) // Status
-            .column(Column::initial(72.0).at_least(55.0)) // Length
-            .column(Column::initial(64.0).at_least(48.0)) // MIME
-            .column(Column::initial(68.0).at_least(50.0)) // Time
-            .column(Column::initial(140.0).at_least(70.0)) // Title / Tags
+            .auto_shrink([false, false])
+            .max_scroll_height(table_max_height)
+            .column(Column::initial(44.0).at_least(36.0)) // #
+            .column(Column::initial(52.0).at_least(40.0)) // Browser/Src
+            .column(Column::initial(58.0).at_least(45.0)) // Method
+            .column(Column::initial(150.0).at_least(80.0)) // Host
+            .column(Column::remainder().at_least(120.0)) // Path
+            .column(Column::initial(50.0).at_least(42.0)) // Status
+            .column(Column::initial(60.0).at_least(46.0)) // Req Content-Length
+            .column(Column::initial(64.0).at_least(48.0)) // Resp Content-Length
+            .column(Column::initial(58.0).at_least(40.0)) // MIME
+            .column(Column::initial(60.0).at_least(44.0)) // Time
+            .column(Column::initial(110.0).at_least(60.0)); // Title / Tags
+        if app.proxy_state.scroll_to_selected {
+            if let Some(row) = selected_row {
+                table = table.scroll_to_row(row, Some(egui::Align::Center));
+            }
+        }
+        table
             .header(26.0, |mut header| {
-                for h in ["#", "Src", "Method", "Host", "Path", "Status", "Length", "MIME", "Time", "Title / Tags"] {
+                for column in HISTORY_COLUMNS {
                     header.col(|ui| {
-                        ui.strong(h);
+                        let active = app.proxy_state.sort == column.sort;
+                        let arrow = if active {
+                            if app.proxy_state.sort_desc { " ▼" } else { " ▲" }
+                        } else {
+                            " ↕"
+                        };
+                        let color = if active { crate::theme::accent(ui) } else { text_muted(ui) };
+                        let button = egui::Button::new(
+                            RichText::new(format!("{}{arrow}", column.sort.label()))
+                                .color(color)
+                                .strong(),
+                        )
+                        .frame(false)
+                        .fill(Color32::TRANSPARENT)
+                        .min_size(egui::vec2(ui.available_width(), 22.0));
+                        let response = ui.add(button);
+                        if response.clicked() {
+                            let descending = if active {
+                                !app.proxy_state.sort_desc
+                            } else {
+                                column.default_desc
+                            };
+                            new_sort = Some((column.sort, descending));
+                        }
+                        response.on_hover_text(if active {
+                            if app.proxy_state.sort_desc {
+                                "Sorted descending — click for ascending"
+                            } else {
+                                "Sorted ascending — click for descending"
+                            }
+                        } else {
+                            "Click to sort all matching flows by this column"
+                        });
                     });
                 }
             })
@@ -686,11 +767,11 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                             click_select = Some(f.id);
                         }
                         r.context_menu(|ui| {
-                            if ui.button("Send to Repeater").clicked() {
+                            if ui.button("Send to Repeater    Ctrl+R").clicked() {
                                 to_repeater = Some(f.id);
                                 ui.close_menu();
                             }
-                            if ui.button("Send to Intruder").clicked() {
+                            if ui.button("Send to Intruder    Ctrl+I").clicked() {
                                 to_intruder = Some(f.id);
                                 ui.close_menu();
                             }
@@ -738,8 +819,33 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                     });
                     row.col(|ui| {
                         cell_paint(ui);
-                        let l = f.resp_len.map(|n| format!("{n}")).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(l).monospace().color(text_muted(ui)));
+                        let suspicious = f.req_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
+                            || f.req_transfer_encoding.is_some();
+                        let value = f.req_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
+                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
+                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
+                            "Request Content-Length: {}\nRequest body: {} B\nTransfer-Encoding: {}\nHTTP version: {}\nScheme: {}",
+                            f.req_content_length.as_deref().unwrap_or("(missing)"),
+                            f.req_len,
+                            f.req_transfer_encoding.as_deref().unwrap_or("(none)"),
+                            f.http_version,
+                            f.scheme,
+                        ));
+                    });
+                    row.col(|ui| {
+                        cell_paint(ui);
+                        let suspicious = f.resp_content_length.as_deref().map(|v| v.contains('|')).unwrap_or(false)
+                            || f.resp_transfer_encoding.is_some();
+                        let value = f.resp_content_length.as_deref().unwrap_or("-").replace(" | ", "+");
+                        let color = if suspicious { AMBER } else { ui.visuals().text_color() };
+                        ui.label(RichText::new(value).monospace().color(color)).on_hover_text(format!(
+                            "Response Content-Length: {}\nResponse body: {} B\nTransfer-Encoding: {}\nContent-Encoding: {}\nMIME: {}",
+                            f.resp_content_length.as_deref().unwrap_or("(missing)"),
+                            f.resp_len.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
+                            f.resp_transfer_encoding.as_deref().unwrap_or("(none)"),
+                            f.resp_content_encoding.as_deref().unwrap_or("(none)"),
+                            f.mime.as_deref().unwrap_or("(unknown)"),
+                        ));
                     });
                     row.col(|ui| {
                         cell_paint(ui);
@@ -762,6 +868,16 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                     });
                 });
             });
+
+        app.proxy_state.scroll_to_selected = false;
+
+        if let Some((sort, descending)) = new_sort {
+            app.proxy_state.sort = sort;
+            app.proxy_state.sort_desc = descending;
+            app.proxy_state.offset = 0;
+            app.proxy_state.scroll_to_selected = false;
+            app.proxy_state.refresh_flows(&app.engine);
+        }
 
         if let Some(id) = click_select {
             app.proxy_state.select_flow(&app.engine, id);
@@ -868,19 +984,54 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
             if ui.small_button("Copy cURL").clicked() {
                 ui.output_mut(|o| o.copied_text = to_curl(&flow.request));
             }
-            if ui.small_button("-> Intruder").clicked() {
+            if ui.small_button("-> Intruder").on_hover_text("Send flow to Intruder · Ctrl/Cmd+I").clicked() {
                 app.send_flow_to_intruder(flow.id);
             }
-            if ui.small_button(RichText::new("-> Repeater").color(crate::theme::accent(ui))).clicked() {
+            if ui
+                .small_button(RichText::new("-> Repeater").color(crate::theme::accent(ui)))
+                .on_hover_text("Send flow to Repeater · Ctrl/Cmd+R")
+                .clicked()
+            {
                 app.send_flow_to_repeater(flow.id);
             }
         });
+    });
+    ui.horizontal_wrapped(|ui| {
+        mini_badge(ui, &flow.request.http_version, text_muted(ui));
+        ui.label(RichText::new(format!("req body {} B", flow.request.body.len())).small().color(TEXT_MUTED));
+        if let Some(cl) = flow.request.header("content-length") {
+            mini_badge(ui, &format!("req CL {cl}"), AMBER);
+        }
+        if let Some(te) = flow.request.header("transfer-encoding") {
+            mini_badge(ui, &format!("req TE {te}"), RED);
+        }
+        if let Some(resp) = &flow.response {
+            ui.separator();
+            mini_badge(ui, &resp.http_version, text_muted(ui));
+            ui.label(RichText::new(format!("resp body {} B", resp.body.len())).small().color(TEXT_MUTED));
+            if let Some(cl) = resp.header("content-length") {
+                mini_badge(ui, &format!("resp CL {cl}"), AMBER);
+            }
+            if let Some(te) = resp.header("transfer-encoding") {
+                mini_badge(ui, &format!("resp TE {te}"), RED);
+            }
+            if let Some(ce) = resp.header("content-encoding") {
+                mini_badge(ui, &format!("CE {ce}"), ACCENT_CYAN);
+            }
+        }
+        if let Some(err) = &flow.error {
+            mini_badge(ui, "ERROR", RED);
+            ui.label(RichText::new(err).small().color(RED));
+        }
     });
     ui.separator();
 
     match app.proxy_state.detail_pane {
         DetailPane::Split => {
+            let pane_height = ui.available_height();
             ui.columns(2, |cols| {
+                cols[0].set_min_height(pane_height);
+                cols[1].set_min_height(pane_height);
                 if let Some(a) = render_request_viewer(&mut cols[0], "hist", &flow.request, &mut app.proxy_state.req_view) {
                     act = Some(a);
                 }

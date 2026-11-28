@@ -336,7 +336,8 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
-                        "update_content_length": { "type": "boolean", "default": true },
+                        "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
+                        "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },
                         "max_response_bytes": { "type": "integer", "default": 67108864 }
                     }
@@ -364,7 +365,8 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
-                        "update_content_length": { "type": "boolean", "default": true },
+                        "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
+                        "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },
                         "max_response_bytes": { "type": "integer", "default": 67108864 }
                     }
@@ -388,7 +390,8 @@ fn tool_defs() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "timeout_ms": { "type": "integer", "default": 30000 },
-                        "update_content_length": { "type": "boolean", "default": true },
+                        "normalize_line_endings": { "type": "boolean", "default": true, "description": "Rebuild request headers with CRLF. Set false to preserve typed line endings." },
+                        "update_content_length": { "type": "boolean", "default": true, "description": "Recalculate Content-Length. Set false for exact or malformed wire tests." },
                         "sni": { "type": "string" },
                         "max_response_bytes": { "type": "integer", "default": 67108864 }
                     }

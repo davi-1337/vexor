@@ -152,8 +152,9 @@ Notes:
   writes it as the active project in `state.json`, which can desync the human's state.
 - `lsof`, `ps`, `curl`, and `openssl` are observational. Do not pipe their output into
   `xargs kill` or similar.
-- `curl`/`openssl` create a proxy flow. That is acceptable for diagnosis but it will
-  appear in history; annotate or ignore it, do not delete it.
+- The `curl` check creates a proxy flow; `openssl s_client` may only produce a
+  CONNECT/tunnel and handshake log. Either is acceptable for diagnosis; do not delete the
+  resulting record.
 
 ### 7. Classify before fixing
 
@@ -185,6 +186,7 @@ separately and requires consent when it changes shared state.
 | Flow ID returns different data | Flow IDs are project-local | Status project; fetch the flow and compare host/path | Re-establish evidence in the active project; never cite the old ID |
 | Scope seems reset | Scope is per project; new project inherits only proxy bind defaults | `vexor scope show`; status project | Re-apply the intended scope explicitly, preserving existing patterns |
 | `state.json` active project disagrees with status | CLI `--project` wrote `state.json`, or an engine is serving another project | Compare `state.json`, API `project`, and status | Restart/switch explicitly. Do not edit files by hand |
+| Started with `--project X` but status shows `Y` | With a live `api.json`, MCP/CLI attach to the running engine regardless of the requested project; the explicit project mainly selects paths for an embedded engine | Status `project`; how the client was launched; `state.json` | Omit `--project` for live attach; use `vexor_project_switch` when a project change is intended. Restarting the client does not change the live project |
 | Project switch closed browsers/tabs | By design: switch stops all browsers and forwards intercepts | Status browsers empty; logs | Re-launch and re-login only with consent; explain the side effect |
 | Finding created in the wrong project | Active project changed mid-task | `findings_list` in both projects; status project | Do not delete/copy blindly; verify with the human and recreate in the correct project if authorized |
 
@@ -194,7 +196,7 @@ separately and requires consent when it changes shared state.
 |---|---|---|---|
 | `vexor_browser_detect` returns no executables | No Chromium-family browser installed; PATH/standard paths empty; invalid `VEXOR_BROWSER` | Detect output; `echo "$VEXOR_BROWSER"`; check the known install path | Install a supported browser or configure `browser_executable` in Vexor settings; do not silently install |
 | Launch: "No compatible Chromium/Chrome/Brave/Edge browser found" | Detection failed or explicit `executable` is wrong/nonexistent | Detect output; test the executable path exists | Pin a valid detected path, or report the missing browser |
-| Launch: "timed out waiting for Chrome DevTools endpoint on port N" | Profile lock/singleton, Chrome crashed, wrong executable, headed launch with no display, quarantine/permissions | `vexor_browser_list`; `ps aux | rg -- '--user-data-dir=<DATA_DIR>'`; logs; try detection | Use a distinct `data_dir`; close the other Chrome **with consent**; use `headless:true` on a server; verify the executable. Do not delete the profile |
+| Launch: "timed out waiting for Chrome DevTools endpoint on port N" | Profile lock/singleton, Chrome crashed, wrong executable, headed launch with no display, quarantine/permissions | `vexor_browser_list`; `ps aux \| rg -- '--user-data-dir=<DATA_DIR>'`; logs; try detection | Use a distinct `data_dir`; close the other Chrome **with consent**; use `headless:true` on a server; verify the executable. Do not delete the profile |
 | Browser registers then `running:false` | Chrome exited immediately (lock, display, crash) | Logs; `ps`; status browser entry | Relaunch with a new profile/headless setting; report if it persists |
 | Human cannot see the browser | `headless` defaults to `true`; they are looking at another window | Browser list `headless`; snapshot/screenshot still work | Relaunch headed (`headless:false`) for human interaction, or use an existing visible browser. Do not make a headless browser appear visible by editing state |
 | Same profile is used by two identities | Incorrect `data_dir` choice | Browser list `data_dir` values | Use distinct profiles (`user-a`, `user-b`); change only the browser you own |
@@ -233,7 +235,7 @@ separately and requires consent when it changes shared state.
 | Pagination misses flows or repeats them | Live capture shifts offsets; newest-first order | Compare `total`; check `id` ranges; small pages | Page by `id` ranges or fetch exact IDs instead of large offsets |
 | `limit` seems ignored | API caps at 2000; MCP defaults 50; `limit:0` returns only total | Response `flows` length and `total` | Use legal limits and explicit pagination |
 | `total` > returned flows | Normal: `limit` applies after matching | `total`, `flows.length`, `offset` | Page or narrow the query |
-| Regex query is slow or stalls | Complex/nested regex over many full bodies | Query shape; candidate count via cheap prefix | Anchor and simplify; narrow with summary fields first |
+| Regex query is slow | Large/unanchored regex over many full bodies; each candidate is scanned | Query shape; candidate count via a cheap prefix | Anchor and simplify; narrow with summary fields first |
 | Notes text not found | There is no `notes:` field | Query; `has:notes` | Use `has:notes` then fetch flows; notes are not full-text searchable |
 | Quoted phrase returns nothing | Quoting the whole term makes it a URL phrase | Compare `path:"foo bar"` vs `"path:foo bar"` | Quote only the value |
 | `param:x` misses JSON/multipart values | `param` matches names, not values; nested/array JSON is not parsed | `flow_get` request body | Inspect the body directly; narrow with `reqbody:` |
@@ -275,8 +277,8 @@ separately and requires consent when it changes shared state.
 | `flow.response` is null, `flow.error` is null | Request is still pending or was recorded before a response | Wait briefly; re-fetch; check browser still loading | Treat as pending; do not cite as evidence |
 | `flow.response` null, `flow.error` set | TLS/connection/stream error, or dropped by Intercept | Read the error text; logs; intercept list | Diagnose the error; a dropped flow is not server behavior evidence |
 | `ws:true` | WebSocket handshake; frames are separate | `flow_ws_messages`; handshake status 101 | Use the handshake flow + frames, not a body |
-| `resp_raw` is an empty string | Response exists but has no body (HEAD/204/304/empty body) | `flow.response.status`, headers, `len` | Expected; inspect headers/status |
-| `resp_raw` null and `flow.response` exists | Rare client/rendering mismatch; response body may be absent | `flow.response.status`, `len`, decoded fields | Re-fetch; inspect entry response in the raw JSON |
+| `resp_raw` shows headers but no body | Response exists with an empty body (HEAD/204/304 or a genuinely empty body) | `flow.response.status`, headers, `len`, `resp_body_decoded` | Expected; inspect headers/status |
+| `resp_body_decoded` looks like binary garbage | Unsupported `Content-Encoding` (decoding falls back to raw bytes) or genuinely binary content | `Content-Encoding`; `flow.response.body` is base64 | Inspect the encoding and use base64/hex deliberately; do not treat it as readable text |
 | 404 flow not found | Deleted flow or wrong project | Status project; search by ID | Re-collect evidence; never invent an ID |
 | Response body base64 in `flow` JSON | Serde encodes bodies as base64 | Use `resp_raw`/`resp_body_decoded` | Do not paste base64 as a response |
 
@@ -293,8 +295,10 @@ separately and requires consent when it changes shared state.
 | Response bytes differ between `entry.response.body` and `resp_raw` | `entry...body` is base64 raw (possibly compressed); `resp_raw` is decoded and may drop `Content-Encoding` | Compare headers/encoding | Use `resp_raw` for reading; use base64 only when byte fidelity matters |
 | Request with edited body hangs | Stale `Content-Length` | Raw request headers | Let `update_content_length:true` recalculate; if testing malformed lengths, expect hangs |
 | Chunked request not updated | `prepare` skips Content-Length when `Transfer-Encoding: chunked` is present | Raw headers | Manage chunk framing yourself; raw client sends bytes as given |
-| CRLF problems | Input used LF-only or mixed endings | Inspect raw string | `prepare` normalizes head line endings, but write CRLF in JSON for clarity and exact bodies |
-| Duplicate `Content-Length` | Only the first matching line is updated | Raw headers | Send a single length; duplicate lengths are for deliberate smuggling tests only |
+| CRLF problems | Input used LF-only or mixed endings | Raw request or Repeater Escaped/Hex view | For conventional requests use `normalize_line_endings:true`; for byte-exact work set it false and verify in Escaped/Hex |
+| Duplicate `Content-Length` | In normalized mode only the first matching line is rewritten; exact mode can preserve or update all lines | Raw headers; History Req/Resp CL (amber) | Use `normalize_line_endings:false, update_content_length:false` to send duplicates verbatim; if updating, `update_content_length:true` with normalization off rewrites every CL line |
+| Exact bytes differ from editor | Raw editor pasted text normalized by clipboard/UI; hidden special chars | Repeater Escaped/Hex; prepare preview | Inspect Escaped/Hex; use `\r\n` explicitly where required; use `--exact`/both options false |
+| Request has CL and TE simultaneously | Deliberate smuggling/parser-differential mutation or copied header | History Req CL amber, TE badge; `flow_get` headers | Verify both headers are intentional; use isolated authorized target and low rate |
 | Synthetic Host missing | Raw client sends bytes as-is; it does not synthesize headers | Compare request | Always include `Host`; `flow_get`'s `req_raw` may synthesize it for display only |
 | Repeater send succeeds but tab has no history | Unknown/stale `tab_id`; the send still returned an entry | `repeater_tabs`; entry `flow_id` | Re-list tabs, use a valid ID, or create a new tab |
 | `repeater_create from_flow` 404 | Wrong project/deleted flow | Status; `flow_get` | Create from a live flow or custom target/raw request |
@@ -315,7 +319,7 @@ separately and requires consent when it changes shared state.
 | Empty `flow_ids` accepted by server | The server does not enforce minimums; the MCP schema does | Arguments | Do not rely on server leniency; always include confirmed evidence |
 | Markdown looks broken | Extra `##` headings or malformed sections inside a field | Returned `markdown` | Keep fields to prose for Summary/Steps/Impact; no extra headings |
 | Duplicate findings | No deduplication check | `findings_list` before create | Update the existing finding (full replacement) or skip |
-| Delete returns error | Wrong ID or already deleted | `findings_list` | Do not retry destructively; confirm intent |
+| Delete appears to succeed for a nonexistent ID | Delete is idempotent; an absent ID is not an error | `findings_list` confirms the finding is already gone | Expected; verify the ID and intent before any further destructive action |
 | Sensitive data in report | Token/cookie/customer data pasted into fields | Review text and evidence | Remove before creating/updating; use redacted descriptions |
 
 ## Intercept stuck
@@ -365,9 +369,9 @@ intended.
 - Screenshot is viewport-only and returned as an image block over MCP.
 - `vexor_browser_eval` returns JSON-serializable values; DOM nodes/functions/circular
   objects do not survive `returnByValue`.
-- No MCP tool for scrolling, pressing arbitrary keys (only typing/Enter via `submit`), tab
-  deletion, flow deletion, clearing flows/findings, reading settings/scope (use
-  `vexor scope show`), reading Match & Replace rules, or cancelling Intruder jobs.
+- No MCP tool for scrolling, pressing arbitrary keys (only typing/Enter via `submit`),
+  Repeater-tab deletion, flow deletion, clearing flows/findings, reading settings/scope
+  (use `vexor scope show`), reading Match & Replace rules, or cancelling Intruder jobs.
 - Logger/Repeater/Intruder are direct HTTP/1.1 clients: no HTTP/2 framing, no automatic
   cookies/redirects/JavaScript, no Intercept/Match & Replace. Self-signed upstream certs
   are accepted; SNI can be overridden.
@@ -405,8 +409,9 @@ After any fix, verify all of these:
 - [ ] A narrow VQL query returns the expected flows and `total`; no syntax errors.
 - [ ] Scope is the intended project scope (`vexor scope show`), and `scope_only` queries
       behave accordingly.
-- [ ] Logger returns a `flow_id` and `source:logger`; Repeater returns a `flow_id` and
-      `source:repeater` only when a valid tab was used.
+- [ ] Logger returns a `flow_id` and `source:logger`; a Repeater send returns a `flow_id`
+      and `source:repeater`, and tab history is updated only when a valid `tab_id` was
+      used.
 - [ ] Findings list is free of duplicates; every finding's flow IDs resolve in the
       active project and were inspected.
 - [ ] The MCP client's `tools/list` shows exactly the current 41 tool names, with no

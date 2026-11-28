@@ -1,5 +1,7 @@
 //! Core data model shared by every Vexor component (engine, API, GUI, CLI).
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 use crate::codec;
@@ -41,6 +43,19 @@ pub fn header_set(headers: &mut Headers, name: &str, value: &str) {
 
 pub fn header_remove(headers: &mut Headers, name: &str) {
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+}
+
+fn joined_header(headers: &Headers, name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(" | "))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -290,6 +305,103 @@ pub struct Flow {
     pub client: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowSort {
+    #[default]
+    Id,
+    Source,
+    Method,
+    Host,
+    Path,
+    Status,
+    RequestLength,
+    Length,
+    Mime,
+    Time,
+    Title,
+}
+
+impl FlowSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Id => "#",
+            Self::Source => "Src",
+            Self::Method => "Method",
+            Self::Host => "Host",
+            Self::Path => "Path",
+            Self::Status => "Status",
+            Self::RequestLength => "Req CL",
+            Self::Length => "Resp CL",
+            Self::Mime => "MIME",
+            Self::Time => "Time",
+            Self::Title => "Title / Tags",
+        }
+    }
+}
+
+fn ordered(value: Ordering, descending: bool) -> Ordering {
+    if descending {
+        value.reverse()
+    } else {
+        value
+    }
+}
+
+fn optional_ordered<T: Ord>(a: Option<T>, b: Option<T>, descending: bool) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => ordered(a.cmp(&b), descending),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn optional_f64_ordered(a: Option<f64>, b: Option<f64>, descending: bool) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => ordered(a.total_cmp(&b), descending),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn content_length_number(value: Option<&str>) -> Option<usize> {
+    value?.split('|').next()?.trim().parse().ok()
+}
+
+/// Sorts already-filtered summaries. Missing numeric/string values sort last in both
+/// directions so pending or untyped flows do not pollute extremes.
+pub fn sort_flow_summaries(flows: &mut [FlowSummary], sort: FlowSort, descending: bool) {
+    flows.sort_by(|a, b| match sort {
+        FlowSort::Id => ordered(a.id.cmp(&b.id), descending),
+        FlowSort::Source => ordered(
+            a.source
+                .as_str()
+                .cmp(b.source.as_str())
+                .then_with(|| a.browser.as_deref().unwrap_or("").cmp(b.browser.as_deref().unwrap_or(""))),
+            descending,
+        ),
+        FlowSort::Method => ordered(a.method.cmp(&b.method), descending),
+        FlowSort::Host => ordered(a.host.cmp(&b.host), descending),
+        FlowSort::Path => ordered(a.path.cmp(&b.path), descending),
+        FlowSort::Status => optional_ordered(a.status, b.status, descending),
+        FlowSort::RequestLength => optional_ordered(
+            content_length_number(a.req_content_length.as_deref()).or_else(|| (a.req_len > 0).then_some(a.req_len)),
+            content_length_number(b.req_content_length.as_deref()).or_else(|| (b.req_len > 0).then_some(b.req_len)),
+            descending,
+        ),
+        FlowSort::Length => optional_ordered(
+            content_length_number(a.resp_content_length.as_deref()).or(a.resp_len),
+            content_length_number(b.resp_content_length.as_deref()).or(b.resp_len),
+            descending,
+        ),
+        FlowSort::Mime => ordered(a.mime_kind.cmp(&b.mime_kind), descending),
+        FlowSort::Time => optional_f64_ordered(a.duration_ms, b.duration_ms, descending),
+        FlowSort::Title => optional_ordered(a.title.as_deref(), b.title.as_deref(), descending),
+    });
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct FlowSummary {
     pub id: FlowId,
@@ -306,6 +418,16 @@ pub struct FlowSummary {
     pub status: Option<u16>,
     pub req_len: usize,
     pub resp_len: Option<usize>,
+    #[serde(default)]
+    pub req_content_length: Option<String>,
+    #[serde(default)]
+    pub resp_content_length: Option<String>,
+    #[serde(default)]
+    pub req_transfer_encoding: Option<String>,
+    #[serde(default)]
+    pub resp_transfer_encoding: Option<String>,
+    #[serde(default)]
+    pub resp_content_encoding: Option<String>,
     pub mime: Option<String>,
     pub mime_kind: String,
     pub ext: Option<String>,
@@ -324,6 +446,7 @@ pub struct FlowSummary {
 impl Flow {
     pub fn summary(&self, in_scope: bool) -> FlowSummary {
         let r = &self.request;
+        let response = self.response.as_ref();
         FlowSummary {
             id: self.id,
             ts: self.ts,
@@ -336,13 +459,18 @@ impl Flow {
             path: r.path.clone(),
             url: r.url(),
             http_version: r.http_version.clone(),
-            status: self.response.as_ref().map(|x| x.status),
+            status: response.map(|x| x.status),
             req_len: r.body.len(),
-            resp_len: self.response.as_ref().map(|x| x.body.len()),
-            mime: self.response.as_ref().and_then(|x| x.mime()),
-            mime_kind: self.response.as_ref().map(|x| x.mime_kind().to_string()).unwrap_or_default(),
+            resp_len: response.map(|x| x.body.len()),
+            req_content_length: joined_header(&r.headers, "content-length"),
+            resp_content_length: response.and_then(|x| joined_header(&x.headers, "content-length")),
+            req_transfer_encoding: joined_header(&r.headers, "transfer-encoding"),
+            resp_transfer_encoding: response.and_then(|x| joined_header(&x.headers, "transfer-encoding")),
+            resp_content_encoding: response.and_then(|x| joined_header(&x.headers, "content-encoding")),
+            mime: response.and_then(|x| x.mime()),
+            mime_kind: response.map(|x| x.mime_kind().to_string()).unwrap_or_default(),
             ext: r.extension(),
-            title: self.response.as_ref().and_then(|x| x.title()),
+            title: response.and_then(|x| x.title()),
             duration_ms: self.duration_ms,
             error: self.error.clone(),
             edited: self.edited,
@@ -443,4 +571,89 @@ pub fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     d.as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(id: i64, host: &str, status: Option<u16>, duration_ms: Option<f64>) -> FlowSummary {
+        FlowSummary {
+            id,
+            host: host.to_string(),
+            status,
+            duration_ms,
+            ..FlowSummary::default()
+        }
+    }
+
+    fn ids(flows: &[FlowSummary]) -> Vec<i64> {
+        flows.iter().map(|flow| flow.id).collect()
+    }
+
+    #[test]
+    fn sorts_by_id_and_host_in_both_directions() {
+        let mut flows = vec![
+            summary(2, "api.example.com", Some(200), Some(10.0)),
+            summary(3, "www.example.com", Some(404), Some(30.0)),
+            summary(1, "cdn.example.com", Some(302), Some(20.0)),
+        ];
+
+        sort_flow_summaries(&mut flows, FlowSort::Id, true);
+        assert_eq!(ids(&flows), vec![3, 2, 1]);
+        sort_flow_summaries(&mut flows, FlowSort::Id, false);
+        assert_eq!(ids(&flows), vec![1, 2, 3]);
+
+        sort_flow_summaries(&mut flows, FlowSort::Host, false);
+        assert_eq!(ids(&flows), vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn keeps_missing_numeric_values_last() {
+        let mut flows = vec![
+            summary(1, "a.example.com", None, None),
+            summary(2, "b.example.com", Some(500), Some(40.0)),
+            summary(3, "c.example.com", Some(200), Some(10.0)),
+        ];
+
+        sort_flow_summaries(&mut flows, FlowSort::Status, false);
+        assert_eq!(ids(&flows), vec![3, 2, 1]);
+        sort_flow_summaries(&mut flows, FlowSort::Status, true);
+        assert_eq!(ids(&flows), vec![2, 3, 1]);
+
+        sort_flow_summaries(&mut flows, FlowSort::Time, true);
+        assert_eq!(ids(&flows), vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn sorts_content_length_headers_before_body_fallback() {
+        let mut flows = vec![
+            FlowSummary {
+                id: 1,
+                req_content_length: Some("2 | 9".into()),
+                resp_content_length: None,
+                resp_len: Some(100),
+                ..FlowSummary::default()
+            },
+            FlowSummary {
+                id: 2,
+                req_content_length: Some("30".into()),
+                resp_content_length: Some("5".into()),
+                ..FlowSummary::default()
+            },
+            FlowSummary {
+                id: 3,
+                req_content_length: None,
+                req_len: 7,
+                resp_content_length: None,
+                resp_len: Some(20),
+                ..FlowSummary::default()
+            },
+        ];
+
+        sort_flow_summaries(&mut flows, FlowSort::RequestLength, false);
+        assert_eq!(ids(&flows), vec![1, 3, 2]);
+        sort_flow_summaries(&mut flows, FlowSort::Length, true);
+        assert_eq!(ids(&flows), vec![1, 3, 2]);
+    }
 }

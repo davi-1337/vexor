@@ -560,6 +560,7 @@ Use the right playbook rather than improvising:
 - Finding quality gate: [references/workflows.md](references/workflows.md#finding-quality-gate)
 - Exact MCP arguments and returns: [references/mcp-tools.md](references/mcp-tools.md)
 - Experimental HTTP/2 and smuggling limits: [references/http2.md](references/http2.md)
+- HTTP/1.1 smuggling and parser differentials: [references/smuggling.md](references/smuggling.md)
 - VQL fields and operators: [references/vql.md](references/vql.md)
 - Live diagnostics: [references/troubleshooting.md](references/troubleshooting.md)
 - REST/CLI: [references/cli-and-api.md](references/cli-and-api.md)

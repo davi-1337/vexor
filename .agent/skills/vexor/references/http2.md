@@ -5,9 +5,10 @@ default**. Ordinary Repeater and Logger traffic remains byte-exact HTTP/1.1 with
 defaults as before.
 
 Use this reference when testing HTTP/2 negotiation, H2.CL-style desynchronization,
-HTTP/1-to-H2 downgrade behavior, or whether a stack accepts a mutated Content-Length. Read
-[../SKILL.md](../SKILL.md) first for mandatory authorization, evidence, Logger, Repeater,
-and finding rules.
+HTTP/1-to-H2 downgrade behavior, or whether a stack accepts a mutated Content-Length.
+Read [../SKILL.md](../SKILL.md) first for mandatory authorization, evidence, Logger, Repeater,
+and finding rules. For HTTP/1.1 exact-wire smuggling and parser differentials, see
+[smuggling.md](smuggling.md).
 
 ## Activate HTTP/2
 

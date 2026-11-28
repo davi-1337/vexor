@@ -1124,3 +1124,67 @@ fn load_saved_intruder_jobs(store: &Store) -> HashMap<String, IntruderJob> {
     }
     map
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn engine_sends_smuggling_payload_verbatim_and_target_parses_two_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = VexorEngine::open(Paths::new(Some(tmp.path().to_path_buf()), "smuggle-test")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let expected = payload.as_bytes().to_vec();
+        let expected_len = expected.len();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut captured = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while captured.len() < expected_len {
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                captured.extend_from_slice(&chunk[..count]);
+            }
+            let request_lines = String::from_utf8_lossy(&captured)
+                .lines()
+                .filter(|line| line.ends_with(" HTTP/1.1"))
+                .count();
+            let _ = tx.send((captured, request_lines));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+        });
+
+        let entry = engine
+            .send_ad_hoc(
+                Target::new("127.0.0.1", port, false),
+                payload.to_string(),
+                SendOptions {
+                    http2: false,
+                    normalize_line_endings: false,
+                    update_content_length: false,
+                    ..SendOptions::default()
+                },
+            )
+            .await;
+        assert!(entry.error.is_none(), "unexpected transport error: {:?}", entry.error);
+        assert_eq!(entry.protocol, crate::http_raw::WireProtocol::Http1);
+        assert!(entry.response.as_ref().is_some_and(|response| response.status == 200));
+        let flow_id = entry.flow_id.expect("exact raw send should remain recorded in history");
+        let flow = engine.get_flow(flow_id).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&flow.request.body).contains("GET /smuggled HTTP/1.1"));
+
+        let (captured, request_lines) = rx.await.unwrap();
+        assert_eq!(request_lines, 2, "the target parser should see the smuggled request");
+        assert_eq!(captured, expected, "Vexor must not normalize the exact-wire payload");
+        engine.shutdown().await;
+    }
+}

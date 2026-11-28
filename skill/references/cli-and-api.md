@@ -670,5 +670,6 @@ For browser work, still prefer MCP/CLI wrappers so the shared project/browser st
 - [mcp-tools.md](mcp-tools.md) — all 41 MCP tools, arguments, returns, gotchas.
 - [vql.md](vql.md) — query syntax used by `flows`, `vexor_flows_search`, and filters.
 - [http2.md](http2.md) — experimental HTTP/2 mode and its limitations.
+- [smuggling.md](smuggling.md) — exact-wire smuggling and parser-differential workflow.
 - [workflows.md](workflows.md) — end-to-end playbooks.
 - [troubleshooting.md](troubleshooting.md) — API/browser/proxy diagnostics.

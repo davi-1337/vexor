@@ -1160,4 +1160,5 @@ Those operations may exist in REST/CLI (see [cli-and-api.md](cli-and-api.md)), b
 - [cli-and-api.md](cli-and-api.md) — CLI command tree, REST routes, auth, and safe diagnostics.
 - [workflows.md](workflows.md) — end-to-end playbooks.
 - [http2.md](http2.md) — experimental HTTP/2 behavior, H2.CL limits, and troubleshooting.
+- [smuggling.md](smuggling.md) — exact-wire HTTP/1.1 smuggling and parser-differential validation.
 - [troubleshooting.md](troubleshooting.md) — live-engine and browser diagnostics.

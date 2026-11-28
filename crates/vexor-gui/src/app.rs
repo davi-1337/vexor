@@ -338,13 +338,24 @@ impl eframe::App for VexorApp {
             .frame(
                 egui::Frame::none()
                     .fill(panel_fill)
-                    .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
                     .stroke(egui::Stroke::new(1.0_f32, border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("◆ VEXOR").color(accent(ui)).strong().size(17.0));
-                    ui.label(RichText::new("AI-NATIVE PROXY").small().color(text_muted(ui)));
+                    let accent_color = accent(ui);
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgba_unmultiplied(accent_color.r(), accent_color.g(), accent_color.b(), 24))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(accent_color.r(), accent_color.g(), accent_color.b(), 120),
+                        ))
+                        .rounding(egui::Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("◆ VEXOR").color(accent_color).strong().size(16.0));
+                        });
+                    ui.label(RichText::new("AI-NATIVE PROXY").small().strong().color(text_muted(ui)));
                     ui.separator();
 
                     ui.label(RichText::new("PROJECT").small().strong().color(text_muted(ui)));
@@ -435,14 +446,30 @@ impl eframe::App for VexorApp {
                     let browsers_label = if browsers_cnt > 0 { format!("Browsers · {browsers_cnt}") } else { "Browsers".into() };
                     let findings_label = if findings_cnt > 0 { format!("Findings · {findings_cnt}") } else { "Findings".into() };
 
-                    ui.selectable_value(&mut self.tab, MainTab::Proxy, proxy_label).on_hover_text("HTTP history, Intercept, Site Map · Ctrl/Cmd+1");
-                    ui.selectable_value(&mut self.tab, MainTab::Repeater, repeater_label).on_hover_text("Persistent raw HTTP requests · Ctrl/Cmd+2");
-                    ui.selectable_value(&mut self.tab, MainTab::Intruder, "Intruder").on_hover_text("Parameterized batch testing · Ctrl/Cmd+3");
-                    ui.selectable_value(&mut self.tab, MainTab::Browsers, browsers_label).on_hover_text("Shared human + AI browsers · Ctrl/Cmd+4");
-                    ui.selectable_value(&mut self.tab, MainTab::Findings, findings_label).on_hover_text("AI-authored security reports · Ctrl/Cmd+5");
-                    ui.selectable_value(&mut self.tab, MainTab::Decoder, "Decoder").on_hover_text("Decode and transform payloads · Ctrl/Cmd+6");
-                    ui.selectable_value(&mut self.tab, MainTab::Comparer, "Comparer").on_hover_text("Compare payloads and responses · Ctrl/Cmd+7");
-                    ui.selectable_value(&mut self.tab, MainTab::Settings, "Settings").on_hover_text("Scope, proxy, browser defaults, logs · Ctrl/Cmd+8");
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Proxy, proxy_label, "HTTP history, Intercept, Site Map · Ctrl/Cmd+1") {
+                        self.tab = MainTab::Proxy;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Repeater, repeater_label, "Persistent raw HTTP requests · Ctrl/Cmd+2") {
+                        self.tab = MainTab::Repeater;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Intruder, "Intruder", "Parameterized batch testing · Ctrl/Cmd+3") {
+                        self.tab = MainTab::Intruder;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Browsers, browsers_label, "Shared human + AI browsers · Ctrl/Cmd+4") {
+                        self.tab = MainTab::Browsers;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Findings, findings_label, "AI-authored security reports · Ctrl/Cmd+5") {
+                        self.tab = MainTab::Findings;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Decoder, "Decoder", "Decode and transform payloads · Ctrl/Cmd+6") {
+                        self.tab = MainTab::Decoder;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Comparer, "Comparer", "Compare payloads and responses · Ctrl/Cmd+7") {
+                        self.tab = MainTab::Comparer;
+                    }
+                    if crate::theme::nav_tab(ui, self.tab == MainTab::Settings, "Settings", "Scope, proxy, browser defaults, logs · Ctrl/Cmd+8") {
+                        self.tab = MainTab::Settings;
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if browsers_cnt > 0 {

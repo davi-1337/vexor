@@ -536,8 +536,10 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         ui.separator();
 
         if app.proxy_state.flows.is_empty() {
-            ui.add_space(56.0);
+            ui.add_space(48.0);
             ui.vertical_centered(|ui| {
+                ui.label(RichText::new("◇").size(36.0).color(crate::theme::accent(ui)));
+                ui.add_space(4.0);
                 ui.heading(if app.proxy_state.query.is_empty() {
                     "No traffic captured yet"
                 } else {
@@ -595,7 +597,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             .column(Column::initial(64.0).at_least(48.0)) // MIME
             .column(Column::initial(68.0).at_least(50.0)) // Time
             .column(Column::initial(140.0).at_least(70.0)) // Title / Tags
-            .header(22.0, |mut header| {
+            .header(26.0, |mut header| {
                 for h in ["#", "Src", "Method", "Host", "Path", "Status", "Length", "MIME", "Time", "Title / Tags"] {
                     header.col(|ui| {
                         ui.strong(h);
@@ -603,7 +605,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                 }
             })
             .body(|body| {
-                body.rows(22.0, rows.len(), |mut row| {
+                body.rows(24.0, rows.len(), |mut row| {
                     let f = &rows[row.index()];
                     row.set_selected(selected_id == Some(f.id));
 

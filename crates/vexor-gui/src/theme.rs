@@ -44,10 +44,10 @@ pub struct CustomTheme {
 impl Default for CustomTheme {
     fn default() -> Self {
         Self {
-            accent: [214, 93, 20],
-            background: [243, 246, 250],
+            accent: [216, 88, 22],
+            background: [246, 248, 252],
             panel: [255, 255, 255],
-            text: [25, 30, 40],
+            text: [23, 29, 40],
         }
     }
 }
@@ -92,6 +92,29 @@ pub fn text_muted(ui: &egui::Ui) -> Color32 {
     ui.visuals().weak_text_color()
 }
 
+pub fn nav_tab(ui: &mut egui::Ui, selected: bool, label: impl Into<String>, tooltip: &str) -> bool {
+    let accent = accent(ui);
+    let fill = if selected {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150))
+    } else {
+        Stroke::new(1.0_f32, Color32::TRANSPARENT)
+    };
+    let text = if selected { accent } else { ui.visuals().text_color() };
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).color(text).strong())
+            .fill(fill)
+            .stroke(stroke)
+            .min_size(egui::vec2(0.0, 28.0)),
+    )
+    .on_hover_text(tooltip)
+    .clicked()
+}
+
 pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     let custom = CustomTheme::default();
     let (dark, palette) = match settings.preset {
@@ -99,10 +122,10 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
         ThemePreset::Dark => (
             true,
             CustomTheme {
-                accent: [245, 130, 32],
-                background: [13, 15, 20],
-                panel: [20, 23, 31],
-                text: [225, 230, 240],
+                accent: [247, 146, 55],
+                background: [14, 16, 22],
+                panel: [20, 23, 30],
+                text: [232, 236, 245],
             },
         ),
         ThemePreset::Custom => {
@@ -117,10 +140,11 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     let background = rgb(palette.background);
     let panel = rgb(palette.panel);
     let text = rgb(palette.text);
-    let border = if dark { Color32::from_rgb(44, 50, 66) } else { Color32::from_rgb(211, 217, 227) };
-    let code = if dark { Color32::from_rgb(15, 17, 24) } else { Color32::from_rgb(239, 242, 247) };
-    let widget = if dark { Color32::from_rgb(28, 32, 43) } else { Color32::from_rgb(246, 248, 251) };
-    let hovered = if dark { Color32::from_rgb(38, 44, 59) } else { Color32::from_rgb(232, 237, 245) };
+    let border = if dark { Color32::from_rgb(45, 51, 66) } else { Color32::from_rgb(220, 225, 234) };
+    let code = if dark { Color32::from_rgb(16, 19, 26) } else { Color32::from_rgb(240, 243, 248) };
+    let widget = if dark { Color32::from_rgb(28, 32, 43) } else { Color32::from_rgb(248, 250, 253) };
+    let hovered = if dark { Color32::from_rgb(39, 45, 60) } else { Color32::from_rgb(235, 239, 246) };
+    let striped = if dark { Color32::from_rgb(24, 27, 36) } else { Color32::from_rgb(249, 250, 253) };
 
     let mut style: Style = (*ctx.style()).clone();
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
@@ -128,30 +152,32 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     visuals.panel_fill = background;
     visuals.window_fill = panel;
     visuals.extreme_bg_color = code;
-    visuals.faint_bg_color = panel;
+    visuals.faint_bg_color = striped;
     visuals.hyperlink_color = accent;
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55);
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
     visuals.widgets.noninteractive.bg_fill = panel;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, text);
+    visuals.widgets.noninteractive.rounding = Rounding::same(6.0);
     visuals.widgets.inactive.bg_fill = widget;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, text);
-    visuals.widgets.inactive.rounding = Rounding::same(5.0);
+    visuals.widgets.inactive.rounding = Rounding::same(6.0);
     visuals.widgets.hovered.bg_fill = hovered;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, text);
-    visuals.widgets.hovered.rounding = Rounding::same(5.0);
+    visuals.widgets.hovered.rounding = Rounding::same(6.0);
     visuals.widgets.active.bg_fill = accent;
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, if dark { Color32::BLACK } else { Color32::WHITE });
-    visuals.widgets.active.rounding = Rounding::same(5.0);
-    visuals.window_rounding = Rounding::same(8.0);
+    visuals.widgets.active.rounding = Rounding::same(6.0);
+    visuals.window_rounding = Rounding::same(10.0);
     visuals.window_stroke = Stroke::new(1.0_f32, border);
 
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(7.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(11.0, 5.5);
+    style.spacing.menu_margin = egui::Margin::same(6.0);
     style.text_styles.insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Button, FontId::new(12.5, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));

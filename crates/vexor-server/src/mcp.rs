@@ -1,0 +1,453 @@
+//! Model Context Protocol (MCP) stdio JSON-RPC 2.0 server for Vexor.
+//!
+//! Connects to an already-running Vexor engine via `api.json` (so AI and GUI
+//! share the exact same live session), or starts an embedded engine when none is
+//! running yet.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use vexor_core::config::Paths;
+use vexor_core::VexorEngine;
+
+use crate::client::{urlencoded, VexorClient};
+use crate::{start_api_server, ApiHandle};
+
+pub async fn run_mcp_stdio(project: &str) -> Result<()> {
+    let paths = Paths::new(None, project);
+    let mut embedded_engine: Option<Arc<VexorEngine>> = None;
+    let mut embedded_api: Option<ApiHandle> = None;
+
+    let client = if let Ok(c) = VexorClient::from_api_file(&paths.api_file()) {
+        if c.is_alive().await {
+            c
+        } else {
+            start_embedded(&paths, &mut embedded_engine, &mut embedded_api).await?
+        }
+    } else {
+        start_embedded(&paths, &mut embedded_engine, &mut embedded_api).await?
+    };
+
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+        if id.is_none() {
+            continue;
+        }
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "vexor", "version": env!("CARGO_PKG_VERSION") }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+            "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_defs() } }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_tool(&client, name, args).await {
+                    Ok(content) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": content,
+                            "isError": false
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("Error: {e}") }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            }),
+        };
+        let out = serde_json::to_string(&resp)? + "\n";
+        stdout.write_all(out.as_bytes()).await?;
+        stdout.flush().await?;
+    }
+
+    if let Some(mut api) = embedded_api {
+        api.shutdown();
+    }
+    if let Some(eng) = embedded_engine {
+        eng.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn start_embedded(
+    paths: &Paths,
+    engine_slot: &mut Option<Arc<VexorEngine>>,
+    api_slot: &mut Option<ApiHandle>,
+) -> Result<VexorClient> {
+    let eng = VexorEngine::open(paths.clone())?;
+    let _ = eng.start_proxy().await;
+    let api = start_api_server(eng.clone(), None).await?;
+    let c = VexorClient::new(format!("http://{}", api.info.addr), api.info.token.clone());
+    *engine_slot = Some(eng);
+    *api_slot = Some(api);
+    Ok(c)
+}
+
+async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Value>> {
+    let txt = |v: Value| -> Vec<Value> {
+        vec![json!({ "type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default() })]
+    };
+
+    match name {
+        "vexor_status" => Ok(txt(c.get("/api/v1/status").await?)),
+        "vexor_proxy_control" => {
+            let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("start");
+            let path = if action == "stop" { "/api/v1/proxy/stop" } else { "/api/v1/proxy/start" };
+            Ok(txt(c.post(path, &json!({})).await?))
+        }
+        "vexor_flows_search" => {
+            let q = a.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+            let offset = a.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let scope_only = a.get("scope_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let url = format!(
+                "/api/v1/flows?q={}&limit={limit}&offset={offset}&scope_only={scope_only}",
+                urlencoded(q)
+            );
+            Ok(txt(c.get(&url).await?))
+        }
+        "vexor_flow_get" => {
+            let id = a.get("id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing id"))?;
+            Ok(txt(c.get(&format!("/api/v1/flows/{id}")).await?))
+        }
+        "vexor_flow_ws_messages" => {
+            let id = a.get("id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing id"))?;
+            Ok(txt(c.get(&format!("/api/v1/flows/{id}/ws")).await?))
+        }
+        "vexor_flow_annotate" => {
+            let id = a.get("id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing id"))?;
+            Ok(txt(c.post(&format!("/api/v1/flows/{id}/meta"), &a).await?))
+        }
+        "vexor_sitemap" => {
+            let scope_only = a.get("scope_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(txt(c.get(&format!("/api/v1/sitemap?scope_only={scope_only}")).await?))
+        }
+        "vexor_intercept_list" => Ok(txt(c.get("/api/v1/intercept").await?)),
+        "vexor_intercept_toggle" => Ok(txt(c.post("/api/v1/intercept/toggle", &a).await?)),
+        "vexor_intercept_resolve" => {
+            let rid = a.get("rid").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing rid"))?;
+            Ok(txt(c.post(&format!("/api/v1/intercept/{rid}/resolve"), &a).await?))
+        }
+        "vexor_repeater_send" => Ok(txt(c.post("/api/v1/repeater/send", &a).await?)),
+        "vexor_repeater_tabs" => Ok(txt(c.get("/api/v1/repeater").await?)),
+        "vexor_intruder_start" => Ok(txt(c.post("/api/v1/intruder/start", &a).await?)),
+        "vexor_intruder_status" => {
+            if let Some(id) = a.get("id").and_then(|v| v.as_str()) {
+                Ok(txt(c.get(&format!("/api/v1/intruder/jobs/{id}")).await?))
+            } else {
+                Ok(txt(c.get("/api/v1/intruder/jobs").await?))
+            }
+        }
+        "vexor_findings_list" => Ok(txt(c.get("/api/v1/findings").await?)),
+        "vexor_browser_list" => Ok(txt(c.get("/api/v1/browsers").await?)),
+        "vexor_browser_launch" => Ok(txt(c.post("/api/v1/browsers/launch", &a).await?)),
+        "vexor_browser_stop" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/stop"), &json!({})).await?))
+        }
+        "vexor_browser_change_data_dir" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/data_dir"), &a).await?))
+        }
+        "vexor_browser_control" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/control"), &a).await?))
+        }
+        "vexor_browser_navigate" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/navigate"), &a).await?))
+        }
+        "vexor_browser_snapshot" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.get(&format!("/api/v1/browsers/{id}/snapshot")).await?))
+        }
+        "vexor_browser_screenshot" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            let res = c.get(&format!("/api/v1/browsers/{id}/screenshot")).await?;
+            let b64 = res.get("png_base64").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(vec![json!({ "type": "image", "data": b64, "mimeType": "image/png" })])
+        }
+        "vexor_browser_click" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/click"), &a).await?))
+        }
+        "vexor_browser_type" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/type"), &a).await?))
+        }
+        "vexor_browser_eval" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.post(&format!("/api/v1/browsers/{id}/eval"), &a).await?))
+        }
+        "vexor_browser_cookies" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
+            Ok(txt(c.get(&format!("/api/v1/browsers/{id}/cookies")).await?))
+        }
+        "vexor_decode" => Ok(txt(c.post("/api/v1/decode", &a).await?)),
+        "vexor_compare" => Ok(txt(c.post("/api/v1/compare", &a).await?)),
+        "vexor_scope_set" => Ok(txt(c.put("/api/v1/scope", &a).await?)),
+        "vexor_match_replace_set" => {
+            let rules = a.get("rules").cloned().unwrap_or_else(|| json!([]));
+            Ok(txt(c.put("/api/v1/match_replace", &rules).await?))
+        }
+        _ => anyhow::bail!("unknown tool: {name}"),
+    }
+}
+
+fn tool_defs() -> Vec<Value> {
+    vec![
+        tool("vexor_status", "Get Vexor proxy status, active browsers, intercept counts, CA cert path and flow stats.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_proxy_control", "Start or stop the mitmproxy engine.", json!({
+            "type": "object",
+            "properties": { "action": { "type": "string", "enum": ["start", "stop"] } },
+            "required": ["action"]
+        })),
+        tool("vexor_flows_search", "Search captured HTTP/WS flows using VQL (e.g. 'host:api method:POST status:2xx -ext:png browser:b1').", json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string" },
+                "limit": { "type": "integer", "default": 50 },
+                "offset": { "type": "integer", "default": 0 },
+                "scope_only": { "type": "boolean", "default": false }
+            }
+        })),
+        tool("vexor_flow_get", "Get full request, decoded response, headers, notes and cURL command for a flow ID.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"]
+        })),
+        tool("vexor_flow_ws_messages", "List WebSocket frames for a WebSocket flow ID.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "integer" } },
+            "required": ["id"]
+        })),
+        tool("vexor_flow_annotate", "Add tags, notes, or highlight color to a flow.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "notes": { "type": "string" },
+                "highlight": { "type": "string" }
+            },
+            "required": ["id"]
+        })),
+        tool("vexor_sitemap", "Build and return the hierarchical site map of captured hosts and endpoints.", json!({
+            "type": "object",
+            "properties": { "scope_only": { "type": "boolean", "default": false } }
+        })),
+        tool("vexor_intercept_list", "List currently paused requests/responses in the Intercept queue.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_intercept_toggle", "Enable or disable request/response interception.", json!({
+            "type": "object",
+            "properties": {
+                "requests": { "type": "boolean" },
+                "responses": { "type": "boolean" }
+            }
+        })),
+        tool("vexor_intercept_resolve", "Forward (optionally edited) or drop an intercepted item by rid.", json!({
+            "type": "object",
+            "properties": {
+                "rid": { "type": "string" },
+                "action": { "type": "string", "enum": ["forward", "drop"] },
+                "request": { "type": "object" },
+                "response": { "type": "object" }
+            },
+            "required": ["rid", "action"]
+        })),
+        tool("vexor_repeater_send", "Send a byte-exact HTTP/1.x request via Repeater and record it in history.", json!({
+            "type": "object",
+            "properties": {
+                "tab_id": { "type": "string" },
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "host": { "type": "string" },
+                        "port": { "type": "integer" },
+                        "tls": { "type": "boolean" }
+                    },
+                    "required": ["host", "port", "tls"]
+                },
+                "raw_request": { "type": "string" }
+            },
+            "required": ["target", "raw_request"]
+        })),
+        tool("vexor_repeater_tabs", "List Repeater tabs and their history.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_intruder_start", "Start a parameterized Intruder batch request job using §payload§ markers.", json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "target": { "type": "object" },
+                "template": { "type": "string" },
+                "attack_type": { "type": "string", "enum": ["sniper", "battering_ram", "pitchfork", "cluster_bomb"] },
+                "payload_sets": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                "concurrency": { "type": "integer", "default": 8 },
+                "grep": { "type": "string" }
+            },
+            "required": ["name", "target", "template", "attack_type", "payload_sets"]
+        })),
+        tool("vexor_intruder_status", "List Intruder jobs or inspect results for a specific job id.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } }
+        })),
+        tool("vexor_findings_list", "List passive security scanner findings.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_browser_list", "List active managed headless browsers with their proxy ports, data_dir and control mode.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_browser_launch", "Launch a headless Chrome browser routed through Vexor proxy with its own proxy port and optional custom data_dir.", json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "data_dir": { "type": "string" },
+                "url": { "type": "string" },
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "control": { "type": "string", "enum": ["human", "ai"], "default": "ai" }
+            }
+        })),
+        tool("vexor_browser_stop", "Stop a managed browser by id (e.g. b1).", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_browser_change_data_dir", "Relaunch a managed browser with a different Chrome user-data-dir while preserving proxy routing.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "data_dir": { "type": "string" }
+            },
+            "required": ["id", "data_dir"]
+        })),
+        tool("vexor_browser_control", "Switch browser control mode between 'human' and 'ai'.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "control": { "type": "string", "enum": ["human", "ai"] }
+            },
+            "required": ["id", "control"]
+        })),
+        tool("vexor_browser_navigate", "Navigate a managed browser tab to a URL.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "url": { "type": "string" }
+            },
+            "required": ["id", "url"]
+        })),
+        tool("vexor_browser_snapshot", "Return URL, title, text excerpt and interactive elements with CSS selectors for a browser.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_browser_screenshot", "Capture a PNG screenshot of the active tab of a managed browser.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_browser_click", "Click a CSS selector or (x,y) coordinate in a managed browser.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "selector": { "type": "string" },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "force": { "type": "boolean", "default": false }
+            },
+            "required": ["id"]
+        })),
+        tool("vexor_browser_type", "Type text into a selector or focused element in a managed browser.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "selector": { "type": "string" },
+                "text": { "type": "string" },
+                "clear": { "type": "boolean", "default": false },
+                "submit": { "type": "boolean", "default": false },
+                "force": { "type": "boolean", "default": false }
+            },
+            "required": ["id", "text"]
+        })),
+        tool("vexor_browser_eval", "Evaluate JavaScript in the active tab of a managed browser.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "expression": { "type": "string" },
+                "force": { "type": "boolean", "default": false }
+            },
+            "required": ["id", "expression"]
+        })),
+        tool("vexor_browser_cookies", "Read all cookies from a managed browser.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_decode", "Transform or smart-decode strings (smart, url_decode, base64_decode, jwt_decode, sha256, etc.).", json!({
+            "type": "object",
+            "properties": {
+                "transform": { "type": "string" },
+                "input": { "type": "string" }
+            },
+            "required": ["transform", "input"]
+        })),
+        tool("vexor_compare", "Compute a line diff between two strings.", json!({
+            "type": "object",
+            "properties": {
+                "left": { "type": "string" },
+                "right": { "type": "string" }
+            },
+            "required": ["left", "right"]
+        })),
+        tool("vexor_scope_set", "Set Scope include and exclude patterns (e.g. ['*.example.com']).", json!({
+            "type": "object",
+            "properties": {
+                "include": { "type": "array", "items": { "type": "string" } },
+                "exclude": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["include", "exclude"]
+        })),
+        tool("vexor_match_replace_set", "Configure Match & Replace rules applied on the wire by mitmproxy.", json!({
+            "type": "object",
+            "properties": { "rules": { "type": "array", "items": { "type": "object" } } },
+            "required": ["rules"]
+        })),
+    ]
+}
+
+fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema
+    })
+}

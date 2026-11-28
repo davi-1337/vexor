@@ -631,7 +631,8 @@ impl BrowserManager {
                 .map(|b| (b.name.clone(), b.proxy_port, b.width, b.height, b.control, b.headless, b.active_tab.as_ref().and_then(|t| b.tabs.get(t)).map(|t| t.url.clone())))
                 .ok_or_else(|| anyhow!("browser {id} not found"))?
         };
-        if let Some(entry) = self.browsers.lock().remove(id) {
+        let removed = self.browsers.lock().remove(id);
+        if let Some(entry) = removed {
             let mut child = entry.child.lock().await;
             let _ = child.kill().await;
             let _ = child.wait().await;

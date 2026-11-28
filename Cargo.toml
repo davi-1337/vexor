@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/vexor-core"]
+members = [
+    "crates/vexor-core",
+    "crates/vexor-server",
+    "crates/vexor-cli",
+]
 
 [workspace.package]
 version = "0.1.0"

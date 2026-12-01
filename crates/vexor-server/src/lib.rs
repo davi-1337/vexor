@@ -155,6 +155,8 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/browsers/:id/key", post(browser_key))
         .route("/api/v1/decode", post(decode_payload))
         .route("/api/v1/compare", post(compare_texts))
+        .route("/api/v1/patterns/search", post(search_patterns))
+        .route("/api/v1/patterns/rules", put(put_pattern_rules))
         .route("/api/v1/settings", get(get_settings).put(put_settings))
         .route("/api/v1/scope", put(put_scope))
         .route("/api/v1/match_replace", put(put_match_replace))
@@ -811,6 +813,40 @@ struct CompareReq {
 
 async fn compare_texts(State(s): State<AppState>, Json(b): Json<CompareReq>) -> ApiResult<Value> {
     Ok(Json(serde_json::to_value(s.engine.compare(&b.left, &b.right)).unwrap()))
+}
+
+#[derive(Deserialize)]
+struct PatternSearchReq {
+    pattern: String,
+    #[serde(default = "default_true")]
+    regex: bool,
+    #[serde(default = "default_true")]
+    case_insensitive: bool,
+    #[serde(default)]
+    target: vexor_core::patterns::PatternTarget,
+    #[serde(default = "default_pattern_limit")]
+    limit: usize,
+}
+fn default_true() -> bool {
+    true
+}
+fn default_pattern_limit() -> usize {
+    200
+}
+
+async fn search_patterns(State(s): State<AppState>, Json(b): Json<PatternSearchReq>) -> ApiResult<Value> {
+    let hits = s
+        .engine
+        .search_pattern(&b.pattern, b.regex, b.case_insensitive, b.target, b.limit.min(1000))?;
+    Ok(Json(json!({ "count": hits.len(), "hits": hits })))
+}
+
+async fn put_pattern_rules(
+    State(s): State<AppState>,
+    Json(rules): Json<Vec<vexor_core::patterns::PatternRule>>,
+) -> ApiResult<Vec<vexor_core::patterns::PatternRule>> {
+    s.engine.set_pattern_rules(rules.clone())?;
+    Ok(Json(rules))
 }
 
 async fn get_settings(State(s): State<AppState>) -> ApiResult<Settings> {

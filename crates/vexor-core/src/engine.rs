@@ -404,8 +404,25 @@ impl VexorEngine {
                     _ => None,
                 };
                 if store.set_response(flow_id, &resp, duration_ms).is_ok() {
-                    if let Ok(Some(flow)) = store.get_flow(flow_id) {
+                    if let Ok(Some(mut flow)) = store.get_flow(flow_id) {
                         let settings = self.settings();
+                        if settings.pattern_rules.iter().any(|r| r.enabled) {
+                            let (auto_tags, auto_hl) = crate::patterns::apply_rules(&flow, &settings.pattern_rules);
+                            let mut changed = false;
+                            for t in auto_tags {
+                                if !flow.tags.contains(&t) {
+                                    flow.tags.push(t);
+                                    changed = true;
+                                }
+                            }
+                            if flow.highlight.is_none() && auto_hl.is_some() {
+                                flow.highlight = auto_hl;
+                                changed = true;
+                            }
+                            if changed {
+                                let _ = store.set_meta(flow_id, &flow.tags, &flow.notes, flow.highlight.as_deref());
+                            }
+                        }
                         let in_scope = settings
                             .scope
                             .contains(&flow.request.host, flow.request.port, &flow.request.path, &flow.request.url());
@@ -960,6 +977,8 @@ impl VexorEngine {
                         &raw,
                         &cfg_c.options,
                         cfg_c.grep.as_deref(),
+                        cfg_c.grep_regex,
+                        cfg_c.grep_extract.as_deref(),
                         cfg_c.delay_ms,
                         &cancel_c,
                     )
@@ -1124,7 +1143,41 @@ impl VexorEngine {
         self.browsers.dispatch_key(id, kind, key, code, text, modifiers)
     }
 
-    // --------------------------------------------------------- Helpers
+    // --------------------------------------------------------- Pattern Matching & Helpers
+    pub fn set_pattern_rules(&self, rules: Vec<crate::patterns::PatternRule>) -> Result<()> {
+        let mut s = self.settings();
+        s.pattern_rules = rules;
+        self.update_settings(s)
+    }
+
+    pub fn search_pattern(
+        &self,
+        pattern: &str,
+        is_regex: bool,
+        case_insensitive: bool,
+        target: crate::patterns::PatternTarget,
+        limit: usize,
+    ) -> Result<Vec<crate::patterns::PatternHit>> {
+        if pattern.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let rx = crate::patterns::compile_pattern(pattern, is_regex, case_insensitive)?;
+        let ids: Vec<FlowId> = self.summaries.lock().iter().rev().map(|s| s.id).collect();
+        let store = self.store();
+        let mut hits = Vec::new();
+        for id in ids {
+            if let Ok(Some(flow)) = store.get_flow(id) {
+                let mut f_hits = crate::patterns::search_flow(&flow, &rx, target, 4);
+                hits.append(&mut f_hits);
+                if hits.len() >= limit {
+                    hits.truncate(limit);
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     pub fn compare(&self, left: &str, right: &str) -> DiffSummary {
         diff_lines(left, right)
     }

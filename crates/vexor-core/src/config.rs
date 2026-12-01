@@ -324,6 +324,8 @@ pub struct Settings {
     pub intercept_only_in_scope: bool,
     pub scope: Scope,
     pub match_replace: Vec<MatchReplaceRule>,
+    #[serde(default)]
+    pub pattern_rules: Vec<crate::patterns::PatternRule>,
     /// Hide out-of-scope traffic from history (still recorded).
     pub history_only_in_scope: bool,
     /// Don't record flows matching this VQL filter at all (noise: telemetry, fonts...).
@@ -346,6 +348,7 @@ impl Default for Settings {
             intercept_only_in_scope: false,
             scope: Scope::default(),
             match_replace: vec![],
+            pattern_rules: crate::patterns::builtin_presets(),
             history_only_in_scope: false,
             drop_filter: String::new(),
             browser_executable: None,

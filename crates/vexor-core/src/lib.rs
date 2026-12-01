@@ -12,6 +12,7 @@ pub mod intercept;
 pub mod intruder;
 pub mod mitm;
 pub mod model;
+pub mod patterns;
 pub mod repeater;
 pub mod sitemap;
 pub mod store;

@@ -41,6 +41,10 @@ pub struct IntruderConfig {
     #[serde(default)]
     pub grep: Option<String>,
     #[serde(default)]
+    pub grep_regex: bool,
+    #[serde(default)]
+    pub grep_extract: Option<String>,
+    #[serde(default)]
     pub options: SendOptions,
     #[serde(default = "default_true")]
     pub record_flows: bool,
@@ -64,6 +68,8 @@ pub struct IntruderResult {
     pub elapsed_ms: Option<f64>,
     pub ttfb_ms: Option<f64>,
     pub grep_match: bool,
+    #[serde(default)]
+    pub grep_extracted: Option<String>,
     pub error: Option<String>,
     pub flow_id: Option<FlowId>,
 }
@@ -203,6 +209,8 @@ pub async fn execute_one(
     raw: &str,
     opts: &SendOptions,
     grep: Option<&str>,
+    grep_regex: bool,
+    grep_extract: Option<&str>,
     delay_ms: u64,
     cancel: &AtomicBool,
 ) -> (IntruderResult, Option<crate::http_raw::RawExchange>) {
@@ -218,6 +226,7 @@ pub async fn execute_one(
                 elapsed_ms: None,
                 ttfb_ms: None,
                 grep_match: false,
+                grep_extracted: None,
                 error: Some("cancelled".into()),
                 flow_id: None,
             },
@@ -231,7 +240,26 @@ pub async fn execute_one(
         Ok(ex) => {
             let decoded = ex.response.decoded_body();
             let text = String::from_utf8_lossy(&decoded);
-            let grep_match = grep.filter(|g| !g.is_empty()).map(|g| text.contains(g)).unwrap_or(false);
+            let grep_match = grep
+                .filter(|g| !g.is_empty())
+                .map(|g| {
+                    if grep_regex {
+                        regex::Regex::new(g).map(|r| r.is_match(&text)).unwrap_or(false)
+                    } else {
+                        text.contains(g)
+                    }
+                })
+                .unwrap_or(false);
+            let grep_extracted = grep_extract.filter(|e| !e.is_empty()).and_then(|pat| {
+                regex::Regex::new(pat).ok().and_then(|r| {
+                    r.captures(&text).map(|cap| {
+                        cap.get(1)
+                            .or_else(|| cap.get(0))
+                            .map(|m| m.as_str().chars().take(120).collect())
+                            .unwrap_or_default()
+                    })
+                })
+            });
             let res = IntruderResult {
                 index: 0,
                 payloads: vec![],
@@ -242,6 +270,7 @@ pub async fn execute_one(
                 elapsed_ms: Some(ex.elapsed_ms),
                 ttfb_ms: Some(ex.ttfb_ms),
                 grep_match,
+                grep_extracted,
                 error: None,
                 flow_id: None,
             };
@@ -258,6 +287,7 @@ pub async fn execute_one(
                 elapsed_ms: None,
                 ttfb_ms: None,
                 grep_match: false,
+                grep_extracted: None,
                 error: Some(e.to_string()),
                 flow_id: None,
             },
@@ -300,6 +330,8 @@ mod tests {
             concurrency: 2,
             delay_ms: 0,
             grep: None,
+            grep_regex: false,
+            grep_extract: None,
             options: SendOptions::default(),
             record_flows: false,
         };

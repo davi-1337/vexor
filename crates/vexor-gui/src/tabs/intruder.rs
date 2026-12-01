@@ -1,4 +1,5 @@
-//! Intruder tab: parameterized HTTP batch runner with §payload§ markers.
+//! Intruder tab: parameterized HTTP batch runner with §payload§ markers,
+//! Regex Grep, Grep-Extract, and clickable column sorting.
 
 use egui::{Context, RichText, ScrollArea, TextEdit};
 use egui_extras::{Column, TableBuilder};
@@ -8,7 +9,19 @@ use vexor_core::model::Flow;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{pill, status_color, GREEN, RED, TEXT_MUTED};
+use crate::theme::{is_dark, mini_badge, pill, status_color_for, text_muted, ACCENT_CYAN, GREEN, RED};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntruderSort {
+    Index,
+    Payload,
+    Status,
+    Length,
+    Words,
+    Time,
+    Grep,
+    Extract,
+}
 
 pub struct IntruderTabState {
     pub name: String,
@@ -20,9 +33,13 @@ pub struct IntruderTabState {
     pub concurrency: usize,
     pub delay_ms: u64,
     pub grep: String,
+    pub grep_regex: bool,
+    pub grep_extract: String,
     pub jobs: Vec<JobStatus>,
     pub selected_job: Option<String>,
     pub selected_results: Vec<IntruderResult>,
+    pub sort: IntruderSort,
+    pub sort_desc: bool,
 }
 
 impl Default for IntruderTabState {
@@ -37,9 +54,13 @@ impl Default for IntruderTabState {
             concurrency: 8,
             delay_ms: 0,
             grep: String::new(),
+            grep_regex: false,
+            grep_extract: String::new(),
             jobs: Vec::new(),
             selected_job: None,
             selected_results: Vec::new(),
+            sort: IntruderSort::Index,
+            sort_desc: false,
         }
     }
 }
@@ -57,17 +78,50 @@ impl IntruderTabState {
             self.selected_job = self.jobs.first().map(|j| j.id.clone());
         }
         if let Some(jid) = &self.selected_job {
-            if let Some((_, res)) = engine.intruder_job_detail(jid) {
+            if let Some((_, mut res)) = engine.intruder_job_detail(jid) {
+                sort_results(&mut res, self.sort, self.sort_desc);
                 self.selected_results = res;
             }
         }
     }
+
+    pub fn toggle_sort(&mut self, col: IntruderSort) {
+        if self.sort == col {
+            self.sort_desc = !self.sort_desc;
+        } else {
+            self.sort = col;
+            self.sort_desc = matches!(col, IntruderSort::Length | IntruderSort::Status | IntruderSort::Time | IntruderSort::Grep);
+        }
+        sort_results(&mut self.selected_results, self.sort, self.sort_desc);
+    }
+}
+
+fn sort_results(res: &mut [IntruderResult], col: IntruderSort, desc: bool) {
+    res.sort_by(|a, b| {
+        let ord = match col {
+            IntruderSort::Index => a.index.cmp(&b.index),
+            IntruderSort::Payload => a.payloads.cmp(&b.payloads),
+            IntruderSort::Status => a.status.cmp(&b.status),
+            IntruderSort::Length => a.length.cmp(&b.length),
+            IntruderSort::Words => a.words.cmp(&b.words),
+            IntruderSort::Time => a
+                .elapsed_ms
+                .unwrap_or(-1.0)
+                .partial_cmp(&b.elapsed_ms.unwrap_or(-1.0))
+                .unwrap_or(std::cmp::Ordering::Equal),
+            IntruderSort::Grep => a.grep_match.cmp(&b.grep_match),
+            IntruderSort::Extract => a.grep_extracted.cmp(&b.grep_extracted),
+        };
+        if desc { ord.reverse() } else { ord }
+    });
 }
 
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
+        let dark = is_dark(ui);
+
         // Top bar: Attack Config + Launch
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(egui::Button::new(RichText::new("▶ Start Intruder").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
                 .clicked()
@@ -85,11 +139,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     payload_sets: sets,
                     concurrency: app.intruder_state.concurrency,
                     delay_ms: app.intruder_state.delay_ms,
-                    grep: if app.intruder_state.grep.is_empty() {
-                        None
-                    } else {
-                        Some(app.intruder_state.grep.clone())
-                    },
+                    grep: (!app.intruder_state.grep.is_empty()).then(|| app.intruder_state.grep.clone()),
+                    grep_regex: app.intruder_state.grep_regex,
+                    grep_extract: (!app.intruder_state.grep_extract.is_empty()).then(|| app.intruder_state.grep_extract.clone()),
                     options: SendOptions::default(),
                     record_flows: true,
                 };
@@ -103,7 +155,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             }
 
             ui.label("Host:");
-            ui.add(TextEdit::singleline(&mut app.intruder_state.target.host).desired_width(160.0).font(egui::TextStyle::Monospace));
+            ui.add(TextEdit::singleline(&mut app.intruder_state.target.host).desired_width(150.0).font(egui::TextStyle::Monospace));
             let mut port = app.intruder_state.target.port as u32;
             if ui.add(egui::DragValue::new(&mut port).range(1..=65535)).changed() {
                 app.intruder_state.target.port = port as u16;
@@ -119,12 +171,15 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     ui.selectable_value(&mut app.intruder_state.attack_type, AttackType::ClusterBomb, "ClusterBomb (cartesian)");
                 });
 
-            ui.label("Concurrency:");
+            ui.label("Threads:");
             ui.add(egui::DragValue::new(&mut app.intruder_state.concurrency).range(1..=64));
             ui.label("Delay ms:");
             ui.add(egui::DragValue::new(&mut app.intruder_state.delay_ms).range(0..=10_000));
             ui.label("Grep:");
-            ui.add(TextEdit::singleline(&mut app.intruder_state.grep).hint_text("match string").desired_width(110.0));
+            ui.add(TextEdit::singleline(&mut app.intruder_state.grep).hint_text("match text/regex").desired_width(120.0).font(egui::TextStyle::Monospace));
+            ui.checkbox(&mut app.intruder_state.grep_regex, "Regex");
+            ui.label("Extract:");
+            ui.add(TextEdit::singleline(&mut app.intruder_state.grep_extract).hint_text(r#"e.g. "token":"([^"]+)""#).desired_width(145.0).font(egui::TextStyle::Monospace));
         });
         ui.separator();
 
@@ -141,15 +196,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             });
             ScrollArea::vertical()
                 .id_salt("intruder_tpl")
-                .max_height(210.0)
+                .max_height(200.0)
                 .show(&mut cols[0], |ui| {
-                    ui.add(
-                        TextEdit::multiline(&mut app.intruder_state.template)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(10),
-                    );
+                    crate::widgets::http_code_editor(ui, &mut app.intruder_state.template, 10);
                 });
 
             cols[1].horizontal(|ui| {
@@ -168,7 +217,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     1
                 },
                 |pcols| {
-                    ScrollArea::vertical().id_salt("p1_scroll").max_height(210.0).show(&mut pcols[0], |ui| {
+                    ScrollArea::vertical().id_salt("p1_scroll").max_height(200.0).show(&mut pcols[0], |ui| {
                         ui.add(
                             TextEdit::multiline(&mut app.intruder_state.payloads_1)
                                 .font(egui::TextStyle::Monospace)
@@ -177,7 +226,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         );
                     });
                     if pcols.len() > 1 {
-                        ScrollArea::vertical().id_salt("p2_scroll").max_height(210.0).show(&mut pcols[1], |ui| {
+                        ScrollArea::vertical().id_salt("p2_scroll").max_height(200.0).show(&mut pcols[1], |ui| {
                             ui.add(
                                 TextEdit::multiline(&mut app.intruder_state.payloads_2)
                                     .hint_text("Payload Set 2 (one per line)")
@@ -215,39 +264,70 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             }
         }
 
-        // Results Table
+        // Clickable-sort Results Table
         let mut inspect_flow = None;
+        let mut sort_clicked: Option<IntruderSort> = None;
+        let active_sort = app.intruder_state.sort;
+        let sort_desc = app.intruder_state.sort_desc;
         let results = &app.intruder_state.selected_results;
+
+        let cols_spec = [
+            ("#", IntruderSort::Index),
+            ("Payload(s)", IntruderSort::Payload),
+            ("Status", IntruderSort::Status),
+            ("Length", IntruderSort::Length),
+            ("Words", IntruderSort::Words),
+            ("Time", IntruderSort::Time),
+            ("Grep", IntruderSort::Grep),
+            ("Extract", IntruderSort::Extract),
+        ];
+
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
-            .column(Column::initial(50.0))
-            .column(Column::initial(220.0))
-            .column(Column::initial(70.0))
-            .column(Column::initial(80.0))
-            .column(Column::initial(70.0))
-            .column(Column::initial(80.0))
-            .column(Column::initial(70.0))
+            .column(Column::initial(48.0))
+            .column(Column::initial(190.0))
+            .column(Column::initial(68.0))
+            .column(Column::initial(78.0))
+            .column(Column::initial(64.0))
+            .column(Column::initial(74.0))
+            .column(Column::initial(72.0))
+            .column(Column::initial(170.0))
             .column(Column::remainder())
-            .header(22.0, |mut h| {
-                for c in ["#", "Payload(s)", "Status", "Length", "Words", "Time", "Grep", "Action / Error"] {
+            .header(24.0, |mut h| {
+                for (title, col_sort) in cols_spec {
                     h.col(|ui| {
-                        ui.strong(c);
+                        let arrow = if active_sort == col_sort {
+                            if sort_desc { " ▼" } else { " ▲" }
+                        } else {
+                            ""
+                        };
+                        let txt = format!("{title}{arrow}");
+                        let r = ui.selectable_label(active_sort == col_sort, RichText::new(txt).strong());
+                        if r.clicked() {
+                            sort_clicked = Some(col_sort);
+                        }
                     });
                 }
+                h.col(|ui| {
+                    ui.strong("Action / Error");
+                });
             })
             .body(|body| {
                 body.rows(22.0, results.len(), |mut row| {
                     let r = &results[row.index()];
                     row.col(|ui| {
-                        ui.label(RichText::new(format!("{}", r.index + 1)).monospace());
+                        ui.label(RichText::new(format!("{}", r.index + 1)).monospace().color(text_muted(ui)));
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(r.payloads.join(" | ")).monospace());
                     });
                     row.col(|ui| {
-                        let s = r.status.map(|x| x.to_string()).unwrap_or_else(|| "-".into());
-                        ui.label(RichText::new(s).color(status_color(r.status)).strong().monospace());
+                        if let Some(code) = r.status {
+                            mini_badge(ui, &code.to_string(), status_color_for(Some(code), dark));
+                        } else {
+                            ui.label(RichText::new("-").monospace().color(text_muted(ui)));
+                        }
                     });
                     row.col(|ui| {
                         ui.label(RichText::new(r.length.map(|x| x.to_string()).unwrap_or_default()).monospace());
@@ -259,12 +339,17 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         ui.label(
                             RichText::new(r.elapsed_ms.map(|d| format!("{d:.0}ms")).unwrap_or_default())
                                 .monospace()
-                                .color(TEXT_MUTED),
+                                .color(text_muted(ui)),
                         );
                     });
                     row.col(|ui| {
                         if r.grep_match {
                             pill(ui, "MATCH", GREEN);
+                        }
+                    });
+                    row.col(|ui| {
+                        if let Some(ext) = &r.grep_extracted {
+                            mini_badge(ui, ext, ACCENT_CYAN);
                         }
                     });
                     row.col(|ui| {
@@ -279,6 +364,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 });
             });
 
+        if let Some(col) = sort_clicked {
+            app.intruder_state.toggle_sort(col);
+        }
         if let Some(fid) = inspect_flow {
             app.jump_to_flow(fid);
         }

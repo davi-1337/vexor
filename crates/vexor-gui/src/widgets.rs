@@ -6,8 +6,8 @@ use vexor_core::codec::{hexdump, parse_query, pretty_json};
 use vexor_core::model::{HttpRequest, HttpResponse};
 
 use crate::icons::{inline_icon, Icon};
-use crate::syntax::{highlight_http, SyntaxColors};
-use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted};
+use crate::syntax::{highlight_http, highlight_http_with_search, SyntaxColors};
+use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted, AMBER, RED};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum BodyView {
@@ -98,8 +98,63 @@ pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Re
     )
 }
 
+fn inline_find_bar(ui: &mut Ui, key: &str, haystack: &str) -> Option<regex::Regex> {
+    let q_id = ui.id().with(("http_find_q", key));
+    let rx_id = ui.id().with(("http_find_rx", key));
+    let mut query: String = ui.data(|d| d.get_temp(q_id)).unwrap_or_default();
+    let mut use_regex: bool = ui.data(|d| d.get_temp(rx_id)).unwrap_or(false);
+
+    let compiled = if query.trim().is_empty() {
+        Ok(None)
+    } else {
+        vexor_core::patterns::compile_pattern(&query, use_regex, true).map(Some)
+    };
+    let count = match &compiled {
+        Ok(Some(rx)) => rx.find_iter(haystack).count(),
+        _ => 0,
+    };
+
+    ui.horizontal(|ui| {
+        ui.add(
+            TextEdit::singleline(&mut query)
+                .hint_text("Find pattern (literal or regex)...")
+                .desired_width(190.0)
+                .font(egui::TextStyle::Monospace),
+        );
+        ui.checkbox(&mut use_regex, "Regex");
+        if !query.is_empty() {
+            match &compiled {
+                Ok(Some(_)) => {
+                    mini_badge(
+                        ui,
+                        &format!("{count} match{}", if count == 1 { "" } else { "es" }),
+                        if count > 0 { AMBER } else { text_muted(ui) },
+                    );
+                }
+                Err(_) => mini_badge(ui, "invalid regex", RED),
+                _ => {}
+            }
+            if ui.small_button("×").clicked() {
+                query.clear();
+            }
+        }
+    });
+
+    ui.data_mut(|d| {
+        d.insert_temp(q_id, query);
+        d.insert_temp(rx_id, use_regex);
+    });
+    compiled.ok().flatten()
+}
+
 /// Read-only, line-numbered, syntax-highlighted HTTP viewer.
-fn highlighted_http_pane(ui: &mut Ui, raw_text: &str, min_width: f32, min_height: f32) {
+fn highlighted_http_pane(
+    ui: &mut Ui,
+    raw_text: &str,
+    min_width: f32,
+    min_height: f32,
+    search: Option<&regex::Regex>,
+) {
     let dark = is_dark(ui);
     let mut display = if raw_text.len() > 256 * 1024 {
         let mut s = raw_text[..256 * 1024].to_string();
@@ -143,7 +198,7 @@ fn highlighted_http_pane(ui: &mut Ui, raw_text: &str, min_width: f32, min_height
                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
                         let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
-                            let job = highlight_http(string, dark, wrap_width);
+                            let job = highlight_http_with_search(string, dark, wrap_width, search);
                             ui.fonts(|f| f.layout_job(job))
                         };
                         ui.add(
@@ -236,6 +291,27 @@ pub fn render_request_viewer(
     });
     ui.separator();
 
+    let req_text_for_view = match *view {
+        BodyView::Raw => Some(String::from_utf8_lossy(&req.to_raw()).to_string()),
+        BodyView::Pretty => {
+            let decoded = req.decoded_body();
+            let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
+            let mut head = format!("{} {} {}\n", req.method, req.path, req.http_version);
+            for (k, v) in &req.headers {
+                head.push_str(&format!("{k}: {v}\n"));
+            }
+            if !pretty_body.is_empty() {
+                head.push('\n');
+                head.push_str(&pretty_body);
+            }
+            Some(head)
+        }
+        _ => None,
+    };
+    let req_search = req_text_for_view
+        .as_deref()
+        .and_then(|t| inline_find_bar(ui, &format!("req_{id_salt}"), t));
+
     let pane_width = finite_available_width(ui);
     let pane_height = finite_available_height(ui);
     ScrollArea::both()
@@ -244,22 +320,10 @@ pub fn render_request_viewer(
         .show(ui, |ui| {
             ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
             match *view {
-            BodyView::Raw => {
-                let s = String::from_utf8_lossy(&req.to_raw()).to_string();
-                highlighted_http_pane(ui, &s, pane_width, pane_height);
-            }
-            BodyView::Pretty => {
-                let decoded = req.decoded_body();
-                let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
-                let mut head = format!("{} {} {}\n", req.method, req.path, req.http_version);
-                for (k, v) in &req.headers {
-                    head.push_str(&format!("{k}: {v}\n"));
+            BodyView::Raw | BodyView::Pretty => {
+                if let Some(s) = &req_text_for_view {
+                    highlighted_http_pane(ui, s, pane_width, pane_height, req_search.as_ref());
                 }
-                if !pretty_body.is_empty() {
-                    head.push('\n');
-                    head.push_str(&pretty_body);
-                }
-                highlighted_http_pane(ui, &head, pane_width, pane_height);
             }
             BodyView::Headers => {
                 egui::Grid::new(format!("req_hdrs_{id_salt}"))
@@ -383,6 +447,27 @@ pub fn render_response_viewer(
         return None;
     };
 
+    let resp_text_for_view = match *view {
+        BodyView::Raw => Some(String::from_utf8_lossy(&r.to_raw_decoded()).to_string()),
+        BodyView::Pretty => {
+            let decoded = r.decoded_body();
+            let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
+            let mut text = format!("{} {} {}\n", r.http_version, r.status, r.reason);
+            for (k, v) in &r.headers {
+                text.push_str(&format!("{k}: {v}\n"));
+            }
+            if !pretty_body.is_empty() {
+                text.push('\n');
+                text.push_str(&pretty_body);
+            }
+            Some(text)
+        }
+        _ => None,
+    };
+    let resp_search = resp_text_for_view
+        .as_deref()
+        .and_then(|t| inline_find_bar(ui, &format!("resp_{id_salt}"), t));
+
     let pane_width = finite_available_width(ui);
     let pane_height = finite_available_height(ui);
     ScrollArea::both()
@@ -391,22 +476,10 @@ pub fn render_response_viewer(
         .show(ui, |ui| {
             ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
             match *view {
-            BodyView::Raw => {
-                let s = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-                highlighted_http_pane(ui, &s, pane_width, pane_height);
-            }
-            BodyView::Pretty => {
-                let decoded = r.decoded_body();
-                let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
-                let mut text = format!("{} {} {}\n", r.http_version, r.status, r.reason);
-                for (k, v) in &r.headers {
-                    text.push_str(&format!("{k}: {v}\n"));
+            BodyView::Raw | BodyView::Pretty => {
+                if let Some(s) = &resp_text_for_view {
+                    highlighted_http_pane(ui, s, pane_width, pane_height, resp_search.as_ref());
                 }
-                if !pretty_body.is_empty() {
-                    text.push('\n');
-                    text.push_str(&pretty_body);
-                }
-                highlighted_http_pane(ui, &text, pane_width, pane_height);
             }
             BodyView::Headers | BodyView::Params => {
                 egui::Grid::new(format!("resp_hdrs_{id_salt}"))

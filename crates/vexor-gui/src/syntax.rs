@@ -81,6 +81,16 @@ fn fmt(color: Color32, size: f32) -> TextFormat {
 
 /// Produces a syntax-highlighted `LayoutJob` for any raw HTTP request or response string.
 pub fn highlight_http(text: &str, dark: bool, wrap_width: f32) -> LayoutJob {
+    highlight_http_with_search(text, dark, wrap_width, None)
+}
+
+/// Produces a syntax-highlighted `LayoutJob` with optional live regex/literal match highlighting.
+pub fn highlight_http_with_search(
+    text: &str,
+    dark: bool,
+    wrap_width: f32,
+    search: Option<&regex::Regex>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let c = SyntaxColors::for_theme(dark);
@@ -132,7 +142,67 @@ pub fn highlight_http(text: &str, dark: bool, wrap_width: f32) -> LayoutJob {
         highlight_body(&mut job, &body_buf, &c, sz);
     }
 
+    if let Some(rx) = search {
+        overlay_search_matches(&mut job, rx, dark);
+    }
+
     job
+}
+
+fn overlay_search_matches(job: &mut LayoutJob, rx: &regex::Regex, dark: bool) {
+    let matches: Vec<(usize, usize)> = rx
+        .find_iter(&job.text)
+        .filter(|m| m.start() < m.end())
+        .take(500)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    if matches.is_empty() {
+        return;
+    }
+
+    let hl_bg = if dark {
+        Color32::from_rgb(180, 110, 12)
+    } else {
+        Color32::from_rgb(254, 240, 138)
+    };
+    let hl_fg = if dark {
+        Color32::from_rgb(255, 255, 255)
+    } else {
+        Color32::from_rgb(20, 20, 20)
+    };
+
+    let mut new_sections = Vec::with_capacity(job.sections.len() + matches.len() * 2);
+    for sec in &job.sections {
+        let mut cur = sec.byte_range.start;
+        let end = sec.byte_range.end;
+        for &(ms, me) in &matches {
+            if me <= cur {
+                continue;
+            }
+            if ms >= end {
+                break;
+            }
+            let os = ms.max(cur);
+            let oe = me.min(end);
+            if os > cur {
+                let mut s = sec.clone();
+                s.byte_range = cur..os;
+                new_sections.push(s);
+            }
+            let mut msec = sec.clone();
+            msec.byte_range = os..oe;
+            msec.format.background = hl_bg;
+            msec.format.color = hl_fg;
+            new_sections.push(msec);
+            cur = oe;
+        }
+        if cur < end {
+            let mut s = sec.clone();
+            s.byte_range = cur..end;
+            new_sections.push(s);
+        }
+    }
+    job.sections = new_sections;
 }
 
 fn highlight_first_line(job: &mut LayoutJob, line: &str, c: &SyntaxColors, dark: bool, sz: f32) {

@@ -309,11 +309,13 @@ impl VexorApp {
                 self.tab = tab;
             }
 
-            let (focus_filter, send_repeater, send_intruder, copy_url, refresh, new_repeater, focus_address) = ctx.input(|i| {
+            let (focus_filter, send_repeater, send_intruder, toggle_intercept, open_patterns, copy_url, refresh, new_repeater, focus_address) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F),
                     i.key_pressed(egui::Key::R) && !shift,
                     i.key_pressed(egui::Key::I) && !shift,
+                    i.key_pressed(egui::Key::I) && shift,
+                    i.key_pressed(egui::Key::P) && !shift,
                     i.key_pressed(egui::Key::C) && shift,
                     i.key_pressed(egui::Key::R) && shift,
                     i.key_pressed(egui::Key::T) && !shift,
@@ -325,6 +327,16 @@ impl VexorApp {
                 self.tab = MainTab::Proxy;
                 self.proxy_state.subtab = ProxySubTab::History;
                 self.focus_filter = true;
+            }
+            if open_patterns {
+                self.tab = MainTab::Proxy;
+                self.proxy_state.subtab = ProxySubTab::Patterns;
+            }
+            if toggle_intercept {
+                let s = self.engine.settings();
+                let next = !(s.intercept_requests || s.intercept_responses);
+                let _ = self.engine.set_intercept(Some(next), if next { None } else { Some(false) });
+                self.toast = Some(if next { "Intercept ON".into() } else { "Intercept OFF (Forwarding)".into() });
             }
             if refresh {
                 self.proxy_state.refresh_flows(&self.engine);

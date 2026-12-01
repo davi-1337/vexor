@@ -7,6 +7,7 @@ use vexor_core::config::{MatchReplaceRule, Settings};
 use vexor_core::http_raw::{parse_request, Target};
 use vexor_core::intercept::{InterceptAction, InterceptItem, InterceptPhase, InterceptResolution};
 use vexor_core::model::{Flow, FlowId, FlowSort, FlowSummary, HttpResponse, WsMessage};
+use vexor_core::patterns::{PatternHit, PatternRule, PatternTarget};
 use vexor_core::sitemap::SiteMapNode;
 use vexor_core::VexorEngine;
 use vexor_server::to_curl;
@@ -26,6 +27,7 @@ pub enum ProxySubTab {
     History,
     SiteMap,
     MatchReplace,
+    Patterns,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,20 @@ pub struct ProxyTabState {
     // Match & Replace
     pub mr_rules: Vec<MatchReplaceRule>,
     pub new_mr: MatchReplaceRule,
+    // Pattern Matching
+    pub pattern_query: String,
+    pub pattern_regex: bool,
+    pub pattern_case_insensitive: bool,
+    pub pattern_target: PatternTarget,
+    pub pattern_hits: Vec<PatternHit>,
+    pub pattern_err: Option<String>,
+    pub pattern_rules: Vec<PatternRule>,
+    pub new_pattern_name: String,
+    pub new_pattern_expr: String,
+    pub new_pattern_tag: String,
+    pub new_pattern_hl: String,
+    pub new_pattern_regex: bool,
+    pub new_pattern_target: PatternTarget,
 }
 
 impl ProxyTabState {
@@ -127,13 +143,46 @@ impl ProxyTabState {
                 regex: false,
                 comment: String::new(),
             },
+            pattern_query: String::new(),
+            pattern_regex: true,
+            pattern_case_insensitive: true,
+            pattern_target: PatternTarget::Any,
+            pattern_hits: Vec::new(),
+            pattern_err: None,
+            pattern_rules: s.pattern_rules.clone(),
+            new_pattern_name: String::new(),
+            new_pattern_expr: String::new(),
+            new_pattern_tag: String::new(),
+            new_pattern_hl: "orange".into(),
+            new_pattern_regex: true,
+            new_pattern_target: PatternTarget::Any,
         }
     }
 
     pub fn sync_settings(&mut self, engine: &VexorEngine) {
         let s = engine.settings();
         self.mr_rules = s.match_replace;
+        self.pattern_rules = s.pattern_rules;
         self.intercept_filter_buf = s.intercept_filter;
+    }
+
+    pub fn run_pattern_search(&mut self, engine: &VexorEngine) {
+        match engine.search_pattern(
+            &self.pattern_query,
+            self.pattern_regex,
+            self.pattern_case_insensitive,
+            self.pattern_target,
+            300,
+        ) {
+            Ok(hits) => {
+                self.pattern_hits = hits;
+                self.pattern_err = None;
+            }
+            Err(e) => {
+                self.pattern_err = Some(e.to_string());
+                self.pattern_hits.clear();
+            }
+        }
     }
 
     pub fn sync_intercept(&mut self, engine: &VexorEngine) {
@@ -263,6 +312,18 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 ) {
                     app.proxy_state.subtab = ProxySubTab::MatchReplace;
                 }
+                let active_pat_rules = app.proxy_state.pattern_rules.iter().filter(|r| r.enabled).count();
+                let pat_badge = (active_pat_rules > 0).then(|| active_pat_rules.to_string());
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::Patterns,
+                    Icon::Search,
+                    "Patterns",
+                    pat_badge.as_deref().map(|s| (s, crate::theme::PURPLE)),
+                    "Global regex/literal search and live auto-tag pattern rules · Ctrl/Cmd+P",
+                ) {
+                    app.proxy_state.subtab = ProxySubTab::Patterns;
+                }
             });
         });
 
@@ -271,6 +332,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         ProxySubTab::History => show_history(app, ctx),
         ProxySubTab::SiteMap => show_sitemap(app, ctx),
         ProxySubTab::MatchReplace => show_match_replace(app, ctx),
+        ProxySubTab::Patterns => show_patterns(app, ctx),
     }
 }
 
@@ -1287,6 +1349,232 @@ fn show_match_replace(app: &mut VexorApp, ctx: &Context) {
         }
         if changed {
             let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+        }
+    });
+}
+
+fn show_patterns(app: &mut VexorApp, ctx: &Context) {
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.heading("Pattern Matching & Live Auto-Highlight");
+            ui.label(
+                RichText::new("Search all captured requests/responses with Regex or enable live auto-tagging rules.")
+                    .color(text_muted(ui)),
+            );
+        });
+        ui.separator();
+
+        // Global pattern search bar
+        let mut run_search = false;
+        ui.horizontal_wrapped(|ui| {
+            let resp = ui.add(
+                TextEdit::singleline(&mut app.proxy_state.pattern_query)
+                    .hint_text(r"Regex or literal (e.g. eyJ[A-Za-z0-9_-]+\.eyJ... or password)")
+                    .desired_width(360.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                run_search = true;
+            }
+            ui.checkbox(&mut app.proxy_state.pattern_regex, "Regex");
+            ui.checkbox(&mut app.proxy_state.pattern_case_insensitive, "Ignore case");
+            egui::ComboBox::from_id_salt("pat_search_target")
+                .selected_text(app.proxy_state.pattern_target.label())
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for &t in PatternTarget::ALL {
+                        ui.selectable_value(&mut app.proxy_state.pattern_target, t, t.label());
+                    }
+                });
+            if ui
+                .add(egui::Button::new(RichText::new("Search Flows").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
+                .clicked()
+            {
+                run_search = true;
+            }
+            if !app.proxy_state.pattern_hits.is_empty() {
+                pill(ui, &format!("{} match(es)", app.proxy_state.pattern_hits.len()), GREEN);
+            }
+        });
+
+        // Quick preset search chips
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Quick search:").small().color(text_muted(ui)));
+            for preset in vexor_core::patterns::builtin_presets() {
+                if ui.small_button(&preset.name).clicked() {
+                    app.proxy_state.pattern_query = preset.pattern;
+                    app.proxy_state.pattern_regex = preset.regex;
+                    app.proxy_state.pattern_case_insensitive = preset.case_insensitive;
+                    app.proxy_state.pattern_target = preset.target;
+                    run_search = true;
+                }
+            }
+        });
+
+        if run_search {
+            app.proxy_state.run_pattern_search(&app.engine);
+        }
+        if let Some(err) = &app.proxy_state.pattern_err {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.separator();
+
+        // Split: top Search Hits table, bottom Auto-Tag & Highlight Rules
+        let dark = is_dark(ui);
+        let mut jump_flow: Option<FlowId> = None;
+        let hits = &app.proxy_state.pattern_hits;
+
+        ui.push_id("pattern_hits_area", |ui| {
+            let max_h = (ui.available_height() * 0.45).max(130.0);
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(max_h)
+                .column(Column::initial(54.0))
+                .column(Column::initial(70.0))
+                .column(Column::initial(160.0))
+                .column(Column::initial(95.0))
+                .column(Column::initial(220.0))
+                .column(Column::remainder())
+                .header(24.0, |mut h| {
+                    for title in ["#", "Method", "Host", "Location", "Matched", "Context Snippet"] {
+                        h.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(22.0, hits.len(), |mut row| {
+                        let hit = &hits[row.index()];
+                        row.col(|ui| {
+                            if ui.selectable_label(false, RichText::new(format!("#{}", hit.flow_id)).monospace()).clicked() {
+                                jump_flow = Some(hit.flow_id);
+                            }
+                        });
+                        row.col(|ui| {
+                            mini_badge(ui, &hit.method, method_color_for(&hit.method, dark));
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&hit.host).monospace());
+                        });
+                        row.col(|ui| {
+                            mini_badge(ui, &hit.location, ACCENT_CYAN);
+                        });
+                        row.col(|ui| {
+                            if ui
+                                .selectable_label(false, RichText::new(&hit.matched).monospace().color(AMBER).strong())
+                                .clicked()
+                            {
+                                jump_flow = Some(hit.flow_id);
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(&hit.snippet).monospace().small().color(text_muted(ui)));
+                        });
+                    });
+                });
+        });
+
+        if let Some(fid) = jump_flow {
+            app.jump_to_flow(fid);
+            return;
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.strong("Live Auto-Tag & Auto-Highlight Pattern Rules (applied to incoming responses)");
+
+        // Add custom pattern rule bar
+        ui.horizontal_wrapped(|ui| {
+            ui.add(TextEdit::singleline(&mut app.proxy_state.new_pattern_name).hint_text("Rule name").desired_width(130.0));
+            ui.add(
+                TextEdit::singleline(&mut app.proxy_state.new_pattern_expr)
+                    .hint_text("Regex / literal pattern")
+                    .desired_width(220.0)
+                    .font(egui::TextStyle::Monospace),
+            );
+            ui.checkbox(&mut app.proxy_state.new_pattern_regex, "Regex");
+            egui::ComboBox::from_id_salt("new_pat_target")
+                .selected_text(app.proxy_state.new_pattern_target.label())
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    for &t in PatternTarget::ALL {
+                        ui.selectable_value(&mut app.proxy_state.new_pattern_target, t, t.label());
+                    }
+                });
+            ui.add(TextEdit::singleline(&mut app.proxy_state.new_pattern_tag).hint_text("tag").desired_width(80.0));
+            egui::ComboBox::from_id_salt("new_pat_hl")
+                .selected_text(&app.proxy_state.new_pattern_hl)
+                .width(74.0)
+                .show_ui(ui, |ui| {
+                    for c in ["red", "orange", "yellow", "green", "blue", "purple"] {
+                        ui.selectable_value(&mut app.proxy_state.new_pattern_hl, c.to_string(), c);
+                    }
+                });
+            if ui.button("+ Add Rule").clicked() && !app.proxy_state.new_pattern_expr.trim().is_empty() {
+                let name = if app.proxy_state.new_pattern_name.trim().is_empty() {
+                    app.proxy_state.new_pattern_expr.chars().take(24).collect()
+                } else {
+                    app.proxy_state.new_pattern_name.trim().to_string()
+                };
+                app.proxy_state.pattern_rules.push(PatternRule {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    enabled: true,
+                    name,
+                    pattern: app.proxy_state.new_pattern_expr.trim().to_string(),
+                    regex: app.proxy_state.new_pattern_regex,
+                    case_insensitive: true,
+                    target: app.proxy_state.new_pattern_target,
+                    tag: (!app.proxy_state.new_pattern_tag.trim().is_empty())
+                        .then(|| app.proxy_state.new_pattern_tag.trim().to_string()),
+                    highlight: Some(app.proxy_state.new_pattern_hl.clone()),
+                });
+                app.proxy_state.new_pattern_name.clear();
+                app.proxy_state.new_pattern_expr.clear();
+                app.proxy_state.new_pattern_tag.clear();
+                let _ = app.engine.set_pattern_rules(app.proxy_state.pattern_rules.clone());
+            }
+        });
+
+        let mut rules_changed = false;
+        let mut remove_rule = None;
+        ScrollArea::vertical().id_salt("pattern_rules_scroll").show(ui, |ui| {
+            egui::Grid::new("pat_rules_grid")
+                .striped(true)
+                .num_columns(7)
+                .spacing([10.0, 5.0])
+                .show(ui, |ui| {
+                    ui.strong("On");
+                    ui.strong("Name");
+                    ui.strong("Target");
+                    ui.strong("Pattern");
+                    ui.strong("Tag");
+                    ui.strong("Color");
+                    ui.strong("");
+                    ui.end_row();
+                    for (i, r) in app.proxy_state.pattern_rules.iter_mut().enumerate() {
+                        if ui.checkbox(&mut r.enabled, "").changed() {
+                            rules_changed = true;
+                        }
+                        ui.label(RichText::new(&r.name).strong());
+                        mini_badge(ui, r.target.label(), ACCENT_CYAN);
+                        ui.label(RichText::new(r.pattern.chars().take(60).collect::<String>()).monospace().small());
+                        ui.label(RichText::new(r.tag.as_deref().unwrap_or("-")).monospace().small());
+                        ui.label(RichText::new(r.highlight.as_deref().unwrap_or("-")).small());
+                        if ui.small_button(RichText::new("✕").color(RED)).clicked() {
+                            remove_rule = Some(i);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+        if let Some(idx) = remove_rule {
+            app.proxy_state.pattern_rules.remove(idx);
+            rules_changed = true;
+        }
+        if rules_changed {
+            let _ = app.engine.set_pattern_rules(app.proxy_state.pattern_rules.clone());
         }
     });
 }

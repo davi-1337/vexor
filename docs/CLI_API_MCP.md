@@ -6,6 +6,14 @@ Every core feature in Vexor is scriptable and AI-accessible via three synchroniz
 
 ## 1. Installing the CLI (`vexor-proxy`)
 
+Current published pre-release:
+
+```bash
+cargo install vexor-proxy --version 1.0.3-beta
+```
+
+After a stable release, the version flag is optional:
+
 ```bash
 cargo install vexor-proxy
 ```

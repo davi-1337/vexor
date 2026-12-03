@@ -4,9 +4,19 @@ This reference is for operators and maintainers. It covers installing Vexor, und
 
 ## Install the CLI
 
+Current published pre-release:
+
+```bash
+cargo install vexor-proxy --version 1.0.3-beta
+```
+
+After a stable release is published, the version flag is optional:
+
 ```bash
 cargo install vexor-proxy
 ```
+
+Cargo does not select pre-release versions for an unversioned install requirement. Specify the pre-release explicitly.
 
 The `vexor-proxy` package installs the `vexor` binary. The crate name and binary name differ intentionally.
 

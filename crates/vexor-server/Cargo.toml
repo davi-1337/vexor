@@ -10,7 +10,7 @@ keywords = ["proxy", "http", "mcp", "security", "api"]
 categories = ["network-programming", "web-programming"]
 
 [dependencies]
-vexor-core = { version = "1.0.1-beta.1", path = "../vexor-core" }
+vexor-core = { version = "1.0.2-beta.2", path = "../vexor-core" }
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true

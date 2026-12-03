@@ -1555,28 +1555,28 @@ impl ExtensionManager {
 fn embedded_extensions() -> Vec<(&'static str, &'static str)> {
     vec![
         (
-            include_str!("../../../extensions/request-smuggler/manifest.json"),
-            include_str!("../../../extensions/request-smuggler/extension.js"),
+            include_str!("../assets/extensions/request-smuggler/manifest.json"),
+            include_str!("../assets/extensions/request-smuggler/extension.js"),
         ),
         (
-            include_str!("../../../extensions/race-condition/manifest.json"),
-            include_str!("../../../extensions/race-condition/extension.js"),
+            include_str!("../assets/extensions/race-condition/manifest.json"),
+            include_str!("../assets/extensions/race-condition/extension.js"),
         ),
         (
-            include_str!("../../../extensions/authorization-matrix/manifest.json"),
-            include_str!("../../../extensions/authorization-matrix/extension.js"),
+            include_str!("../assets/extensions/authorization-matrix/manifest.json"),
+            include_str!("../assets/extensions/authorization-matrix/extension.js"),
         ),
         (
-            include_str!("../../../extensions/auto-repeater/manifest.json"),
-            include_str!("../../../extensions/auto-repeater/extension.js"),
+            include_str!("../assets/extensions/auto-repeater/manifest.json"),
+            include_str!("../assets/extensions/auto-repeater/extension.js"),
         ),
         (
-            include_str!("../../../extensions/secret-hunter/manifest.json"),
-            include_str!("../../../extensions/secret-hunter/extension.js"),
+            include_str!("../assets/extensions/secret-hunter/manifest.json"),
+            include_str!("../assets/extensions/secret-hunter/extension.js"),
         ),
         (
-            include_str!("../../../extensions/jwt-workbench/manifest.json"),
-            include_str!("../../../extensions/jwt-workbench/extension.js"),
+            include_str!("../assets/extensions/jwt-workbench/manifest.json"),
+            include_str!("../assets/extensions/jwt-workbench/extension.js"),
         ),
     ]
 }

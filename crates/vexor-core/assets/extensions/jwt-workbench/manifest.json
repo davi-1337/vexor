@@ -1,0 +1,31 @@
+{
+  "id": "jwt-workbench",
+  "name": "JWT Workbench",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "category": "Utilities",
+  "description": "Burp JWT Editor-inspired native suite tab & context menu extension. Extracts JWTs from any HTTP History flow, decodes & audits claims, forges alg:none / unsigned / admin-elevated tokens in 1 click, and sends tampered requests straight to Repeater.",
+  "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "JWT",
+      "icon": "decoder",
+      "tooltip": "JWT decoder, security auditor & tamper workbench"
+    }
+  },
+  "hooks": {
+    "on_flow": false
+  },
+  "context_menus": [
+    {
+      "id": "extract-jwt",
+      "label": "Decode JWT in JWT Workbench",
+      "description": "Extract JWT from this request/response and open it in the JWT Workbench tab",
+      "surfaces": ["proxy_history"]
+    }
+  ],
+  "default_config": {},
+  "config_schema": { "type": "object", "properties": {} },
+  "operations": []
+}

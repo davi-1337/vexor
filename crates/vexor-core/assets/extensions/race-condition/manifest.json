@@ -1,0 +1,81 @@
+{
+  "id": "race-condition",
+  "name": "Race Condition + TOCTOU",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "category": "Active Scanner",
+  "description": "Active last-byte synchronized race testing for single-use operations, TOCTOU variants and response differentials, with replay confirmation and persisted evidence.",
+  "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "Race",
+      "icon": "play",
+      "tooltip": "Race Condition & TOCTOU synchronized burst tester"
+    }
+  },
+  "default_config": {
+    "mode": "single_use",
+    "concurrency": 12,
+    "confirmations": 2,
+    "timeout_ms": 10000,
+    "expected_successes": 1,
+    "accepted_statuses": [],
+    "success_marker": "",
+    "failure_marker": "",
+    "variants": [],
+    "report_differential": false,
+    "severity": "medium",
+    "exact_wire": false
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "mode": {"type": "string", "title": "Test mode", "enum": ["single_use", "toctou", "differential"]},
+      "concurrency": {"type": "integer", "title": "Concurrent requests", "minimum": 2, "maximum": 64},
+      "confirmations": {"type": "integer", "title": "Replay confirmations", "minimum": 1, "maximum": 5},
+      "timeout_ms": {"type": "integer", "title": "Race timeout (ms)", "minimum": 500, "maximum": 30000},
+      "expected_successes": {"type": "integer", "title": "Maximum legitimate successes", "minimum": 0, "maximum": 64},
+      "accepted_statuses": {"type": "array", "title": "Accepted HTTP statuses (blank = baseline)", "items": {"type": "integer", "minimum": 100, "maximum": 599}},
+      "success_marker": {"type": "string", "title": "Success body marker (optional)"},
+      "failure_marker": {"type": "string", "title": "Failure body marker (optional)"},
+      "variants": {"type": "array", "title": "TOCTOU values for {{value}} (optional)", "items": {"type": "string"}},
+      "report_differential": {"type": "boolean", "title": "Report repeated response differentials"},
+      "severity": {"type": "string", "title": "Finding severity", "enum": ["low", "medium", "high", "critical"]},
+      "exact_wire": {"type": "boolean", "title": "Preserve raw bytes (disable normalization)"}
+    }
+  },
+  "operations": [
+    {
+      "id": "single-use",
+      "description": "Find single-use operations that accept more concurrent successes than configured.",
+      "default_config": {
+        "mode": "single_use",
+        "concurrency": 16,
+        "confirmations": 2
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "toctou",
+      "description": "Test check-then-act windows with synchronized conflicting variants and repeated confirmation.",
+      "default_config": {
+        "mode": "toctou",
+        "concurrency": 16,
+        "confirmations": 2
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "differential",
+      "description": "Detect repeatable race-only response differentials with an explicit opt-in.",
+      "default_config": {
+        "mode": "differential",
+        "concurrency": 16,
+        "confirmations": 2,
+        "report_differential": true
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    }
+  ]
+}

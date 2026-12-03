@@ -12,10 +12,10 @@ use crate::VexorEngine;
 
 fn manifest(id: &str) -> Value {
     let raw = match id {
-        "request-smuggler" => include_str!("../../../extensions/request-smuggler/manifest.json"),
-        "race-condition" => include_str!("../../../extensions/race-condition/manifest.json"),
+        "request-smuggler" => include_str!("../assets/extensions/request-smuggler/manifest.json"),
+        "race-condition" => include_str!("../assets/extensions/race-condition/manifest.json"),
         "authorization-matrix" => {
-            include_str!("../../../extensions/authorization-matrix/manifest.json")
+            include_str!("../assets/extensions/authorization-matrix/manifest.json")
         }
         _ => panic!("unknown test extension"),
     };
@@ -24,10 +24,10 @@ fn manifest(id: &str) -> Value {
 
 fn source(id: &str) -> &'static str {
     match id {
-        "request-smuggler" => include_str!("../../../extensions/request-smuggler/extension.js"),
-        "race-condition" => include_str!("../../../extensions/race-condition/extension.js"),
+        "request-smuggler" => include_str!("../assets/extensions/request-smuggler/extension.js"),
+        "race-condition" => include_str!("../assets/extensions/race-condition/extension.js"),
         "authorization-matrix" => {
-            include_str!("../../../extensions/authorization-matrix/extension.js")
+            include_str!("../assets/extensions/authorization-matrix/extension.js")
         }
         _ => panic!("unknown test extension"),
     }

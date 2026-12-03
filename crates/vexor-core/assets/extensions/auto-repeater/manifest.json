@@ -1,0 +1,110 @@
+{
+  "id": "auto-repeater",
+  "name": "AutoRepeater",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "category": "Replay",
+  "description": "Lightweight PortSwigger AutoRepeater-inspired differential replayer: matches X in requests, replaces X -> Y across headers/path/body/raw, and highlights status & length discrepancies.",
+  "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "AutoRepeater",
+      "icon": "repeater",
+      "tooltip": "Differential X -> Y request replayer"
+    }
+  },
+  "default_config": {
+    "target_part": "raw",
+    "match_pattern": "",
+    "replace_with": "",
+    "use_regex": false,
+    "header_name": "Authorization",
+    "strip_header": false,
+    "flag_same_status": true,
+    "length_delta_threshold": 64,
+    "timeout_ms": 6000
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "target_part": {
+        "type": "string",
+        "title": "Apply replacement to",
+        "enum": ["raw", "header", "path", "body"]
+      },
+      "match_pattern": {
+        "type": "string",
+        "title": "Match (X)"
+      },
+      "replace_with": {
+        "type": "string",
+        "title": "Replace with (Y)"
+      },
+      "use_regex": {
+        "type": "boolean",
+        "title": "Use regular expression"
+      },
+      "header_name": {
+        "type": "string",
+        "title": "Header name (when target_part = header)"
+      },
+      "strip_header": {
+        "type": "boolean",
+        "title": "Remove header instead of replacing"
+      },
+      "flag_same_status": {
+        "type": "boolean",
+        "title": "Report finding when replayed response matches original 2xx status"
+      },
+      "length_delta_threshold": {
+        "type": "integer",
+        "title": "Max body length delta (bytes) to treat as identical",
+        "minimum": 0,
+        "maximum": 65536
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "title": "Timeout (ms)",
+        "minimum": 500,
+        "maximum": 30000
+      }
+    }
+  },
+  "operations": [
+    {
+      "id": "replace",
+      "description": "Replace X with Y in the request and compare baseline vs replayed response.",
+      "default_config": {
+        "target_part": "raw",
+        "use_regex": false,
+        "strip_header": false,
+        "timeout_ms": 6000
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "match_pattern": {"type": "string", "title": "Match (X)"},
+          "replace_with": {"type": "string", "title": "Replace with (Y)"}
+        }
+      }
+    },
+    {
+      "id": "strip-auth",
+      "description": "Strip Authorization / Cookie header and verify whether the endpoint still returns the same response.",
+      "default_config": {
+        "target_part": "header",
+        "header_name": "Authorization",
+        "strip_header": true,
+        "flag_same_status": true,
+        "timeout_ms": 6000
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "header_name": {"type": "string", "title": "Header to strip"}
+        }
+      }
+    }
+  ]
+}

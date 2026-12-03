@@ -4709,7 +4709,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vexor-core"
-version = "1.0.7-beta.1"
+version = "1.1.1-beta.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4752,7 +4752,7 @@ dependencies = [
 
 [[package]]
 name = "vexor-gui"
-version = "1.0.7-beta.1"
+version = "1.1.1-beta.2"
 dependencies = [
  "anyhow",
  "brotli",
@@ -4781,7 +4781,7 @@ dependencies = [
 
 [[package]]
 name = "vexor-proxy"
-version = "1.0.7-beta.1"
+version = "1.1.1-beta.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "vexor-server"
-version = "1.0.7-beta.1"
+version = "1.1.1-beta.2"
 dependencies = [
  "anyhow",
  "axum",

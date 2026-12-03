@@ -155,6 +155,15 @@ impl BrowsersTabState {
     }
 }
 
+const SIDEBAR_DEFAULT_WIDTH: f32 = 300.0;
+const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+const SIDEBAR_MAX_WIDTH: f32 = 520.0;
+
+fn sidebar_text_edit(ui: &mut egui::Ui, width: f32, edit: TextEdit<'_>) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    ui.add_sized([width.max(40.0), height], edit.desired_width(f32::INFINITY))
+}
+
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     let profile_root = app.engine.paths().browsers_dir();
     if app.browsers_state.profile_root != profile_root {
@@ -168,16 +177,21 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         app.browsers_state.refresh_profiles = false;
     }
 
+    let max_sidebar_width = (ctx.screen_rect().width() * 0.45).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+
     // Left Sidebar: Managed Browsers + Launch Form + Data Dir Switcher
     egui::SidePanel::left("browsers_sidebar")
         .resizable(true)
-        .default_width(300.0)
-        .min_width(240.0)
+        .default_width(SIDEBAR_DEFAULT_WIDTH)
+        .width_range(SIDEBAR_MIN_WIDTH..=max_sidebar_width)
         .show(ctx, |ui| {
             ScrollArea::vertical()
                 .id_salt("browsers_sidebar_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+            let content_width = ui.available_width().max(1.0);
+            ui.set_max_width(content_width);
+
             ui.heading("Managed Browsers");
             ui.label(
                 RichText::new("Shared live sessions: viewport input and AI/MCP automation stay available together.")
@@ -206,27 +220,65 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 egui::Frame::group(ui.style())
                     .stroke(Stroke::new(if is_sel { 1.5_f32 } else { 1.0_f32 }, if is_sel { crate::theme::accent(ui) } else { ui.visuals().widgets.noninteractive.bg_stroke.color }))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(is_sel, RichText::new(format!("[{}] {}", b.id, b.name)).strong())
-                                .clicked()
-                            {
-                                let selected_profile = app.browsers_state.profile_for_data_dir(&b.data_dir);
-                                app.browsers_state.selected = Some(b.id.clone());
-                                app.browsers_state.change_data_dir_buf = b.data_dir.clone();
-                                app.browsers_state.change_profile = selected_profile;
-                                if let Some(t) = b.tabs.iter().find(|t| t.active) {
-                                    app.browsers_state.address_bar = t.url.clone();
-                                }
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let card_width = ui.available_width().max(1.0);
+                        ui.set_max_width(card_width);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(card_width, ui.spacing().interact_size.y),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
                                 pill(ui, "HUMAN + AI", GREEN);
-                            });
-                        });
-                        ui.label(RichText::new(format!("Proxy: 127.0.0.1:{}", b.proxy_port)).small().monospace().color(ACCENT_CYAN));
-                        ui.label(RichText::new(format!("Profile: {}", b.data_dir)).small().color(TEXT_MUTED));
-                        ui.label(RichText::new(format!("Executable: {}", b.executable)).small().color(TEXT_MUTED));
-                        ui.horizontal(|ui| {
+                                let title_width = ui.available_width().max(24.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_width, ui.spacing().interact_size.y),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                        if ui
+                                            .selectable_label(
+                                                is_sel,
+                                                RichText::new(format!("[{}] {}", b.id, b.name)).strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            let selected_profile =
+                                                app.browsers_state.profile_for_data_dir(&b.data_dir);
+                                            app.browsers_state.selected = Some(b.id.clone());
+                                            app.browsers_state.change_data_dir_buf = b.data_dir.clone();
+                                            app.browsers_state.change_profile = selected_profile;
+                                            if let Some(t) = b.tabs.iter().find(|t| t.active) {
+                                                app.browsers_state.address_bar = t.url.clone();
+                                            }
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Proxy: 127.0.0.1:{}", b.proxy_port))
+                                    .small()
+                                    .monospace()
+                                    .color(ACCENT_CYAN),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Profile: {}", b.data_dir))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Executable: {}", b.executable))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
                             if ui.small_button("View Traffic").clicked() {
                                 app.filter_history_by_browser(&b.id);
                             }
@@ -245,7 +297,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             ui.separator();
             ui.strong("+ Launch New Browser");
             ui.label(RichText::new("Name (optional):").small());
-            ui.text_edit_singleline(&mut app.browsers_state.new_name);
+            sidebar_text_edit(ui, content_width, TextEdit::singleline(&mut app.browsers_state.new_name));
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Compatible browser:").small());
@@ -267,7 +319,8 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 .unwrap_or_else(|| "Automatic (recommended)".into());
             egui::ComboBox::from_id_salt("launch_browser_executable")
                 .selected_text(executable_label)
-                .width(ui.available_width())
+                .width(content_width)
+                .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut executable, None, "Automatic (settings or detected)");
                     for detected in &app.browsers_state.detected_browsers {
@@ -307,7 +360,8 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             };
             egui::ComboBox::from_id_salt("launch_browser_profile")
                 .selected_text(selected_label)
-                .width(ui.available_width())
+                .width(content_width)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for profile in &profile_choices {
                         let label = if profile_in_use(profile) {
@@ -325,33 +379,42 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             app.browsers_state.new_profile = launch_profile.clone();
 
             // Quick inline "+ Create Profile" so users can maintain multiple named profiles per project
-            ui.horizontal(|ui| {
-                let name_resp = ui.add(
-                    TextEdit::singleline(&mut app.browsers_state.new_profile_name)
-                        .hint_text("new profile (e.g. admin, user-b)")
-                        .desired_width((ui.available_width() - 62.0).max(90.0)),
-                );
-                let enter_pressed = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if ui.small_button("+ Create").clicked() || enter_pressed {
-                    let clean: String = app
-                        .browsers_state
-                        .new_profile_name
-                        .trim()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-                        .collect();
-                    if !clean.is_empty() {
-                        let dir = app.browsers_state.profile_root.join(&clean);
-                        if std::fs::create_dir_all(&dir).is_ok() {
-                            app.browsers_state.browser_profiles = app.engine.browser_profiles();
-                            app.browsers_state.new_profile = Some(clean.clone());
-                            app.browsers_state.new_data_dir.clear();
-                            app.browsers_state.new_profile_name.clear();
-                            app.notify(format!("Created project browser profile '{clean}'."));
-                        }
+            let mut create_profile_triggered = false;
+            ui.allocate_ui_with_layout(
+                egui::vec2(content_width, ui.spacing().interact_size.y),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let clicked = ui.small_button("+ Create").clicked();
+                    let input_width = ui.available_width();
+                    let name_resp = sidebar_text_edit(
+                        ui,
+                        input_width,
+                        TextEdit::singleline(&mut app.browsers_state.new_profile_name)
+                            .hint_text("new profile (e.g. admin, user-b)"),
+                    );
+                    let enter_pressed = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    create_profile_triggered = clicked || enter_pressed;
+                },
+            );
+            if create_profile_triggered {
+                let clean: String = app
+                    .browsers_state
+                    .new_profile_name
+                    .trim()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                    .collect();
+                if !clean.is_empty() {
+                    let dir = app.browsers_state.profile_root.join(&clean);
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        app.browsers_state.browser_profiles = app.engine.browser_profiles();
+                        app.browsers_state.new_profile = Some(clean.clone());
+                        app.browsers_state.new_data_dir.clear();
+                        app.browsers_state.new_profile_name.clear();
+                        app.notify(format!("Created project browser profile '{clean}'."));
                     }
                 }
-            });
+            }
 
             if let Some(ref prof) = app.browsers_state.new_profile {
                 if app.browsers_state.new_data_dir.trim().is_empty() && profile_in_use(prof) {
@@ -366,7 +429,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             }
 
             ui.label(RichText::new("Custom user-data-dir (optional override):").small());
-            let custom_dir = ui.add(
+            let custom_dir = sidebar_text_edit(
+                ui,
+                content_width,
                 TextEdit::singleline(&mut app.browsers_state.new_data_dir)
                     .hint_text("Leave empty to use project profile")
                     .font(egui::TextStyle::Monospace),
@@ -376,7 +441,11 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             }
 
             ui.label(RichText::new("Initial URL:").small());
-            ui.add(TextEdit::singleline(&mut app.browsers_state.new_url).font(egui::TextStyle::Monospace));
+            sidebar_text_edit(
+                ui,
+                content_width,
+                TextEdit::singleline(&mut app.browsers_state.new_url).font(egui::TextStyle::Monospace),
+            );
             ui.label(
                 RichText::new("Managed browsers always run headless; the live page is rendered only inside Vexor.")
                     .small()
@@ -438,7 +507,8 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 let mut change_profile = app.browsers_state.change_profile.clone();
                 egui::ComboBox::from_id_salt("change_browser_profile")
                     .selected_text(change_profile.as_deref().unwrap_or("Custom user-data-dir"))
-                    .width(ui.available_width())
+                    .width(content_width)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut change_profile, None, "Custom user-data-dir");
                         for profile in &app.browsers_state.browser_profiles {
@@ -457,7 +527,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     }
                     app.browsers_state.change_profile = change_profile;
                 }
-                let data_dir_edit = ui.add(
+                let data_dir_edit = sidebar_text_edit(
+                    ui,
+                    content_width,
                     TextEdit::singleline(&mut app.browsers_state.change_data_dir_buf)
                         .hint_text("/path/to/chrome-profile")
                         .font(egui::TextStyle::Monospace),
@@ -465,7 +537,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 if data_dir_edit.changed() {
                     app.browsers_state.change_profile = None;
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Reset to Default").clicked() {
                         app.browsers_state.change_profile = None;
                         app.browsers_state.change_data_dir_buf = app
@@ -1019,10 +1091,10 @@ fn show_browser_drawer(app: &mut VexorApp, ui: &mut egui::Ui, browser: &BrowserI
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use vexor_core::browser::{BrowserInfo, DetectedBrowser, TabInfo};
     use vexor_core::config::Paths;
 
-    #[test]
-    fn repro_sidebar_drift() {
+    fn make_test_app(light: bool) -> (tempfile::TempDir, egui::Context, VexorApp) {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::resolve(Some(temp.path().to_path_buf()), Some("browsers-ui-test"));
         let engine = VexorEngine::open(paths).unwrap();
@@ -1036,28 +1108,250 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = crate::fonts::install_fonts(&ctx);
         let mut app = VexorApp::new(engine, rt, None, ctx.clone());
+        if light {
+            app.theme_settings.preset = crate::theme::ThemePreset::Light;
+        } else {
+            app.theme_settings.preset = crate::theme::ThemePreset::Dark;
+        }
         crate::theme::apply_theme(&ctx, &app.theme_settings);
         app.tab = crate::app::MainTab::Browsers;
+        (temp, ctx, app)
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut VexorApp, size: egui::Vec2) -> f32 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            show(app, ctx);
+        });
+        egui::panel::PanelState::load(ctx, egui::Id::new("browsers_sidebar"))
+            .expect("browsers_sidebar panel state must exist")
+            .rect
+            .width()
+    }
+
+    fn sample_browser(id: &str, name: &str, data_dir: &str, executable: &str) -> BrowserInfo {
+        BrowserInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            proxy_port: 18080,
+            cdp_port: 19222,
+            data_dir: data_dir.to_string(),
+            executable: executable.to_string(),
+            headless: true,
+            width: 1280,
+            height: 800,
+            running: true,
+            active_tab: Some("tab-1".to_string()),
+            tabs: vec![TabInfo {
+                id: "tab-1".to_string(),
+                title: "Example Target Application Dashboard With Long Title".to_string(),
+                url: "https://target.example.com/app/dashboard?session=abcdef1234567890".to_string(),
+                active: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn sidebar_width_does_not_drift_over_many_frames_in_light_and_dark_themes() {
+        for light in [true, false] {
+            let (_temp, ctx, mut app) = make_test_app(light);
+            let screen = egui::vec2(1440.0, 900.0);
+            let mut widths = Vec::new();
+            for _ in 0..60 {
+                widths.push(run_frame(&ctx, &mut app, screen));
+            }
+            let first = widths[0];
+            let last = *widths.last().unwrap();
+            assert!(
+                (first - SIDEBAR_DEFAULT_WIDTH).abs() < 0.5,
+                "expected initial width ~{SIDEBAR_DEFAULT_WIDTH}, got {first} (light={light})"
+            );
+            assert!(
+                (last - first).abs() < 0.5,
+                "browsers_sidebar drifted from {first} to {last} (light={light}): {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_width_stays_stable_with_active_browsers_long_paths_and_scrolling() {
+        let (_temp, ctx, mut app) = make_test_app(true);
+        let screen = egui::vec2(1440.0, 640.0);
+
+        let long_profile = "super-long-persistent-profile-name-that-must-truncate-cleanly";
+        let long_dir = app.browsers_state.profile_root.join(long_profile).display().to_string();
+        let long_exec = "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary";
+
+        app.browsers_state.detected_browsers = vec![DetectedBrowser {
+            name: "Google Chrome Canary (Very Long Executable Display Name)".to_string(),
+            path: long_exec.to_string(),
+        }];
+        app.browsers_state.browser_profiles = vec!["default".to_string(), long_profile.to_string()];
+        app.browsers_state.new_executable = Some(long_exec.to_string());
+        app.browsers_state.new_profile = Some(long_profile.to_string());
+
+        // Start empty (no vertical scroll needed)
+        let width_empty = run_frame(&ctx, &mut app, screen);
+
+        // Populate multiple running browsers with long names/paths so the sidebar scrolls vertically
+        let browsers = vec![
+            sample_browser(
+                "b1",
+                "extremely-long-browser-session-name-that-must-not-expand-sidebar",
+                &long_dir,
+                long_exec,
+            ),
+            sample_browser(
+                "b2",
+                "second-managed-browser-session-with-long-unbroken-identifier-0123456789",
+                "/Users/example/Library/ApplicationSupport/vexor/projects/long-project-name/browsers/profile-b2-unbroken-path",
+                long_exec,
+            ),
+            sample_browser(
+                "b3",
+                "third-managed-browser-session",
+                "/Users/example/Library/ApplicationSupport/vexor/projects/long-project-name/browsers/profile-b3",
+                long_exec,
+            ),
+        ];
+        app.browsers_state.update_list(browsers);
 
         let mut widths = Vec::new();
-        for frame in 0..30 {
+        for _ in 0..60 {
+            widths.push(run_frame(&ctx, &mut app, screen));
+        }
+
+        let first = widths[0];
+        let last = *widths.last().unwrap();
+        assert!(
+            (first - width_empty).abs() < 0.5,
+            "sidebar jumped when browsers appeared: empty={width_empty}, active={first}"
+        );
+        assert!(
+            (last - first).abs() < 0.5,
+            "browsers_sidebar drifted with active browsers/scrolling from {first} to {last}: {widths:?}"
+        );
+
+        // Transition back to empty list and verify stability
+        app.browsers_state.update_list(Vec::new());
+        let width_after_stop = run_frame(&ctx, &mut app, screen);
+        assert!(
+            (width_after_stop - first).abs() < 0.5,
+            "sidebar changed after stopping browsers: before={first}, after={width_after_stop}"
+        );
+    }
+
+    #[test]
+    fn sidebar_respects_user_resized_widths_including_min_width_without_expanding() {
+        for target_width in [SIDEBAR_MIN_WIDTH, 360.0, 460.0] {
+            let (_temp, ctx, mut app) = make_test_app(true);
+            let screen = egui::vec2(1440.0, 900.0);
+
+            // Prime initial panel state, then simulate a user resizing the sidebar to target_width.
+            let _ = run_frame(&ctx, &mut app, screen);
+            let panel_id = egui::Id::new("browsers_sidebar");
+            ctx.data_mut(|d| {
+                d.insert_persisted(
+                    panel_id,
+                    egui::panel::PanelState {
+                        rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(target_width, 900.0)),
+                    },
+                );
+            });
+
+            let mut widths = Vec::new();
+            for _ in 0..30 {
+                widths.push(run_frame(&ctx, &mut app, screen));
+            }
+            let last = *widths.last().unwrap();
+            assert!(
+                (last - target_width).abs() < 1.0,
+                "sidebar resized to {target_width} drifted to {last}: {widths:?}"
+            );
+        }
+    }
+
+    fn shape_contains_text(shape: &egui::epaint::Shape, needle: &str) -> bool {
+        match shape {
+            egui::epaint::Shape::Text(text) => text.galley.text().contains(needle),
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().any(|s| shape_contains_text(s, needle)),
+            _ => false,
+        }
+    }
+
+    fn output_contains(output: &egui::FullOutput, needle: &str) -> bool {
+        output
+            .shapes
+            .iter()
+            .any(|clipped| shape_contains_text(&clipped.shape, needle))
+    }
+
+    #[test]
+    fn sidebar_never_swallows_viewport_on_narrow_windows() {
+        let (_temp, ctx, mut app) = make_test_app(true);
+        let narrow = egui::vec2(800.0, 600.0);
+        let mut widths = Vec::new();
+        for _ in 0..30 {
+            widths.push(run_frame(&ctx, &mut app, narrow));
+        }
+        let max_allowed = (narrow.x * 0.45).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        for (frame, w) in widths.iter().enumerate() {
+            assert!(
+                *w >= SIDEBAR_MIN_WIDTH - 0.5 && *w <= max_allowed + 0.5,
+                "frame {frame}: sidebar width {w} outside allowed range [{SIDEBAR_MIN_WIDTH}, {max_allowed}]"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_recovers_from_previously_corrupted_full_width_panel_state() {
+        let (_temp, ctx, mut app) = make_test_app(true);
+        let screen = egui::vec2(1440.0, 900.0);
+        let panel_id = egui::Id::new("browsers_sidebar");
+
+        // Simulate a corrupted persisted state left behind by the old self-expanding bug.
+        ctx.data_mut(|d| {
+            d.insert_persisted(
+                panel_id,
+                egui::panel::PanelState {
+                    rect: egui::Rect::from_min_size(egui::Pos2::ZERO, screen),
+                },
+            );
+        });
+
+        let mut last_output = None;
+        let mut widths = Vec::new();
+        for _ in 0..20 {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
+            last_output = Some(ctx.run(input, |ctx| {
                 show(&mut app, ctx);
-            });
-            let state = egui::panel::PanelState::load(&ctx, egui::Id::new("browsers_sidebar"));
-            let w = state.map(|s| s.rect.width()).unwrap_or(-1.0);
-            widths.push((frame, w));
+            }));
+            let w = egui::panel::PanelState::load(&ctx, panel_id)
+                .expect("browsers_sidebar panel state must exist")
+                .rect
+                .width();
+            widths.push(w);
         }
-        eprintln!("Sidebar widths over 30 frames: {widths:?}");
-        let first = widths[1].1;
-        let last = widths.last().unwrap().1;
+
+        let max_allowed = (screen.x * 0.45).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         assert!(
-            (last - first).abs() < 1.0,
-            "browsers_sidebar drifted from {first} to {last}: {widths:?}"
+            widths.iter().all(|w| *w <= max_allowed + 0.5),
+            "corrupted full-width panel did not clamp to <= {max_allowed}: {widths:?}"
         );
+        assert!(
+            (widths[widths.len() - 1] - widths[1]).abs() < 0.5,
+            "clamped sidebar continued drifting: {widths:?}"
+        );
+
+        let output = last_output.unwrap();
+        assert!(output_contains(&output, "Managed Browsers"));
+        assert!(output_contains(&output, "+ Create"));
+        assert!(output_contains(&output, "No Managed Browser Running"));
     }
 }

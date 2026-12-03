@@ -168,7 +168,17 @@ impl Drop for BrowserProfileLease {
             }
         }
         if self.isolated {
-            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+            for _ in 0..20 {
+                match std::fs::remove_dir_all(&self.runtime_dir) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => {}
+                }
+                if !self.runtime_dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
 }
@@ -360,8 +370,7 @@ impl BrowserManager {
                 Err(error) => {
                     let exit_code = child.try_wait().ok().flatten().and_then(|status| status.code());
                     let profile_conflict = !profile.isolated && exit_code == Some(21);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    terminate_browser(&mut child).await;
 
                     if profile_conflict {
                         if let Err(copy_error) = isolate_active_profile(&mut profile).await {
@@ -389,7 +398,7 @@ impl BrowserManager {
             Err(error) => {
                 self.port_map.lock().remove(&proxy_port);
                 on_ports_changed(self.proxy_ports());
-                let _ = child.kill().await;
+                terminate_browser(&mut child).await;
                 return Err(error);
             }
         };
@@ -411,7 +420,7 @@ impl BrowserManager {
             Err(error) => {
                 self.port_map.lock().remove(&proxy_port);
                 on_ports_changed(self.proxy_ports());
-                let _ = child.kill().await;
+                terminate_browser(&mut child).await;
                 return Err(error);
             }
         };
@@ -711,8 +720,7 @@ impl BrowserManager {
         };
         self.port_map.lock().remove(&entry.proxy_port);
         let mut child = entry.child.lock().await;
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        terminate_browser(&mut child).await;
         on_ports_changed(self.proxy_ports());
         self.emit_browsers();
         Ok(())
@@ -723,8 +731,7 @@ impl BrowserManager {
         let entries: Vec<BrowserEntry> = self.browsers.lock().drain().map(|(_, v)| v).collect();
         for entry in entries {
             let mut child = entry.child.lock().await;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_browser(&mut child).await;
         }
         self.emit_browsers();
     }
@@ -760,8 +767,7 @@ impl BrowserManager {
         let removed = self.browsers.lock().remove(id);
         if let Some(entry) = removed {
             let mut child = entry.child.lock().await;
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_browser(&mut child).await;
         }
         self.launch_with_id(
             id.to_string(),
@@ -1198,11 +1204,33 @@ fn spawn_chrome(
         cmd.arg("--no-sandbox");
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.as_std_mut().process_group(0);
+    }
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     Ok(cmd.spawn()?)
+}
+
+/// Terminates Chrome and every helper process in its process group. Killing only
+/// the parent lets Linux Chrome descendants outlive `wait()` and recreate files
+/// in a temporary profile after Vexor has cleaned it up.
+async fn terminate_browser(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: a negative PID targets the process group created in
+        // spawn_chrome; the child PID is valid while the handle exists.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 /// Copies a profile snapshot for a second browser that requested the same

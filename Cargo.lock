@@ -4627,6 +4627,7 @@ dependencies = [
  "html-escape",
  "http",
  "httparse",
+ "libc",
  "md-5",
  "parking_lot",
  "percent-encoding",

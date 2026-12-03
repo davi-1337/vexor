@@ -12,8 +12,8 @@ name = "vexor-gui"
 path = "src/main.rs"
 
 [dependencies]
-vexor-core = { version = "0.1.0", path = "../vexor-core" }
-vexor-server = { version = "0.1.0", path = "../vexor-server" }
+vexor-core = { version = "1.0.0-beta.1", path = "../vexor-core" }
+vexor-server = { version = "1.0.0-beta.1", path = "../vexor-server" }
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true

@@ -102,8 +102,19 @@ Add Vexor to your MCP client configuration (`claude_desktop_config.json`, Cursor
 crates/
   vexor-core/     Core engine, mitmproxy bridge, SQLite store, VQL, raw HTTP, shared CDP browsers, AI reports
   vexor-server/   Local REST + WebSocket API server, HTTP client, and MCP stdio server
-  vexor-cli/      `vexor` CLI, headless daemon, and MCP launcher
+  vexor-cli/      `vexor-proxy` crate (`vexor` CLI, headless daemon, and MCP launcher)
   vexor-gui/      Cross-platform `egui`/`eframe` desktop application (`vexor-gui`)
+docs/             Release & contributor documentation (`docs/RELEASING.md`)
 skill/            Portable AI skill & VQL reference
 .agent/skills/    Workspace-discovered AI skill
 ```
+
+## Installing via Cargo
+
+```bash
+cargo install vexor-proxy
+```
+
+## Releasing a New Version
+
+Push a new branch matching `v*` (e.g. `v1.0.0-beta.1` or `v1.0.0`) — every commit on a `v*` branch automatically builds cross-platform binaries, creates/updates the GitHub Release, and publishes `vexor-proxy` to crates.io. See [docs/RELEASING.md](docs/RELEASING.md) and [AGENTS.md](AGENTS.md).

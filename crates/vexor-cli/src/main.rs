@@ -17,6 +17,8 @@ use vexor_server::client::{urlencoded, VexorClient};
 use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 
 mod skills;
+mod tern;
+mod tsp;
 
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]
@@ -33,6 +35,21 @@ struct Cli {
 enum Cmd {
     /// Launch the Vexor desktop GUI application
     Gui,
+    /// Open native Vexor dashboard inside Tern (Tern Surface Protocol) with plain-text fallback
+    Tern {
+        /// Optional initial VQL query for the History tab
+        #[arg(long, default_value = "")]
+        query: String,
+        /// Maximum number of flows shown in History
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Print a single native Tern scrollback card / snapshot and exit
+        #[arg(long)]
+        once: bool,
+        /// Auto-refresh interval in milliseconds
+        #[arg(long, default_value_t = 1500)]
+        interval_ms: u64,
+    },
     /// Run Vexor headless engine + local API server
     Serve {
         #[arg(long)]
@@ -354,6 +371,16 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("unknown transform; try: smart, url_decode, base64_decode, jwt_decode, sha256"))?;
             let out = t.apply(&input).map_err(|e| anyhow::anyhow!(e))?;
             println!("{out}");
+        }
+        Cmd::Tern {
+            query,
+            limit,
+            once,
+            interval_ms,
+        } => {
+            let client = VexorClient::from_api_file(&paths.api_file())
+                .unwrap_or_else(|_| VexorClient::new("http://127.0.0.1:9090".into(), String::new()));
+            tern::run_tern_ui(client, query, limit, once, interval_ms).await?;
         }
         other => {
             let client = VexorClient::from_api_file(&paths.api_file())?;
@@ -779,7 +806,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Gui | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
+        Cmd::Gui | Cmd::Tern { .. } | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
     }
     Ok(())
 }

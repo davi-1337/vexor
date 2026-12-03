@@ -1,6 +1,7 @@
 //! Vexor Desktop App entry point (macOS, Linux, Windows).
 
 mod app;
+mod autorepeater;
 mod fonts;
 mod icons;
 mod palette;

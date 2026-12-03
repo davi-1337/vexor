@@ -28,6 +28,7 @@ pub enum ProxySubTab {
     SiteMap,
     MatchReplace,
     Patterns,
+    AutoRepeater,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +105,8 @@ pub struct ProxyTabState {
     pub new_pattern_hl: String,
     pub new_pattern_regex: bool,
     pub new_pattern_target: PatternTarget,
+    // Lightweight live AutoRepeater
+    pub autorepeater: crate::autorepeater::AutoRepeaterState,
 }
 
 impl ProxyTabState {
@@ -158,6 +161,7 @@ impl ProxyTabState {
             new_pattern_hl: "orange".into(),
             new_pattern_regex: true,
             new_pattern_target: PatternTarget::Any,
+            autorepeater: crate::autorepeater::AutoRepeaterState::default(),
         }
     }
 
@@ -341,6 +345,28 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 {
                     app.proxy_state.subtab = ProxySubTab::Patterns;
                 }
+                let ar_on = app.proxy_state.autorepeater.is_enabled();
+                let ar_cnt = app.proxy_state.autorepeater.active_count();
+                let ar_badge = if ar_on {
+                    Some(if ar_cnt > 0 { format!("ON · {ar_cnt}") } else { "ON".into() })
+                } else if ar_cnt > 0 {
+                    Some(ar_cnt.to_string())
+                } else {
+                    None
+                };
+                if icon_nav_tab(
+                    ui,
+                    app.proxy_state.subtab == ProxySubTab::AutoRepeater,
+                    false,
+                    Icon::Repeater,
+                    "AutoRepeater",
+                    ar_badge.as_deref().map(|s| (s, if ar_on { GREEN } else { ACCENT_CYAN })),
+                    "Lightweight live X -> Y request replayer and differential analyzer",
+                )
+                .clicked()
+                {
+                    app.proxy_state.subtab = ProxySubTab::AutoRepeater;
+                }
             });
         });
 
@@ -350,6 +376,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         ProxySubTab::SiteMap => show_sitemap(app, ctx),
         ProxySubTab::MatchReplace => show_match_replace(app, ctx),
         ProxySubTab::Patterns => show_patterns(app, ctx),
+        ProxySubTab::AutoRepeater => crate::autorepeater::show(app, ctx),
     }
 }
 

@@ -313,8 +313,16 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             .code_editor(),
                     );
                     ui.label(RichText::new("Active testing sends real requests and can change remote state. Use only on authorized targets.").small().color(AMBER));
-                    let button = egui::Button::new(RichText::new("▶ Start active scan").color(Color32::BLACK).strong()).fill(accent(ui));
-                    if ui.add(button).clicked() {
+                    if crate::icons::icon_button(
+                        ui,
+                        crate::icons::Icon::Sparkles,
+                        "Start active scan",
+                        Some(accent(ui)),
+                        Color32::WHITE,
+                        "Run this extension against the selected target",
+                    )
+                    .clicked()
+                    {
                         start = true;
                     }
                 });

@@ -176,7 +176,16 @@ pub fn show_decoder(app: &mut VexorApp, ctx: &Context) {
                 if ui.button("Copy Output").clicked() {
                     ui.output_mut(|o| o.copied_text = app.tools.decoder_output.clone());
                 }
-                if ui.button("⬆ Use Output as Input").clicked() {
+                if crate::icons::icon_button(
+                    ui,
+                    crate::icons::Icon::ChevronUp,
+                    "Use Output as Input",
+                    None,
+                    ui.visuals().text_color(),
+                    "Feed decoded output back into input",
+                )
+                .clicked()
+                {
                     app.tools.decoder_input = app.tools.decoder_output.clone();
                     app.tools.run_decoder();
                 }
@@ -735,9 +744,15 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
             });
 
             ui.add_space(10.0);
-            if ui
-                .add(egui::Button::new(RichText::new("💾 Save Settings & Push to Proxy").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
-                .clicked()
+            if crate::icons::icon_button(
+                ui,
+                crate::icons::Icon::Save,
+                "Save Settings & Push to Proxy",
+                Some(crate::theme::accent(ui)),
+                Color32::WHITE,
+                "Persist configuration and reload proxy rules",
+            )
+            .clicked()
             {
                 let mut s = app.tools.settings_buf.clone();
                 s.scope.include = app

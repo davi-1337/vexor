@@ -122,9 +122,15 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
         // Top bar: Attack Config + Launch
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("▶ Start Intruder").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
-                .clicked()
+            if crate::icons::icon_button(
+                ui,
+                crate::icons::Icon::Play,
+                "Start Intruder",
+                Some(crate::theme::accent(ui)),
+                egui::Color32::WHITE,
+                "Run parameterized batch attack",
+            )
+            .clicked()
             {
                 let set1: Vec<String> = app.intruder_state.payloads_1.lines().map(|s| s.to_string()).collect();
                 let mut sets = vec![set1];

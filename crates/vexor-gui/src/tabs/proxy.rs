@@ -453,7 +453,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
             ui.label(RichText::new(item.request.url()).monospace());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("✕ Drop").color(RED)).clicked() {
+                if crate::icons::icon_button(ui, Icon::Close, "Drop", None, RED, "Drop this intercepted request").clicked() {
                     app.engine.intercept_resolve(
                         &item.rid,
                         InterceptResolution {
@@ -464,7 +464,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
                     );
                     app.proxy_state.sync_intercept(&app.engine);
                 }
-                if ui.button(RichText::new("▶ Forward").color(GREEN).strong()).clicked() {
+                if crate::icons::icon_button(ui, Icon::Play, "Forward", Some(GREEN), egui::Color32::WHITE, "Forward request to server").clicked() {
                     let res = build_edited_resolution(&item, &app.proxy_state.intercept_raw_edit);
                     app.engine.intercept_resolve(&item.rid, res);
                     app.proxy_state.sync_intercept(&app.engine);
@@ -670,8 +670,8 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         if app.proxy_state.flows.is_empty() {
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("◇").size(36.0).color(crate::theme::accent(ui)));
-                ui.add_space(4.0);
+                crate::icons::draw_logo(ui, 42.0);
+                ui.add_space(10.0);
                 ui.heading(if app.proxy_state.query.is_empty() {
                     "No traffic captured yet"
                 } else {
@@ -843,8 +843,13 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                         cell_paint(ui);
                         let scheme_col = if f.scheme == "https" { GREEN } else { AMBER };
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            ui.label(RichText::new(if f.scheme == "https" { "●" } else { "○" }).color(scheme_col).size(9.0));
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            crate::icons::inline_icon(
+                                ui,
+                                if f.scheme == "https" { Icon::Lock } else { Icon::Unlock },
+                                11.0,
+                                scheme_col,
+                            );
                             ui.label(RichText::new(&f.host).monospace().strong());
                         });
                     });

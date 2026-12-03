@@ -12,7 +12,7 @@ use vexor_core::events::{Event, ProxyStatus};
 use vexor_core::model::FlowId;
 use vexor_core::VexorEngine;
 
-use crate::icons::{draw_logo, icon_nav_tab, inline_icon, Icon};
+use crate::icons::{draw_logo, icon_button, icon_nav_tab, icon_only_button, inline_icon, live_status_pill, status_dot, Icon};
 use crate::tabs::{
     browsers::BrowsersTabState,
     extensions::ExtensionsTabState,
@@ -796,33 +796,17 @@ impl eframe::App for VexorApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.proxy_status.running {
-                            if ui.button("Stop").clicked() {
+                            if icon_button(ui, Icon::Stop, "Stop", None, ui.visuals().text_color(), "Stop proxy listener").clicked() {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move { eng.stop_proxy().await });
                             }
                             let listen_addr = self.proxy_status.listen.clone();
-                            let pill_resp = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("● {listen_addr}"))
-                                            .color(GREEN)
-                                            .size(11.5)
-                                            .strong(),
-                                    )
-                                    .fill(egui::Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), 26))
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        egui::Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), 110),
-                                    ))
-                                    .rounding(egui::Rounding::same(5.0)),
-                                )
-                                .on_hover_text("Click to copy proxy address");
-                            if pill_resp.clicked() {
+                            if live_status_pill(ui, true, &listen_addr, GREEN, "Proxy active · Click to copy address").clicked() {
                                 ctx.copy_text(listen_addr.clone());
                                 self.notify(format!("Copied proxy address: {listen_addr}"));
                             }
                         } else {
-                            if ui.button(RichText::new("Start Proxy").color(GREEN).strong()).clicked() {
+                            if icon_button(ui, Icon::Play, "Start Proxy", Some(GREEN), egui::Color32::WHITE, "Start proxy listener").clicked() {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move {
                                     if let Err(e) = eng.start_proxy().await {
@@ -830,24 +814,21 @@ impl eframe::App for VexorApp {
                                     }
                                 });
                             }
-                            crate::theme::pill(ui, "○ Proxy offline", RED);
+                            let _ = live_status_pill(ui, false, "Proxy offline", RED, "Proxy is stopped");
                         }
 
                         ui.separator();
 
-                        // Quick Light <-> Dark icon toggle
+                        // Quick Light <-> Dark icon toggle with smooth hover
                         let dark_now = is_dark(ui);
-                        let (t_rect, t_resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-                        if t_resp.hovered() {
-                            ui.painter().rect_filled(t_rect, egui::Rounding::same(6.0), ui.visuals().widgets.hovered.bg_fill);
-                        }
-                        crate::icons::paint_icon(
-                            ui.painter(),
-                            t_rect.shrink(5.0),
+                        if icon_only_button(
+                            ui,
                             if dark_now { Icon::Sun } else { Icon::Moon },
                             if dark_now { AMBER } else { accent_color },
-                        );
-                        if t_resp.on_hover_text("Toggle Light / Dark theme").clicked() {
+                            "Toggle Light / Dark theme",
+                        )
+                        .clicked()
+                        {
                             self.theme_settings.preset = if dark_now { ThemePreset::Light } else { ThemePreset::Dark };
                             self.apply_theme(ctx);
                         }
@@ -876,16 +857,17 @@ impl eframe::App for VexorApp {
                         ui.separator();
 
                         // Command Palette trigger pill (Raycast / Linear style)
-                        let mod_key = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
-                        let cmd_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new(format!("Commands…  {mod_key}"))
-                                    .size(11.5)
-                                    .color(text_muted(ui)),
-                            )
-                            .rounding(egui::Rounding::same(6.0)),
-                        );
-                        if cmd_btn.on_hover_text("Open Command Palette (Cmd/Ctrl+K)").clicked() {
+                        let mod_key = if cfg!(target_os = "macos") { "Cmd+K" } else { "Ctrl+K" };
+                        if icon_button(
+                            ui,
+                            Icon::Search,
+                            &format!("Commands  {mod_key}"),
+                            None,
+                            text_muted(ui),
+                            "Open Command Palette (Cmd/Ctrl+K)",
+                        )
+                        .clicked()
+                        {
                             self.palette.toggle();
                         }
                     });
@@ -1014,18 +996,24 @@ impl eframe::App for VexorApp {
                         let settings = self.engine.settings();
                         let intercept_on = settings.intercept_requests || settings.intercept_responses;
                         let btn_text = if intercept_on {
-                            if intercept_pending > 0 { format!("⏸ Intercept ON · {intercept_pending}") } else { "⏸ Intercept ON".into() }
+                            if intercept_pending > 0 {
+                                format!("Intercept ON · {intercept_pending}")
+                            } else {
+                                "Intercept ON".into()
+                            }
                         } else {
-                            "▶ Forwarding".into()
+                            "Forwarding".into()
                         };
                         let normal_text = ui.visuals().text_color();
-                        let btn = egui::Button::new(
-                            RichText::new(btn_text)
-                                .color(if intercept_on { egui::Color32::BLACK } else { normal_text })
-                                .strong(),
-                        )
-                        .fill(if intercept_on { AMBER } else { ui.visuals().widgets.inactive.bg_fill });
-                        if ui.add(btn).clicked() {
+                        let resp = icon_button(
+                            ui,
+                            if intercept_on { Icon::Pause } else { Icon::Play },
+                            &btn_text,
+                            if intercept_on { Some(AMBER) } else { None },
+                            if intercept_on { egui::Color32::BLACK } else { normal_text },
+                            "Toggle live traffic interception (Cmd/Ctrl+Shift+I)",
+                        );
+                        if resp.clicked() {
                             let next = !intercept_on;
                             let _ = self.engine.set_intercept(Some(next), if next { None } else { Some(false) });
                         }
@@ -1043,7 +1031,8 @@ impl eframe::App for VexorApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("● {}", self.engine.project_name())).color(accent(ui)).small().strong());
+                    status_dot(ui, true, accent(ui), 7.0);
+                    ui.label(RichText::new(self.engine.project_name()).color(accent(ui)).small().strong());
                     ui.separator();
                     if self.proxy_status.running {
                         crate::theme::pill(ui, &self.proxy_status.listen, GREEN);
@@ -1123,29 +1112,47 @@ impl eframe::App for VexorApp {
             MainTab::Settings => crate::tabs::tools::show_settings(self, ctx),
         }
 
-        // Floating toast notification (bottom-right, non-disruptive)
+        // Floating toast notification (bottom-right, smooth slide-in & fade-out)
         if let Some(msg) = self.toast.clone() {
-            let screen = ctx.screen_rect();
-            let toast_pos = egui::pos2(screen.max.x - 16.0, screen.max.y - 38.0);
+            let elapsed = self.toast_since.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            let enter = (elapsed / 0.18).clamp(0.0, 1.0);
+            let exit = ((4.5 - elapsed) / 0.30).clamp(0.0, 1.0);
+            let alpha_t = enter.min(exit);
+            let slide_y = (1.0 - enter) * 14.0;
+            if enter < 1.0 || exit < 1.0 {
+                ctx.request_repaint();
+            }
+
             egui::Area::new(egui::Id::new("vexor_floating_toast"))
                 .order(egui::Order::Foreground)
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0 + slide_y))
                 .show(ctx, |ui| {
-                    let _ = toast_pos;
                     let is_err = msg.to_ascii_lowercase().contains("error") || msg.to_ascii_lowercase().contains("failed");
                     let bar_col = if is_err { RED } else { accent(ui) };
+                    let a_bg = (255.0 * alpha_t) as u8;
+                    let fill = egui::Color32::from_rgba_unmultiplied(panel_fill.r(), panel_fill.g(), panel_fill.b(), a_bg);
+                    let stroke_c = egui::Color32::from_rgba_unmultiplied(border.r(), border.g(), border.b(), a_bg);
                     egui::Frame::none()
-                        .fill(panel_fill)
-                        .stroke(egui::Stroke::new(1.0_f32, border))
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0_f32, stroke_c))
                         .rounding(egui::Rounding::same(8.0))
                         .shadow(ctx.style().visuals.popup_shadow)
                         .inner_margin(egui::Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
-                                ui.painter().rect_filled(bar_rect, egui::Rounding::same(1.5), bar_col);
-                                ui.label(RichText::new(&msg).size(12.5));
-                                if ui.small_button("×").clicked() {
+                                ui.painter().rect_filled(
+                                    bar_rect,
+                                    egui::Rounding::same(1.5),
+                                    egui::Color32::from_rgba_unmultiplied(bar_col.r(), bar_col.g(), bar_col.b(), a_bg),
+                                );
+                                let txt_col = ui.visuals().text_color();
+                                ui.label(
+                                    RichText::new(&msg)
+                                        .size(12.5)
+                                        .color(egui::Color32::from_rgba_unmultiplied(txt_col.r(), txt_col.g(), txt_col.b(), a_bg)),
+                                );
+                                if icon_only_button(ui, Icon::Close, text_muted(ui), "Dismiss").clicked() {
                                     self.toast = None;
                                     self.toast_since = None;
                                     self.last_toast_text = None;

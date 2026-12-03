@@ -235,17 +235,20 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         }
     }
 
+    let open_t = ctx.animate_bool_with_time(egui::Id::new("vexor_palette_anim"), app.palette.open, 0.14);
     let screen = ctx.screen_rect();
     let width = 540.0_f32.min(screen.width() - 40.0);
-    let pos = egui::pos2((screen.width() - width) * 0.5, screen.height().min(900.0) * 0.14);
+    let slide_offset = (1.0 - open_t) * -12.0;
+    let pos = egui::pos2((screen.width() - width) * 0.5, screen.height().min(900.0) * 0.14 + slide_offset);
 
-    // Subtle dim backdrop
+    // Subtle dim backdrop with smooth fade-in
     egui::Area::new(egui::Id::new("vexor_palette_backdrop"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let resp = ui.allocate_response(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(screen, Rounding::ZERO, egui::Color32::from_black_alpha(90));
+            ui.painter()
+                .rect_filled(screen, Rounding::ZERO, egui::Color32::from_black_alpha((90.0 * open_t) as u8));
             if resp.clicked() {
                 app.palette.close();
             }

@@ -31,6 +31,16 @@ pub enum Icon {
     History,
     SiteMap,
     Replace,
+    Pause,
+    Refresh,
+    ChevronLeft,
+    ChevronRight,
+    ChevronUp,
+    Close,
+    Save,
+    Send,
+    Lock,
+    Unlock,
 }
 
 /// Paints a clean, minimalist geometric "V" Vexor logo mark.
@@ -331,6 +341,70 @@ pub fn paint_icon(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             p.circle_filled(pos2(c.x - s * 0.18, c.y - s * 0.3), s * 0.18, color);
             p.circle_filled(pos2(c.x + s * 0.22, c.y + s * 0.3), s * 0.18, color);
         }
+        Icon::Pause => {
+            let bw = (s * 0.28).max(2.0);
+            let bh = s * 1.05;
+            p.rect_filled(Rect::from_center_size(pos2(c.x - s * 0.28, c.y), vec2(bw, bh)), Rounding::same(1.2), color);
+            p.rect_filled(Rect::from_center_size(pos2(c.x + s * 0.28, c.y), vec2(bw, bh)), Rounding::same(1.2), color);
+        }
+        Icon::Refresh => {
+            let r = s * 0.56;
+            let pts: Vec<egui::Pos2> = (0..=14)
+                .map(|i| {
+                    let a = -0.35 + (i as f32 / 14.0) * (std::f32::consts::TAU * 0.78);
+                    pos2(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+            let tip = pos2(c.x + r * (-0.35_f32).cos(), c.y + r * (-0.35_f32).sin());
+            p.line_segment([tip, pos2(tip.x - s * 0.34, tip.y - s * 0.14)], stroke);
+            p.line_segment([tip, pos2(tip.x + s * 0.06, tip.y - s * 0.36)], stroke);
+        }
+        Icon::ChevronLeft => {
+            p.line_segment([pos2(c.x + s * 0.24, c.y - s * 0.5), pos2(c.x - s * 0.28, c.y)], stroke);
+            p.line_segment([pos2(c.x - s * 0.28, c.y), pos2(c.x + s * 0.24, c.y + s * 0.5)], stroke);
+        }
+        Icon::ChevronRight => {
+            p.line_segment([pos2(c.x - s * 0.24, c.y - s * 0.5), pos2(c.x + s * 0.28, c.y)], stroke);
+            p.line_segment([pos2(c.x + s * 0.28, c.y), pos2(c.x - s * 0.24, c.y + s * 0.5)], stroke);
+        }
+        Icon::ChevronUp => {
+            p.line_segment([pos2(c.x - s * 0.48, c.y + s * 0.22), pos2(c.x, c.y - s * 0.28)], stroke);
+            p.line_segment([pos2(c.x, c.y - s * 0.28), pos2(c.x + s * 0.48, c.y + s * 0.22)], stroke);
+        }
+        Icon::Close => {
+            p.line_segment([pos2(c.x - s * 0.45, c.y - s * 0.45), pos2(c.x + s * 0.45, c.y + s * 0.45)], stroke);
+            p.line_segment([pos2(c.x + s * 0.45, c.y - s * 0.45), pos2(c.x - s * 0.45, c.y + s * 0.45)], stroke);
+        }
+        Icon::Save => {
+            let outer = Rect::from_center_size(c, vec2(s * 1.25, s * 1.25));
+            p.rect_stroke(outer, Rounding::same(2.0), stroke);
+            let top = Rect::from_min_max(pos2(outer.min.x + s * 0.28, outer.min.y), pos2(outer.max.x - s * 0.28, outer.min.y + s * 0.45));
+            p.rect_stroke(top, Rounding::same(1.0), thin);
+            let bot = Rect::from_min_max(pos2(outer.min.x + s * 0.24, outer.max.y - s * 0.48), pos2(outer.max.x - s * 0.24, outer.max.y));
+            p.rect_stroke(bot, Rounding::same(1.0), thin);
+        }
+        Icon::Send => {
+            let tip = pos2(c.x + s * 0.65, c.y);
+            let top = pos2(c.x - s * 0.55, c.y - s * 0.52);
+            let bot = pos2(c.x - s * 0.55, c.y + s * 0.52);
+            let mid = pos2(c.x - s * 0.22, c.y);
+            p.add(egui::Shape::closed_line(vec![top, tip, bot, mid], stroke));
+            p.line_segment([mid, tip], thin);
+        }
+        Icon::Lock => {
+            let body = Rect::from_center_size(pos2(c.x, c.y + s * 0.24), vec2(s * 1.05, s * 0.78));
+            p.rect_stroke(body, Rounding::same(2.0), stroke);
+            p.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.15), pos2(c.x - s * 0.28, c.y - s * 0.45)], stroke);
+            p.line_segment([pos2(c.x + s * 0.28, c.y - s * 0.15), pos2(c.x + s * 0.28, c.y - s * 0.45)], stroke);
+            p.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.45), pos2(c.x + s * 0.28, c.y - s * 0.45)], stroke);
+        }
+        Icon::Unlock => {
+            let body = Rect::from_center_size(pos2(c.x, c.y + s * 0.24), vec2(s * 1.05, s * 0.78));
+            p.rect_stroke(body, Rounding::same(2.0), stroke);
+            p.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.15), pos2(c.x - s * 0.28, c.y - s * 0.5)], stroke);
+            p.line_segment([pos2(c.x - s * 0.28, c.y - s * 0.5), pos2(c.x + s * 0.26, c.y - s * 0.5)], stroke);
+        }
     }
 }
 
@@ -341,8 +415,133 @@ pub fn inline_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> egui::
     resp
 }
 
+/// Renders a crisp vector status dot (filled or hollow ring) — never a font glyph.
+pub fn status_dot(ui: &mut Ui, filled: bool, color: Color32, diameter: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(diameter + 2.0, diameter + 2.0), Sense::hover());
+    let r = diameter * 0.5;
+    if filled {
+        ui.painter().circle_filled(rect.center(), r, color);
+    } else {
+        ui.painter().circle_stroke(rect.center(), r, Stroke::new(1.3_f32, color));
+    }
+    resp
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+}
+
+/// Modern button with a crisp vector icon on the left and smooth hover transition.
+pub fn icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    fill: Option<Color32>,
+    text_color: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let font = FontId::proportional(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, text_color);
+    let icon_sz = 13.0;
+    let pad_x = 10.0;
+    let gap = 6.0;
+    let width = pad_x * 2.0 + icon_sz + gap + galley.size().x;
+    let height = 26.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("hv"), resp.hovered(), 0.12);
+
+    let base_fill = fill.unwrap_or(ui.visuals().widgets.inactive.bg_fill);
+    let hover_fill = if let Some(f) = fill {
+        lerp_color(f, Color32::WHITE, if ui.visuals().dark_mode { 0.12 } else { 0.16 })
+    } else {
+        ui.visuals().widgets.hovered.bg_fill
+    };
+    let bg = lerp_color(base_fill, hover_fill, hover_t);
+    let border_col = if fill.is_some() {
+        Color32::TRANSPARENT
+    } else {
+        lerp_color(
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+            crate::theme::accent(ui),
+            hover_t * 0.7,
+        )
+    };
+
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(6.0), bg);
+    if border_col != Color32::TRANSPARENT {
+        p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, border_col));
+    }
+
+    let cy = rect.center().y;
+    let icon_rect = Rect::from_center_size(pos2(rect.min.x + pad_x + icon_sz * 0.5, cy), vec2(icon_sz, icon_sz));
+    paint_icon(p, icon_rect, icon, text_color);
+    p.galley(pos2(rect.min.x + pad_x + icon_sz + gap, cy - galley.size().y * 0.5), galley, text_color);
+
+    if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
+}
+
+/// Compact square icon-only button with smooth animated hover background.
+pub fn icon_only_button(ui: &mut Ui, icon: Icon, color: Color32, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("ihv"), resp.hovered(), 0.12);
+    if hover_t > 0.01 {
+        let base = ui.visuals().widgets.hovered.bg_fill;
+        let bg = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (base.a() as f32 * hover_t) as u8);
+        ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    }
+    paint_icon(ui.painter(), rect.shrink(6.0), icon, color);
+    if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
+}
+
+/// Live status pill with a subtle animated pulse halo when active.
+pub fn live_status_pill(ui: &mut Ui, active: bool, text: &str, color: Color32, tooltip: &str) -> egui::Response {
+    let font = FontId::proportional(11.5);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let pad_x = 9.0;
+    let dot_space = 14.0;
+    let width = pad_x * 2.0 + dot_space + galley.size().x;
+    let height = 24.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("lp"), resp.hovered(), 0.12);
+
+    let bg_alpha = (26.0 + hover_t * 22.0) as u8;
+    let stroke_alpha = (110.0 + hover_t * 60.0) as u8;
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(6.0), Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), bg_alpha));
+    p.rect_stroke(
+        rect,
+        Rounding::same(6.0),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), stroke_alpha)),
+    );
+
+    let dot_center = pos2(rect.min.x + pad_x + 4.0, rect.center().y);
+    if active {
+        let t = ui.input(|i| i.time) as f32;
+        let wave = (t * 2.6).sin() * 0.5 + 0.5;
+        let halo_r = 4.0 + wave * 3.5;
+        let halo_a = ((1.0 - wave) * 95.0) as u8;
+        p.circle_filled(dot_center, halo_r, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), halo_a));
+        p.circle_filled(dot_center, 3.6, color);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    } else {
+        p.circle_stroke(dot_center, 3.6, Stroke::new(1.4_f32, color));
+    }
+
+    p.galley(
+        pos2(rect.min.x + pad_x + dot_space, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
+}
+
 /// Renders a sleek Burp/Caido navigation tab with vector icon, label, optional badge,
-/// active underline, and click-and-drag support for reordering.
+/// smooth animated active underline/hover, and click-and-drag support for reordering.
 pub fn icon_nav_tab(
     ui: &mut Ui,
     selected: bool,
@@ -353,11 +552,12 @@ pub fn icon_nav_tab(
     tooltip: &str,
 ) -> egui::Response {
     let accent = crate::theme::accent(ui);
-    let text_col = if selected { accent } else { ui.visuals().text_color() };
-    let icon_col = if selected { accent } else { ui.visuals().weak_text_color() };
+    let icon_sz = 14.0;
+    let pad_x = 10.0;
+    let gap = 6.0;
 
     let font = FontId::proportional(13.0);
-    let label_galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), text_col);
+    let tmp_galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
     let badge_galley = badge.map(|(txt, col)| {
         (
             ui.painter().layout_no_wrap(txt.to_string(), FontId::proportional(10.5), col),
@@ -365,24 +565,28 @@ pub fn icon_nav_tab(
         )
     });
 
-    let icon_sz = 14.0;
-    let pad_x = 10.0;
-    let gap = 6.0;
-    let mut width = pad_x * 2.0 + icon_sz + gap + label_galley.size().x;
+    let mut width = pad_x * 2.0 + icon_sz + gap + tmp_galley.size().x;
     if let Some((bg, _)) = &badge_galley {
         width += gap + bg.size().x + 10.0;
     }
     let height = 30.0;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
-    let hovered = resp.hovered();
+    let hover_t = ui.ctx().animate_bool_with_time(resp.id.with("tab_hv"), resp.hovered(), 0.13);
+    let sel_t = ui.ctx().animate_bool_with_time(resp.id.with("tab_sel"), selected, 0.15);
 
+    let text_col = lerp_color(ui.visuals().text_color(), accent, sel_t);
+    let icon_col = lerp_color(ui.visuals().weak_text_color(), accent, sel_t.max(hover_t * 0.5));
+    let label_galley = ui.painter().layout_no_wrap(label.to_string(), font, text_col);
+
+    let hover_bg = ui.visuals().widgets.hovered.bg_fill;
+    let sel_bg = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24);
     let bg_fill = if dragging {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
-    } else if selected {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24)
-    } else if hovered {
-        ui.visuals().widgets.hovered.bg_fill
+    } else if sel_t > 0.01 {
+        lerp_color(Color32::TRANSPARENT, sel_bg, sel_t)
+    } else if hover_t > 0.01 {
+        Color32::from_rgba_unmultiplied(hover_bg.r(), hover_bg.g(), hover_bg.b(), (hover_bg.a() as f32 * hover_t) as u8)
     } else {
         Color32::TRANSPARENT
     };
@@ -393,11 +597,13 @@ pub fn icon_nav_tab(
         p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, accent));
     }
 
-    // Bottom Burp-style accent underline on active tab
-    if selected {
+    // Smoothly expanding bottom accent underline on active tab
+    if sel_t > 0.01 {
+        let half_w = (rect.width() * 0.5 - 6.0).max(2.0) * sel_t;
+        let cx = rect.center().x;
         let underline = Rect::from_min_max(
-            pos2(rect.min.x + 6.0, rect.max.y - 2.5),
-            pos2(rect.max.x - 6.0, rect.max.y),
+            pos2(cx - half_w, rect.max.y - 2.5),
+            pos2(cx + half_w, rect.max.y),
         );
         p.rect_filled(underline, Rounding::same(1.5), accent);
     }
@@ -409,7 +615,6 @@ pub fn icon_nav_tab(
     x += icon_sz + gap;
 
     p.galley(pos2(x, cy - label_galley.size().y * 0.5), label_galley, text_col);
-    x += width - pad_x - x;
 
     if let Some((bg, bcol)) = badge_galley {
         let bw = bg.size().x + 10.0;
@@ -427,7 +632,6 @@ pub fn icon_nav_tab(
         );
         p.text(brect.center(), Align2::CENTER_CENTER, bg.text(), FontId::proportional(10.5), bcol);
     }
-    let _ = x;
 
     resp.on_hover_text(tooltip)
 }

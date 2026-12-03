@@ -288,10 +288,18 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     .color(TEXT_MUTED),
             );
 
-            let launch_btn = ui.add_enabled(
-                !app.browsers_state.launching,
-                egui::Button::new(RichText::new("▶ Launch Headless Browser").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
-            );
+            let launch_btn = ui
+                .add_enabled_ui(!app.browsers_state.launching, |ui| {
+                    crate::icons::icon_button(
+                        ui,
+                        crate::icons::Icon::Play,
+                        "Launch Headless Browser",
+                        Some(crate::theme::accent(ui)),
+                        Color32::WHITE,
+                        "Launch a shared human + AI browser routed through Vexor",
+                    )
+                })
+                .inner;
             if launch_btn.clicked() {
                 app.browsers_state.launching = true;
                 let custom_dir = app.browsers_state.new_data_dir.trim();
@@ -430,21 +438,22 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         ui.horizontal(|ui| {
             pill(ui, "SHARED", GREEN);
 
-            if ui.button("◀").clicked() {
+            let txt_col = ui.visuals().text_color();
+            if crate::icons::icon_only_button(ui, crate::icons::Icon::ChevronLeft, txt_col, "Back").clicked() {
                 let eng = app.engine.clone();
                 let bid = browser.id.clone();
                 app.rt.spawn(async move {
                     let _ = eng.browsers.history_go(&bid, -1).await;
                 });
             }
-            if ui.button("▶").clicked() {
+            if crate::icons::icon_only_button(ui, crate::icons::Icon::ChevronRight, txt_col, "Forward").clicked() {
                 let eng = app.engine.clone();
                 let bid = browser.id.clone();
                 app.rt.spawn(async move {
                     let _ = eng.browsers.history_go(&bid, 1).await;
                 });
             }
-            if ui.button("⟳").clicked() {
+            if crate::icons::icon_only_button(ui, crate::icons::Icon::Refresh, txt_col, "Reload page").clicked() {
                 let eng = app.engine.clone();
                 let bid = browser.id.clone();
                 app.rt.spawn(async move {

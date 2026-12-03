@@ -532,11 +532,18 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         let primary = i.modifiers.command || i.modifiers.ctrl;
                         primary && (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter))
                     });
-                let send_btn = ui.add_enabled(
-                    !app.repeater_state.sending,
-                    egui::Button::new(RichText::new("▶ Send").color(egui::Color32::BLACK).strong()).fill(crate::theme::accent(ui)),
-                );
-                if send_btn.on_hover_text("Send request · Ctrl/Cmd+Space or Ctrl/Cmd+Enter").clicked() || send_shortcut {
+                let send_btn = ui.add_enabled_ui(!app.repeater_state.sending, |ui| {
+                    crate::icons::icon_button(
+                        ui,
+                        crate::icons::Icon::Send,
+                        "Send",
+                        Some(crate::theme::accent(ui)),
+                        egui::Color32::WHITE,
+                        "Send request · Ctrl/Cmd+Space or Ctrl/Cmd+Enter",
+                    )
+                })
+                .inner;
+                if send_btn.clicked() || send_shortcut {
                     trigger_send = true;
                 }
 
@@ -717,7 +724,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                     save_tab = true;
                                 }
                                 r.context_menu(|ui| {
-                                    if ui.button("▶ Send Request          Ctrl+Space").clicked() {
+                                    if ui.button("Send Request          Ctrl+Space").clicked() {
                                         trigger_send = true;
                                         ui.close_menu();
                                     }

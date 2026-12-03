@@ -1,0 +1,41 @@
+{
+  "id": "secret-hunter",
+  "name": "Secret & Token Hunter",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "category": "Passive Scanner",
+  "description": "Burp-style passive live traffic scanner with its own top-level 'Secrets' tab. Inspects every HTTP flow in real time for AWS keys, GitHub/Stripe/Slack tokens, private keys, JWTs, credentials, CORS misconfigurations and debug leaks, tagging & highlighting matching flows automatically.",
+  "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "Secrets",
+      "icon": "shield",
+      "tooltip": "Live passive secret, API key & token hunter"
+    }
+  },
+  "hooks": {
+    "on_flow": true,
+    "scope_only": false
+  },
+  "context_menus": [
+    {
+      "id": "scan-flow",
+      "label": "Scan Flow for Secrets",
+      "description": "Run Secret & Token Hunter immediately against this flow",
+      "surfaces": ["proxy_history"]
+    }
+  ],
+  "default_config": {
+    "auto_findings": false,
+    "highlight_flows": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "auto_findings": { "type": "boolean", "title": "Auto-create Findings on high-severity secrets" },
+      "highlight_flows": { "type": "boolean", "title": "Tag and highlight matching flows in HTTP History" }
+    }
+  },
+  "operations": []
+}

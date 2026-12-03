@@ -135,12 +135,21 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/intruder/jobs/:id", get(get_intruder_job))
         .route("/api/v1/intruder/jobs/:id/cancel", post(cancel_intruder_job))
         .route("/api/v1/extensions", get(list_extensions))
+        .route("/api/v1/extensions/store", get(list_extension_store))
+        .route("/api/v1/extensions/install", post(install_extension))
         .route("/api/v1/extensions/reload", post(reload_extensions))
         .route("/api/v1/extensions/validate", post(validate_extension))
         .route("/api/v1/extensions/start", post(start_extension))
         .route("/api/v1/extensions/logging", get(list_extension_logging))
         .route("/api/v1/extensions/logging/clear", post(clear_extension_logging))
         .route("/api/v1/extensions/:id", get(get_extension_document).put(save_extension).delete(delete_extension))
+        .route("/api/v1/extensions/:id/enable", post(enable_extension))
+        .route("/api/v1/extensions/:id/uninstall", post(uninstall_extension))
+        .route("/api/v1/extensions/:id/output", get(get_extension_output))
+        .route("/api/v1/extensions/:id/output/clear", post(clear_extension_output))
+        .route("/api/v1/extensions/:id/ui", get(get_extension_ui))
+        .route("/api/v1/extensions/:id/action", post(run_extension_ui_action))
+        .route("/api/v1/extensions/:id/context-menu", post(run_extension_context_menu))
         .route("/api/v1/extensions/jobs", get(list_extension_jobs))
         .route("/api/v1/extensions/jobs/:id", get(get_extension_job))
         .route("/api/v1/extensions/jobs/:id/cancel", post(cancel_extension_job))
@@ -636,6 +645,130 @@ async fn delete_extension(State(s): State<AppState>, Path(id): Path<String>) -> 
         "extensions": s.engine.extension_list(),
         "errors": s.engine.extension_load_errors(),
     })))
+}
+
+async fn list_extension_store(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({
+        "store": s.engine.extension_store_catalog(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionInstallReq {
+    catalog_id: Option<String>,
+    url: Option<String>,
+    dir: Option<PathBuf>,
+}
+
+async fn install_extension(
+    State(s): State<AppState>,
+    Json(req): Json<ExtensionInstallReq>,
+) -> ApiResult<Value> {
+    let info = if let Some(id) = req.catalog_id.filter(|v| !v.trim().is_empty()) {
+        s.engine.extension_install_from_catalog(&id)?
+    } else if let Some(url) = req.url.filter(|v| !v.trim().is_empty()) {
+        s.engine.extension_install_from_url(&url).await?
+    } else if let Some(dir) = req.dir {
+        s.engine.extension_install_from_dir(&dir)?
+    } else {
+        return Err(ApiError(
+            anyhow::anyhow!("provide catalog_id, url, or dir"),
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    Ok(Json(json!({
+        "extension": info,
+        "extensions": s.engine.extension_list(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionEnableReq {
+    enabled: bool,
+}
+
+async fn enable_extension(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExtensionEnableReq>,
+) -> ApiResult<Value> {
+    let info = s.engine.extension_set_enabled(&id, req.enabled)?;
+    Ok(Json(json!({
+        "extension": info,
+        "extensions": s.engine.extension_list(),
+    })))
+}
+
+async fn uninstall_extension(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let uninstalled = s.engine.extension_uninstall(&id)?;
+    Ok(Json(json!({
+        "uninstalled": uninstalled,
+        "extensions": s.engine.extension_list(),
+    })))
+}
+
+async fn get_extension_output(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    Ok(Json(json!({ "logs": s.engine.extension_output(&id) })))
+}
+
+async fn clear_extension_output(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    s.engine.extension_clear_output(&id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionUiQuery {
+    #[serde(default = "default_tab_id")]
+    tab_id: String,
+}
+
+fn default_tab_id() -> String {
+    "main".into()
+}
+
+async fn get_extension_ui(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ExtensionUiQuery>,
+) -> ApiResult<Value> {
+    let ui = s.engine.extension_render_ui(&id, &q.tab_id);
+    Ok(Json(json!({ "ui": ui })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionUiActionReq {
+    #[serde(default = "default_tab_id")]
+    tab_id: String,
+    action: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+async fn run_extension_ui_action(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExtensionUiActionReq>,
+) -> ApiResult<Value> {
+    s.engine
+        .extension_ui_action(&id, &req.tab_id, &req.action, req.payload)?;
+    let ui = s.engine.extension_render_ui(&id, &req.tab_id);
+    Ok(Json(json!({ "ok": true, "ui": ui })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionContextMenuReq {
+    menu_id: String,
+    flow_id: FlowId,
+}
+
+async fn run_extension_context_menu(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExtensionContextMenuReq>,
+) -> ApiResult<Value> {
+    s.engine
+        .extension_context_menu(&id, &req.menu_id, req.flow_id)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]

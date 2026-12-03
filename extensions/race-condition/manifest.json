@@ -3,8 +3,17 @@
   "name": "Race Condition + TOCTOU",
   "version": "1.0.0",
   "author": "Vexor",
+  "category": "Active Scanner",
   "description": "Active last-byte synchronized race testing for single-use operations, TOCTOU variants and response differentials, with replay confirmation and persisted evidence.",
   "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "Race",
+      "icon": "play",
+      "tooltip": "Race Condition & TOCTOU synchronized burst tester"
+    }
+  },
   "default_config": {
     "mode": "single_use",
     "concurrency": 12,

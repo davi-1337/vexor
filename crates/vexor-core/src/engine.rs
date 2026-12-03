@@ -21,7 +21,8 @@ use crate::comparer::{diff_lines, DiffSummary};
 use crate::config::{sanitize_project_name, MatchReplaceRule, Paths, ProjectInfo, Scope, Settings};
 use crate::events::{Event, Frame, ProxyStatus};
 use crate::extension::{
-    ExtensionDocument, ExtensionInfo, ExtensionJobSnapshot, ExtensionManager, ExtensionRunRequest, ExtensionSaveRequest,
+    ExtensionDocument, ExtensionInfo, ExtensionJobSnapshot, ExtensionLog, ExtensionManager,
+    ExtensionRunRequest, ExtensionSaveRequest, ExtensionStoreEntry, ExtensionUiSnapshot,
 };
 use crate::filter::Filter;
 use crate::http_raw::{parse_request, send as raw_send, SendOptions, Target};
@@ -442,6 +443,7 @@ impl VexorEngine {
                             }
                         }
                         self.emit(Event::FlowUpdated { flow: summary });
+                        self.extensions.dispatch_flow_hooks(Arc::clone(self), flow, in_scope);
                     }
                 }
             }
@@ -1189,6 +1191,156 @@ impl VexorEngine {
 
     pub fn extension_fingerprint(&self) -> u64 {
         crate::extension::ExtensionManager::fingerprint(&self.paths())
+    }
+
+    pub fn extension_store_catalog(&self) -> Vec<ExtensionStoreEntry> {
+        self.extensions.store_catalog()
+    }
+
+    pub fn extension_install_from_catalog(&self, id: &str) -> Result<ExtensionInfo> {
+        let info = self.extensions.install_from_catalog(&self.paths(), id)?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(info)
+    }
+
+    pub fn extension_install_from_dir(&self, dir: &std::path::Path) -> Result<ExtensionInfo> {
+        let info = self.extensions.install_from_dir(&self.paths(), dir)?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(info)
+    }
+
+    pub async fn extension_install_from_url(&self, url: &str) -> Result<ExtensionInfo> {
+        let paths = self.paths();
+        let info = self.extensions.install_from_url(&paths, url).await?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(info)
+    }
+
+    pub fn extension_set_enabled(&self, id: &str, enabled: bool) -> Result<ExtensionInfo> {
+        let info = self.extensions.set_enabled(&self.paths(), id, enabled)?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(info)
+    }
+
+    pub fn extension_uninstall(&self, id: &str) -> Result<bool> {
+        let removed = self.extensions.uninstall(&self.paths(), id)?;
+        if removed {
+            self.emit(Event::ExtensionsChanged);
+        }
+        Ok(removed)
+    }
+
+    pub fn extension_output(&self, id: &str) -> Vec<ExtensionLog> {
+        self.extensions.output(id)
+    }
+
+    pub fn extension_clear_output(&self, id: &str) {
+        self.extensions.clear_output(id);
+        self.emit(Event::ExtensionsChanged);
+    }
+
+    pub fn extension_storage_get(&self, extension_id: &str) -> serde_json::Value {
+        let key = format!("ext_storage:{extension_id}");
+        self.store()
+            .kv_get_json(&key)
+            .unwrap_or_else(|| json!({}))
+    }
+
+    pub fn extension_storage_set(&self, extension_id: &str, value: serde_json::Value) {
+        let key = format!("ext_storage:{extension_id}");
+        let _ = self.store().kv_set_json(&key, &value);
+    }
+
+    pub fn extension_render_ui(
+        &self,
+        extension_id: &str,
+        tab_id: &str,
+    ) -> Option<ExtensionUiSnapshot> {
+        self.extensions.render_ui(self, extension_id, tab_id)
+    }
+
+    pub fn extension_ui_action(
+        self: &Arc<Self>,
+        extension_id: &str,
+        tab_id: &str,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<()> {
+        self.extensions
+            .handle_ui_action(self, extension_id, tab_id, action, payload)
+    }
+
+    pub fn extension_context_menu(
+        self: &Arc<Self>,
+        extension_id: &str,
+        menu_id: &str,
+        flow_id: FlowId,
+    ) -> Result<()> {
+        let flow = self
+            .get_flow(flow_id)?
+            .ok_or_else(|| anyhow!("flow #{flow_id} not found"))?;
+        let in_scope = self.settings().scope.contains(
+            &flow.request.host,
+            flow.request.port,
+            &flow.request.path,
+            &flow.request.url(),
+        );
+        self.extensions
+            .handle_context_menu(self, extension_id, menu_id, &flow, in_scope)
+    }
+
+    pub fn apply_extension_flow_update(
+        &self,
+        flow_id: FlowId,
+        add_tags: &[String],
+        note: Option<&str>,
+        highlight: Option<&str>,
+    ) -> Result<()> {
+        let store = self.store();
+        let Some(mut flow) = store.get_flow(flow_id)? else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for t in add_tags {
+            let t = t.trim();
+            if !t.is_empty() && !flow.tags.iter().any(|existing| existing == t) {
+                flow.tags.push(t.to_string());
+                changed = true;
+            }
+        }
+        if let Some(n) = note {
+            if !n.trim().is_empty() && !flow.notes.contains(n) {
+                if !flow.notes.is_empty() {
+                    flow.notes.push('\n');
+                }
+                flow.notes.push_str(n);
+                changed = true;
+            }
+        }
+        if let Some(hl) = highlight {
+            if !hl.trim().is_empty() && flow.highlight.as_deref() != Some(hl) {
+                flow.highlight = Some(hl.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            store.set_meta(flow_id, &flow.tags, &flow.notes, flow.highlight.as_deref())?;
+            let in_scope = self.settings().scope.contains(
+                &flow.request.host,
+                flow.request.port,
+                &flow.request.path,
+                &flow.request.url(),
+            );
+            let summary = flow.summary(in_scope);
+            {
+                let mut sums = self.summaries.lock();
+                if let Some(slot) = sums.iter_mut().find(|s| s.id == flow_id) {
+                    *slot = summary.clone();
+                }
+            }
+            self.emit(Event::FlowUpdated { flow: summary });
+        }
+        Ok(())
     }
 
     // --------------------------------------------------------- Browsers

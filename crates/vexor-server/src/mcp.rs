@@ -175,6 +175,30 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
         "vexor_http_send" => Ok(txt(c.post("/api/v1/http/send", &a).await?)),
         "vexor_logs_list" => Ok(txt(c.get("/api/v1/logs").await?)),
         "vexor_extensions_list" => Ok(txt(c.get("/api/v1/extensions").await?)),
+        "vexor_extensions_store" => Ok(txt(c.get("/api/v1/extensions/store").await?)),
+        "vexor_extension_install" => Ok(txt(c.post("/api/v1/extensions/install", &a).await?)),
+        "vexor_extension_enable" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            Ok(txt(c.post(&format!("/api/v1/extensions/{id}/enable"), &json!({ "enabled": enabled })).await?))
+        }
+        "vexor_extension_uninstall" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            Ok(txt(c.post(&format!("/api/v1/extensions/{id}/uninstall"), &json!({})).await?))
+        }
+        "vexor_extension_ui" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            let tab_id = a.get("tab_id").and_then(|v| v.as_str()).unwrap_or("main");
+            Ok(txt(c.get(&format!("/api/v1/extensions/{id}/ui?tab_id={}", urlencoded(tab_id))).await?))
+        }
+        "vexor_extension_action" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            Ok(txt(c.post(&format!("/api/v1/extensions/{id}/action"), &a).await?))
+        }
+        "vexor_extension_context_menu" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            Ok(txt(c.post(&format!("/api/v1/extensions/{id}/context-menu"), &a).await?))
+        }
         "vexor_extensions_reload" => Ok(txt(c.post("/api/v1/extensions/reload", &json!({})).await?)),
         "vexor_extension_get" => {
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
@@ -454,8 +478,57 @@ fn tool_defs() -> Vec<Value> {
             "required": ["target", "raw_request"]
         })),
         tool("vexor_logs_list", "Read Vexor application logs, including browser, proxy, and request-processing diagnostics.", json!({ "type": "object", "properties": {} })),
-        tool("vexor_extensions_list", "List installed JavaScript extensions, manifests, configuration schemas and loader errors.", json!({ "type": "object", "properties": {} })),
-        tool("vexor_extensions_reload", "Reload JavaScript extensions from ./extensions and the active project extensions directory.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extensions_list", "List installed JavaScript extensions, capabilities, suite tabs, enabled status, manifests and loader errors.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extensions_store", "Browse the Vexor Extension Store catalog (Burp BApp Store style), showing available and installed extensions and their capabilities.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extension_install", "Install a Vexor extension from the built-in Store catalog (catalog_id), a remote GitHub/HTTP URL (url), or a local folder (dir).", json!({
+            "type": "object",
+            "properties": {
+                "catalog_id": { "type": "string", "description": "Catalog id, e.g. secret-hunter or jwt-workbench" },
+                "url": { "type": "string", "description": "HTTP/HTTPS or GitHub URL to manifest.json or extension directory" },
+                "dir": { "type": "string", "description": "Local folder path containing manifest.json and extension.js" }
+            }
+        })),
+        tool("vexor_extension_enable", "Enable or disable an installed extension (mounts/unmounts its top-level Suite Tab, passive onFlow hooks, and context menus).", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "enabled": { "type": "boolean" }
+            },
+            "required": ["id", "enabled"]
+        })),
+        tool("vexor_extension_uninstall", "Uninstall an extension by id, unmounting its Suite Tab and hooks (built-in catalog items remain installable from the Store).", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_extension_ui", "Render the declarative native Suite Tab UI snapshot for an installed extension that implements renderUi.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "tab_id": { "type": "string", "default": "main" }
+            },
+            "required": ["id"]
+        })),
+        tool("vexor_extension_action", "Invoke an interactive onUiAction callback on an extension's Suite Tab and return the updated UI snapshot.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "tab_id": { "type": "string", "default": "main" },
+                "action": { "type": "string" },
+                "payload": { "type": "object" }
+            },
+            "required": ["id", "action"]
+        })),
+        tool("vexor_extension_context_menu", "Invoke a registered onContextMenu action on an extension for a specific captured flow_id.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "menu_id": { "type": "string" },
+                "flow_id": { "type": "integer" }
+            },
+            "required": ["id", "menu_id", "flow_id"]
+        })),
+        tool("vexor_extensions_reload", "Reload JavaScript extensions from ./extensions, ~/.vexor/extensions and the active project extensions directory.", json!({ "type": "object", "properties": {} })),
         tool("vexor_extension_get", "Get the complete editable manifest and JavaScript source for an installed extension.", json!({
             "type": "object",
             "properties": { "id": { "type": "string" } },

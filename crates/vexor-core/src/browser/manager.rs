@@ -48,7 +48,15 @@ pub struct BrowserInfo {
     pub id: String,
     pub name: String,
     pub executable: String,
+    /// Logical profile requested by the caller. Two browsers may share this path.
     pub data_dir: String,
+    /// Actual `--user-data-dir` used by this process. It differs from `data_dir`
+    /// when the requested profile is already active and needs an isolated copy.
+    #[serde(default)]
+    pub runtime_dir: String,
+    /// True when this browser runs from a temporary copy of `data_dir`.
+    #[serde(default)]
+    pub isolated: bool,
     pub proxy_port: u16,
     pub cdp_port: u16,
     pub headless: bool,
@@ -92,7 +100,6 @@ struct BrowserEntry {
     id: String,
     name: String,
     executable: String,
-    data_dir: PathBuf,
     proxy_port: u16,
     cdp_port: u16,
     headless: bool,
@@ -100,9 +107,70 @@ struct BrowserEntry {
     height: u32,
     cdp: Arc<Cdp>,
     child: Arc<tokio::sync::Mutex<Child>>,
+    profile: BrowserProfileLease,
     active_tab: Option<String>,
     tabs: HashMap<String, TabState>,
     latest_frames: HashMap<String, Frame>,
+}
+
+/// Tracks every browser using a logical profile. Chrome permits only one process
+/// per `user-data-dir`, so concurrent users of the same profile get a private,
+/// temporary snapshot instead of sharing the singleton lock.
+struct BrowserProfileLease {
+    requested_dir: PathBuf,
+    runtime_dir: PathBuf,
+    isolated_dir: PathBuf,
+    isolated: bool,
+    active_profiles: Arc<Mutex<HashMap<PathBuf, usize>>>,
+}
+
+impl BrowserProfileLease {
+    fn acquire(
+        active_profiles: Arc<Mutex<HashMap<PathBuf, usize>>>,
+        requested_dir: PathBuf,
+        isolated_dir: PathBuf,
+    ) -> Self {
+        let count = {
+            let mut counts = active_profiles.lock();
+            let count = counts.entry(requested_dir.clone()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let isolated = count > 1;
+        Self {
+            runtime_dir: if isolated {
+                isolated_dir.clone()
+            } else {
+                requested_dir.clone()
+            },
+            requested_dir,
+            isolated_dir,
+            isolated,
+            active_profiles,
+        }
+    }
+
+    fn enable_isolation(&mut self) {
+        self.runtime_dir = self.isolated_dir.clone();
+        self.isolated = true;
+    }
+}
+
+impl Drop for BrowserProfileLease {
+    fn drop(&mut self) {
+        {
+            let mut counts = self.active_profiles.lock();
+            if let Some(count) = counts.get_mut(&self.requested_dir) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&self.requested_dir);
+                }
+            }
+        }
+        if self.isolated {
+            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
+    }
 }
 
 impl BrowserEntry {
@@ -122,7 +190,9 @@ impl BrowserEntry {
             id: self.id.clone(),
             name: self.name.clone(),
             executable: self.executable.clone(),
-            data_dir: self.data_dir.display().to_string(),
+            data_dir: self.profile.requested_dir.display().to_string(),
+            runtime_dir: self.profile.runtime_dir.display().to_string(),
+            isolated: self.profile.isolated,
             proxy_port: self.proxy_port,
             cdp_port: self.cdp_port,
             headless: self.headless,
@@ -140,6 +210,7 @@ static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 pub struct BrowserManager {
     browsers: Arc<Mutex<HashMap<String, BrowserEntry>>>,
     port_map: Arc<Mutex<HashMap<u16, String>>>,
+    active_profiles: Arc<Mutex<HashMap<PathBuf, usize>>>,
     next_id: AtomicU64,
     instance_tag: String,
     frame_tx: broadcast::Sender<Frame>,
@@ -152,6 +223,7 @@ impl BrowserManager {
         Self {
             browsers: Arc::new(Mutex::new(HashMap::new())),
             port_map: Arc::new(Mutex::new(HashMap::new())),
+            active_profiles: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             instance_tag: format!("{}-{manager_id}", std::process::id()),
             frame_tx,
@@ -235,9 +307,21 @@ impl BrowserManager {
             anyhow!("No compatible Chromium/Chrome/Brave/Edge browser found; install Chrome/Chromium or set browser_executable in Settings")
         })?;
 
-        let data_dir = resolve_profile_dir(default_browsers_dir, &id, opts.data_dir, &self.instance_tag);
-        std::fs::create_dir_all(&data_dir)
-            .with_context(|| format!("create browser data_dir {}", data_dir.display()))?;
+        let requested_dir = resolve_profile_dir(default_browsers_dir, &id, opts.data_dir, &self.instance_tag);
+        std::fs::create_dir_all(&requested_dir)
+            .with_context(|| format!("create browser data_dir {}", requested_dir.display()))?;
+
+        let isolated_dir = isolated_profile_dir(&id, &self.instance_tag);
+        let mut profile = BrowserProfileLease::acquire(
+            self.active_profiles.clone(),
+            requested_dir.clone(),
+            isolated_dir,
+        );
+        if profile.isolated {
+            seed_profile_copy(&profile.requested_dir, &profile.runtime_dir)
+                .await
+                .with_context(|| format!("prepare isolated copy of browser profile {}", requested_dir.display()))?;
+        }
 
         let width = opts.width.unwrap_or(default_width).max(320);
         let height = opts.height.unwrap_or(default_height).max(240);
@@ -261,49 +345,42 @@ impl BrowserManager {
             .filter(|s| !s.is_empty() && *s != "about:blank")
             .map(String::from);
 
-        let mut cmd = Command::new(&exe);
-        cmd.arg("--headless=new")
-            .arg("--remote-debugging-address=127.0.0.1")
-            .arg(format!("--remote-debugging-port={cdp_port}"))
-            .arg(format!("--user-data-dir={}", data_dir.display()))
-            .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
-            .arg("--proxy-bypass-list=<-loopback>")
-            .arg("--ignore-certificate-errors")
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--disable-dev-shm-usage")
-            .arg("--disable-features=Translate,OptimizationHints")
-            .arg(format!("--window-size={width},{height}"))
-            .arg("about:blank");
+        let (mut child, ws_url) = loop {
+            let mut child = match spawn_chrome(&exe, &profile.runtime_dir, proxy_port, cdp_port, width, height) {
+                Ok(child) => child,
+                Err(error) => {
+                    self.port_map.lock().remove(&proxy_port);
+                    on_ports_changed(self.proxy_ports());
+                    return Err(error).with_context(|| format!("failed to launch browser {}", exe.display()));
+                }
+            };
 
-        #[cfg(target_os = "linux")]
-        if std::env::var_os("VEXOR_NO_SANDBOX").is_some() {
-            cmd.arg("--no-sandbox");
-        }
+            match wait_for_cdp_ws(cdp_port, &mut child).await {
+                Ok(url) => break (child, url),
+                Err(error) => {
+                    let exit_code = child.try_wait().ok().flatten().and_then(|status| status.code());
+                    let profile_conflict = !profile.isolated && exit_code == Some(21);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
 
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+                    if profile_conflict {
+                        if let Err(copy_error) = isolate_active_profile(&mut profile).await {
+                            self.port_map.lock().remove(&proxy_port);
+                            on_ports_changed(self.proxy_ports());
+                            return Err(error).with_context(|| {
+                                format!(
+                                    "Chrome profile {} is in use and an isolated copy could not be prepared: {copy_error:#}",
+                                    profile.requested_dir.display()
+                                )
+                            });
+                        }
+                        continue;
+                    }
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                self.port_map.lock().remove(&proxy_port);
-                on_ports_changed(self.proxy_ports());
-                return Err(e).with_context(|| format!("failed to launch browser {}", exe.display()));
-            }
-        };
-
-        let ws_url = match wait_for_cdp_ws(cdp_port, &mut child).await {
-            Ok(u) => u,
-            Err(e) => {
-                self.port_map.lock().remove(&proxy_port);
-                on_ports_changed(self.proxy_ports());
-                let _ = child.kill().await;
-                return Err(e);
+                    self.port_map.lock().remove(&proxy_port);
+                    on_ports_changed(self.proxy_ports());
+                    return Err(error);
+                }
             }
         };
 
@@ -380,7 +457,6 @@ impl BrowserManager {
             id: id.clone(),
             name,
             executable: exe.display().to_string(),
-            data_dir,
             proxy_port,
             cdp_port,
             headless,
@@ -388,6 +464,7 @@ impl BrowserManager {
             height,
             cdp: cdp.clone(),
             child: Arc::new(tokio::sync::Mutex::new(child)),
+            profile,
             active_tab: active_tab.clone(),
             tabs,
             latest_frames: HashMap::new(),
@@ -1085,6 +1162,143 @@ impl BrowserManager {
     }
 }
 
+fn isolated_profile_dir(id: &str, instance_tag: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("vexor-browser-profiles")
+        .join(format!("{id}-{instance_tag}"))
+}
+
+fn spawn_chrome(
+    exe: &Path,
+    data_dir: &Path,
+    proxy_port: u16,
+    cdp_port: u16,
+    width: u32,
+    height: u32,
+) -> Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--headless=new")
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg(format!("--remote-debugging-port={cdp_port}"))
+        .arg(format!("--user-data-dir={}", data_dir.display()))
+        .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
+        .arg("--proxy-bypass-list=<-loopback>")
+        .arg("--ignore-certificate-errors")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-features=Translate,OptimizationHints")
+        .arg(format!("--window-size={width},{height}"))
+        .arg("about:blank");
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("VEXOR_NO_SANDBOX").is_some() {
+        cmd.arg("--no-sandbox");
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    Ok(cmd.spawn()?)
+}
+
+/// Copies a profile snapshot for a second browser that requested the same
+/// `user-data-dir`. Chrome's singleton files and disposable caches are excluded.
+fn copy_profile_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("create isolated profile directory {}", dst.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("secure isolated profile directory {}", dst.display()))?;
+    }
+
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("read browser profile {}", src.display()))?
+    {
+        let entry = entry.with_context(|| format!("read entry in browser profile {}", src.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if should_skip_profile_entry(&name) {
+            continue;
+        }
+
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspect profile entry {}", entry.path().display()))?;
+        // Symlinks can escape the profile or introduce cycles; Chrome does not
+        // need them to restore cookies, logins and preferences.
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_profile_dir(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target).with_context(|| {
+                format!(
+                    "copy browser profile file {} -> {}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_profile_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "SingletonLock"
+            | "SingletonSocket"
+            | "SingletonCookie"
+            | "DevToolsActivePort"
+            | "lockfile"
+            | "Cache"
+            | "Code Cache"
+            | "GPUCache"
+            | "DawnCache"
+            | "DawnGraphiteCache"
+            | "GrShaderCache"
+            | "ShaderCache"
+            | "GraphiteDawnCache"
+            | "Crashpad"
+            | "CacheStorage"
+    )
+}
+
+async fn seed_profile_copy(src: &Path, dst: &Path) -> Result<()> {
+    let src = src.to_path_buf();
+    let dst = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if dst.exists() {
+            std::fs::remove_dir_all(&dst)
+                .with_context(|| format!("clear stale isolated profile {}", dst.display()))?;
+        }
+        copy_profile_dir(&src, &dst)
+    })
+    .await
+    .context("join isolated profile copy task")??;
+    Ok(())
+}
+
+async fn isolate_active_profile(profile: &mut BrowserProfileLease) -> Result<()> {
+    let result = seed_profile_copy(&profile.requested_dir, &profile.isolated_dir).await;
+    if let Err(error) = result {
+        let _ = std::fs::remove_dir_all(&profile.isolated_dir);
+        return Err(error);
+    }
+    profile.enable_isolation();
+    Ok(())
+}
+
 /// Resolves a profile directory:
 /// - `None` -> `<project>/browsers/<id>-<engine instance>` (never reused by a new engine)
 /// - Relative single name (e.g. `"admin"`) -> `<project>/browsers/admin`
@@ -1319,6 +1533,110 @@ mod tests {
             resolve_profile_dir(root, "b1", Some(PathBuf::from("admin")), "123-4"),
             root.join("admin")
         );
+    }
+
+    #[test]
+    fn concurrent_profile_leases_use_isolated_runtime() {
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        let root = Path::new("/tmp/vexor-profiles");
+        let requested = root.join("shared");
+        let first =
+            BrowserProfileLease::acquire(active.clone(), requested.clone(), root.join("isolated-1"));
+        let second =
+            BrowserProfileLease::acquire(active.clone(), requested.clone(), root.join("isolated-2"));
+
+        assert!(!first.isolated);
+        assert_eq!(first.runtime_dir, requested);
+        assert!(second.isolated);
+        assert_eq!(second.runtime_dir, root.join("isolated-2"));
+
+        drop(first);
+        drop(second);
+        assert!(active.lock().is_empty());
+    }
+
+    #[test]
+    fn profile_copy_excludes_singleton_and_disposable_caches() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        std::fs::create_dir_all(source.join("Default")).unwrap();
+        std::fs::create_dir_all(source.join("Default/Cache")).unwrap();
+        std::fs::write(source.join("Cookies"), b"cookies").unwrap();
+        std::fs::write(source.join("SingletonLock"), b"lock").unwrap();
+        std::fs::write(source.join("Default/Preferences"), b"prefs").unwrap();
+        std::fs::write(source.join("Default/Cache/data"), b"cache").unwrap();
+
+        copy_profile_dir(&source, &target).unwrap();
+
+        assert!(target.join("Cookies").is_file());
+        assert!(target.join("Default/Preferences").is_file());
+        assert!(!target.join("SingletonLock").exists());
+        assert!(!target.join("Default/Cache").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn launches_two_browsers_from_the_same_profile() {
+        if find_browser(None).is_none() {
+            return;
+        }
+        let manager = test_manager();
+        let root = tempfile::tempdir().unwrap();
+        let options = || LaunchBrowserOptions {
+            data_dir: Some(PathBuf::from("shared")),
+            ..LaunchBrowserOptions::default()
+        };
+
+        let first = manager
+            .launch(root.path(), None, 800, 600, options(), |_| {})
+            .await
+            .unwrap();
+        let second = manager
+            .launch(root.path(), None, 800, 600, options(), |_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(first.data_dir, second.data_dir);
+        assert!(!first.isolated);
+        assert!(second.isolated);
+        assert_eq!(first.runtime_dir, first.data_dir);
+        assert_ne!(second.runtime_dir, second.data_dir);
+        assert!(Path::new(&second.runtime_dir).is_dir());
+
+        manager.stop_all().await;
+        assert!(!Path::new(&second.runtime_dir).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retries_with_isolated_copy_when_another_manager_holds_the_profile() {
+        if find_browser(None).is_none() {
+            return;
+        }
+        let first_manager = test_manager();
+        let second_manager = test_manager();
+        let root = tempfile::tempdir().unwrap();
+        let options = || LaunchBrowserOptions {
+            data_dir: Some(PathBuf::from("shared")),
+            ..LaunchBrowserOptions::default()
+        };
+
+        let first = first_manager
+            .launch(root.path(), None, 800, 600, options(), |_| {})
+            .await
+            .unwrap();
+        let second = second_manager
+            .launch(root.path(), None, 800, 600, options(), |_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(first.data_dir, second.data_dir);
+        assert!(!first.isolated);
+        assert!(second.isolated);
+        assert_ne!(first.runtime_dir, second.runtime_dir);
+
+        first_manager.stop_all().await;
+        second_manager.stop_all().await;
+        assert!(!Path::new(&second.runtime_dir).exists());
     }
 
     #[cfg(unix)]

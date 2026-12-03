@@ -199,6 +199,22 @@ enum BrowserCmd {
 #[derive(Subcommand)]
 enum ExtensionCmd {
     List,
+    /// Browse the Extension Store catalog
+    Store,
+    /// Install an extension by catalog id, URL/GitHub link, or local folder path
+    Install { target: String },
+    /// Enable an installed extension (mounts its Suite Tab, hooks & menus)
+    Enable { id: String },
+    /// Disable an installed extension (unmounts its Suite Tab, hooks & menus)
+    Disable { id: String },
+    /// Uninstall an extension
+    Uninstall { id: String },
+    /// Inspect an extension's console output & errors
+    Output {
+        id: String,
+        #[arg(long)]
+        clear: bool,
+    },
     Reload,
     Show { id: String },
     Operations { id: String },
@@ -510,6 +526,33 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
         }
         Cmd::Extension { action } => match action {
             ExtensionCmd::List => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/extensions").await?)?),
+            ExtensionCmd::Store => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/extensions/store").await?)?),
+            ExtensionCmd::Install { target } => {
+                let body = if target.starts_with("http://") || target.starts_with("https://") {
+                    json!({ "url": target })
+                } else if std::path::Path::new(&target).is_dir() {
+                    json!({ "dir": target })
+                } else {
+                    json!({ "catalog_id": target })
+                };
+                println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/install", &body).await?)?);
+            }
+            ExtensionCmd::Enable { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/{id}/enable"), &json!({ "enabled": true })).await?)?);
+            }
+            ExtensionCmd::Disable { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/{id}/enable"), &json!({ "enabled": false })).await?)?);
+            }
+            ExtensionCmd::Uninstall { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/{id}/uninstall"), &json!({})).await?)?);
+            }
+            ExtensionCmd::Output { id, clear } => {
+                if clear {
+                    println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/{id}/output/clear"), &json!({})).await?)?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/extensions/{id}/output")).await?)?);
+                }
+            }
             ExtensionCmd::Reload => println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/reload", &json!({})).await?)?),
             ExtensionCmd::Show { id } => {
                 println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/extensions/{id}")).await?)?);

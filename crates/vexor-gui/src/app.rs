@@ -16,6 +16,7 @@ use crate::icons::{draw_logo, icon_button, icon_nav_tab, icon_only_button, inlin
 use crate::tabs::{
     browsers::BrowsersTabState,
     extension_logging::ExtensionLoggingState,
+    extension_workspace::{extension_icon, ExtensionWorkspacesState},
     extensions::ExtensionsTabState,
     intruder::IntruderTabState,
     proxy::{ProxySubTab, ProxyTabState},
@@ -25,7 +26,7 @@ use crate::tabs::{
 use crate::theme::{accent, is_dark, text_muted, ThemePreset, ThemeSettings, ACCENT_CYAN, AMBER, GREEN, PURPLE, RED};
 use crate::widgets::InspectorAction;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MainTab {
     Proxy,
     Repeater,
@@ -37,6 +38,11 @@ pub enum MainTab {
     Comparer,
     Findings,
     Settings,
+    /// First-class top-level tab registered dynamically by an installed extension (Burp Suite model).
+    ExtensionTab {
+        extension_id: String,
+        tab_id: String,
+    },
 }
 
 impl MainTab {
@@ -45,28 +51,29 @@ impl MainTab {
             Self::Proxy,
             Self::Repeater,
             Self::Intruder,
-            Self::Extensions,
-            Self::ExtensionLogging,
             Self::Browsers,
             Self::Findings,
             Self::Decoder,
             Self::Comparer,
+            Self::Extensions,
+            Self::ExtensionLogging,
             Self::Settings,
         ]
     }
 
-    pub fn id(self) -> &'static str {
+    pub fn id(&self) -> String {
         match self {
-            Self::Proxy => "proxy",
-            Self::Repeater => "repeater",
-            Self::Intruder => "intruder",
-            Self::Extensions => "extensions",
-            Self::ExtensionLogging => "extension-logging",
-            Self::Browsers => "browsers",
-            Self::Findings => "findings",
-            Self::Decoder => "decoder",
-            Self::Comparer => "comparer",
-            Self::Settings => "settings",
+            Self::Proxy => "proxy".into(),
+            Self::Repeater => "repeater".into(),
+            Self::Intruder => "intruder".into(),
+            Self::Extensions => "extensions".into(),
+            Self::ExtensionLogging => "extension-logging".into(),
+            Self::Browsers => "browsers".into(),
+            Self::Findings => "findings".into(),
+            Self::Decoder => "decoder".into(),
+            Self::Comparer => "comparer".into(),
+            Self::Settings => "settings".into(),
+            Self::ExtensionTab { extension_id, tab_id } => format!("ext:{extension_id}:{tab_id}"),
         }
     }
 
@@ -82,26 +89,37 @@ impl MainTab {
             "decoder" => Some(Self::Decoder),
             "comparer" => Some(Self::Comparer),
             "settings" => Some(Self::Settings),
-            _ => None,
+            other => {
+                let rest = other.strip_prefix("ext:")?;
+                let (ext_id, tab_id) = rest.split_once(':')?;
+                if ext_id.is_empty() || tab_id.is_empty() {
+                    return None;
+                }
+                Some(Self::ExtensionTab {
+                    extension_id: ext_id.into(),
+                    tab_id: tab_id.into(),
+                })
+            }
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Proxy => "Proxy",
             Self::Repeater => "Repeater",
             Self::Intruder => "Intruder",
             Self::Extensions => "Extensions",
-            Self::ExtensionLogging => "Extension Logging",
+            Self::ExtensionLogging => "Ext. Logs",
             Self::Browsers => "Browsers",
             Self::Findings => "Findings",
             Self::Decoder => "Decoder",
             Self::Comparer => "Comparer",
             Self::Settings => "Settings",
+            Self::ExtensionTab { extension_id, .. } => extension_id.as_str(),
         }
     }
 
-    pub fn icon(self) -> Icon {
+    pub fn icon(&self) -> Icon {
         match self {
             Self::Proxy => Icon::Proxy,
             Self::Repeater => Icon::Repeater,
@@ -113,26 +131,28 @@ impl MainTab {
             Self::Decoder => Icon::Decoder,
             Self::Comparer => Icon::Comparer,
             Self::Settings => Icon::Settings,
+            Self::ExtensionTab { .. } => Icon::Sparkles,
         }
     }
 
-    pub fn tooltip(self) -> &'static str {
+    pub fn tooltip(&self) -> &str {
         match self {
             Self::Proxy => "HTTP history, Intercept, Site Map, Patterns",
             Self::Repeater => "Persistent raw HTTP requests",
             Self::Intruder => "Parameterized batch testing",
-            Self::Extensions => "Sandboxed JavaScript & active scanners",
-            Self::ExtensionLogging => "Requests and custom views emitted by extensions",
+            Self::Extensions => "Extension Store, Installed Manager & Developer Studio",
+            Self::ExtensionLogging => "Raw HTTP requests and custom views emitted by extensions",
             Self::Browsers => "Shared human + AI browsers",
             Self::Findings => "AI-authored security reports",
             Self::Decoder => "Decode and transform payloads",
             Self::Comparer => "Compare payloads and responses",
             Self::Settings => "Scope, proxy, browser defaults, logs",
+            Self::ExtensionTab { .. } => "Installed extension workspace tab",
         }
     }
 
     pub fn resolve_order(saved: &[String]) -> Vec<Self> {
-        let mut order = Vec::with_capacity(10);
+        let mut order = Vec::with_capacity(14);
         for id in saved {
             if let Some(t) = Self::from_id(id) {
                 if !order.contains(&t) {
@@ -171,6 +191,7 @@ pub struct VexorApp {
     pub repeater_state: RepeaterTabState,
     pub intruder_state: IntruderTabState,
     pub extensions_state: ExtensionsTabState,
+    pub extension_workspaces: ExtensionWorkspacesState,
     pub extension_logging_state: ExtensionLoggingState,
     pub browsers_state: BrowsersTabState,
     pub tools: ToolsState,
@@ -264,7 +285,7 @@ impl VexorApp {
 
         let last_ext_fp = engine.extension_fingerprint();
 
-        Self {
+        let mut app = Self {
             engine,
             rt,
             tab: MainTab::Proxy,
@@ -274,6 +295,7 @@ impl VexorApp {
             repeater_state,
             intruder_state,
             extensions_state,
+            extension_workspaces: ExtensionWorkspacesState::default(),
             extension_logging_state,
             browsers_state,
             tools,
@@ -299,6 +321,127 @@ impl VexorApp {
             last_extension_refresh: Instant::now(),
             last_ext_fp,
             last_ext_fp_check: Instant::now(),
+        };
+        app.sync_extension_tabs();
+        app
+    }
+
+    /// Synchronizes dynamic top-level extension Suite Tabs in `self.tab_order`
+    /// with the currently installed and enabled extensions.
+    pub fn sync_extension_tabs(&mut self) {
+        let mut active_ext_tabs: Vec<MainTab> = Vec::new();
+        for ext in &self.extensions_state.extensions {
+            if !ext.enabled {
+                continue;
+            }
+            for suite_tab in ext.manifest.suite_tabs() {
+                active_ext_tabs.push(MainTab::ExtensionTab {
+                    extension_id: ext.manifest.id.clone(),
+                    tab_id: suite_tab.id,
+                });
+            }
+        }
+        // Remove extension tabs whose extension was disabled or uninstalled
+        self.tab_order.retain(|t| match t {
+            MainTab::ExtensionTab { .. } => active_ext_tabs.contains(t),
+            _ => true,
+        });
+        // Add newly installed/enabled extension tabs
+        for t in active_ext_tabs {
+            if !self.tab_order.contains(&t) {
+                self.tab_order.push(t);
+            }
+        }
+        if matches!(self.tab, MainTab::ExtensionTab { .. }) && !self.tab_order.contains(&self.tab) {
+            self.tab = MainTab::Extensions;
+        }
+    }
+
+    pub fn tab_label(&self, tab: &MainTab) -> String {
+        match tab {
+            MainTab::ExtensionTab { extension_id, tab_id } => self
+                .extensions_state
+                .extensions
+                .iter()
+                .find(|e| &e.manifest.id == extension_id)
+                .and_then(|e| {
+                    e.manifest
+                        .suite_tabs()
+                        .into_iter()
+                        .find(|t| &t.id == tab_id)
+                        .map(|t| t.title)
+                })
+                .unwrap_or_else(|| extension_id.clone()),
+            other => other.label().to_string(),
+        }
+    }
+
+    pub fn tab_icon(&self, tab: &MainTab) -> Icon {
+        match tab {
+            MainTab::ExtensionTab { extension_id, tab_id } => self
+                .extensions_state
+                .extensions
+                .iter()
+                .find(|e| &e.manifest.id == extension_id)
+                .and_then(|e| {
+                    e.manifest
+                        .suite_tabs()
+                        .into_iter()
+                        .find(|t| &t.id == tab_id)
+                        .map(|t| extension_icon(&t.icon))
+                })
+                .unwrap_or(Icon::Sparkles),
+            other => other.icon(),
+        }
+    }
+
+    pub fn tab_tooltip(&self, tab: &MainTab) -> String {
+        match tab {
+            MainTab::ExtensionTab { extension_id, tab_id } => self
+                .extensions_state
+                .extensions
+                .iter()
+                .find(|e| &e.manifest.id == extension_id)
+                .map(|e| {
+                    e.manifest
+                        .suite_tabs()
+                        .into_iter()
+                        .find(|t| &t.id == tab_id)
+                        .filter(|t| !t.tooltip.is_empty())
+                        .map(|t| t.tooltip)
+                        .unwrap_or_else(|| e.manifest.description.clone())
+                })
+                .unwrap_or_else(|| "Extension tab".into()),
+            other => other.tooltip().to_string(),
+        }
+    }
+
+    pub fn open_extension_tab(&mut self, extension_id: &str) {
+        if let Some(ext) = self
+            .extensions_state
+            .extensions
+            .iter()
+            .find(|e| e.manifest.id == extension_id)
+            .cloned()
+        {
+            if let Some(first) = ext.manifest.suite_tabs().first() {
+                self.tab = MainTab::ExtensionTab {
+                    extension_id: ext.manifest.id,
+                    tab_id: first.id.clone(),
+                };
+                return;
+            }
+        }
+        self.tab = MainTab::Extensions;
+    }
+
+    pub fn trigger_extension_context_menu(&mut self, flow_id: FlowId, extension_id: &str, menu_id: &str) {
+        match self.engine.extension_context_menu(extension_id, menu_id, flow_id) {
+            Ok(()) => {
+                self.extensions_state.refresh(&self.engine);
+                self.sync_extension_tabs();
+            }
+            Err(err) => self.notify(format!("Extension menu error: {err:#}")),
         }
     }
 
@@ -330,9 +473,22 @@ impl VexorApp {
 
     pub fn send_raw_to_extension(&mut self, target: String, raw_request: String) {
         self.extensions_state.refresh(&self.engine);
-        self.extensions_state.load_target_and_request(target, raw_request);
-        self.tab = MainTab::Extensions;
-        self.notify("Loaded request into Extensions scanner.");
+        let first_scanner = self
+            .extensions_state
+            .extensions
+            .iter()
+            .find(|e| e.enabled && e.capabilities.active_scanner)
+            .cloned();
+        if let Some(ext) = first_scanner {
+            self.extension_workspaces
+                .get_mut(&ext.manifest.id)
+                .load_flow(&ext, None, target, raw_request);
+            self.open_extension_tab(&ext.manifest.id);
+            self.notify(format!("Loaded request into {}.", ext.manifest.name));
+        } else {
+            self.tab = MainTab::Extensions;
+            self.notify("Install an active scanner extension from the Store first.");
+        }
     }
 
     pub fn configure_extension_from_flow(&mut self, flow_id: FlowId, extension_id: &str, operation: &str) {
@@ -340,9 +496,19 @@ impl VexorApp {
             let target = vexor_core::http_raw::Target::from_request(&flow.request).url_base();
             let raw = String::from_utf8_lossy(&flow.request.to_raw()).into_owned();
             self.extensions_state.refresh(&self.engine);
-            self.extensions_state.prepare_extension_scan(extension_id, operation, target, raw);
-            self.tab = MainTab::Extensions;
-            self.notify(format!("Configured {extension_id} / {operation}."));
+            if let Some(ext) = self
+                .extensions_state
+                .extensions
+                .iter()
+                .find(|e| e.manifest.id == extension_id)
+                .cloned()
+            {
+                self.extension_workspaces
+                    .get_mut(extension_id)
+                    .load_flow(&ext, Some(operation), target, raw);
+                self.open_extension_tab(extension_id);
+                self.notify(format!("Loaded flow #{flow_id} into {}.", ext.manifest.name));
+            }
         }
     }
 
@@ -354,21 +520,33 @@ impl VexorApp {
         let target = vexor_core::http_raw::Target::from_request(&flow.request);
         let raw = String::from_utf8_lossy(&flow.request.to_raw()).into_owned();
         self.extensions_state.refresh(&self.engine);
-        self.extensions_state.prepare_extension_scan(extension_id, operation, target.url_base(), raw.clone());
+        let cfg = if let Some(ext) = self
+            .extensions_state
+            .extensions
+            .iter()
+            .find(|e| e.manifest.id == extension_id)
+            .cloned()
+        {
+            let ws = self.extension_workspaces.get_mut(extension_id);
+            ws.load_flow(&ext, Some(operation), target.url_base(), raw.clone());
+            ws.config.clone()
+        } else {
+            serde_json::json!({})
+        };
         let request = vexor_core::extension::ExtensionRunRequest {
             extension_id: extension_id.into(),
             target,
             raw_request: raw,
-            operation: Some(operation.into()),
-            config: self.extensions_state.config.clone(),
+            operation: if operation.is_empty() { None } else { Some(operation.into()) },
+            config: cfg,
         };
         match self.engine.extension_start(request) {
             Ok(job) => {
                 self.extension_logging_state.selected_job = Some(job.id.clone());
                 self.extension_logging_state.refresh(&self.engine);
-                self.extensions_state.selected_job = Some(job.id);
-                self.tab = MainTab::ExtensionLogging;
-                self.notify(format!("Running {extension_id} / {operation}."));
+                self.extension_workspaces.get_mut(extension_id).selected_job = Some(job.id);
+                self.open_extension_tab(extension_id);
+                self.notify(format!("Running {extension_id} ({operation})."));
             }
             Err(error) => self.toast = Some(format!("Extension error: {error:#}")),
         }
@@ -444,7 +622,9 @@ impl VexorApp {
         self.intruder_state = IntruderTabState::default();
         self.intruder_state.refresh(&self.engine);
         self.extensions_state = ExtensionsTabState::new(&self.engine);
+        self.extension_workspaces = ExtensionWorkspacesState::default();
         self.extension_logging_state = ExtensionLoggingState::new(&self.engine);
+        self.sync_extension_tabs();
         self.browsers_state = BrowsersTabState::new(&self.engine);
         self.tools = ToolsState::new(&self.engine);
         self.browser_textures.clear();
@@ -496,23 +676,24 @@ impl VexorApp {
     }
 
     fn save_tab_order(&mut self) {
-        self.theme_settings.tab_order = self.tab_order.iter().map(|t| t.id().to_string()).collect();
+        self.theme_settings.tab_order = self.tab_order.iter().map(|t| t.id()).collect();
         let _ = self.theme_settings.save(&self.engine.paths().home);
     }
 
     pub fn reset_tab_order(&mut self) {
         self.tab_order = MainTab::default_order();
+        self.sync_extension_tabs();
         self.save_tab_order();
         self.notify("Tab order reset to default.");
     }
 
-    fn move_main_tab(&mut self, from: MainTab, target: MainTab, after: bool) {
+    fn move_main_tab(&mut self, from: &MainTab, target: &MainTab, after: bool) {
         if from == target {
             return;
         }
         if let (Some(fi), Some(ti)) = (
-            self.tab_order.iter().position(|t| *t == from),
-            self.tab_order.iter().position(|t| *t == target),
+            self.tab_order.iter().position(|t| t == from),
+            self.tab_order.iter().position(|t| t == target),
         ) {
             let item = self.tab_order.remove(fi);
             let mut insert_at = if fi < ti { ti - 1 } else { ti };
@@ -590,11 +771,11 @@ impl VexorApp {
                 }
             });
             if let Some(idx) = num_idx {
-                if let Some(&tab) = self.tab_order.get(idx) {
-                    self.tab = tab;
+                if let Some(tab) = self.tab_order.get(idx).cloned() {
                     if tab == MainTab::Extensions {
                         self.extensions_state.refresh(&self.engine);
                     }
+                    self.tab = tab;
                 }
             }
 
@@ -735,10 +916,21 @@ impl VexorApp {
                     self.repeater_state.sync_from_engine(&self.engine);
                 }
                 Event::ExtensionsChanged => {
-                    if self.tab == MainTab::Extensions {
-                        self.extensions_state.refresh(&self.engine);
-                    }
+                    self.extensions_state.refresh(&self.engine);
+                    self.sync_extension_tabs();
                     self.extension_logs_dirty = true;
+                }
+                Event::ExtensionNotify { message, .. } => {
+                    self.notify(message);
+                }
+                Event::ExtensionNavigate { target } => {
+                    self.extensions_state.refresh(&self.engine);
+                    self.sync_extension_tabs();
+                    if let Some(dest) = MainTab::from_id(target.trim()) {
+                        self.tab = dest;
+                    } else if let Some(fid) = target.trim().strip_prefix("flow:").and_then(|s| s.parse::<FlowId>().ok()) {
+                        self.jump_to_flow(fid);
+                    }
                 }
                 Event::Intruder { .. } => {
                     self.intruder_state.refresh(&self.engine);
@@ -759,16 +951,6 @@ impl VexorApp {
                 Event::ProjectChanged { .. } => {
                     self.reload_project_state(ctx);
                     dirty_flows = false;
-                }
-                Event::ExtensionNotify { extension_id, message } => {
-                    self.notify(format!("[{extension_id}] {message}"));
-                }
-                Event::ExtensionNavigate { target } => {
-                    if let Some(tab) = MainTab::from_id(target.trim()) {
-                        self.tab = tab;
-                    } else if let Some(fid) = target.trim().strip_prefix("flow:").and_then(|s| s.parse::<FlowId>().ok()) {
-                        self.jump_to_flow(fid);
-                    }
                 }
                 Event::Log { entry } => {
                     if entry.level == "error" {
@@ -837,6 +1019,7 @@ impl VexorApp {
                 self.last_ext_fp = fp;
                 self.engine.extension_reload();
                 self.extensions_state.refresh(&self.engine);
+                self.sync_extension_tabs();
                 self.notify("Extensions hot-reloaded from disk.");
             }
         }
@@ -1012,48 +1195,93 @@ impl eframe::App for VexorApp {
                     let mut reorder_op: Option<(MainTab, MainTab, bool)> = None;
                     let mut move_dir: Option<(MainTab, i32)> = None;
                     let mut do_reset_order = false;
+                    let mut disable_ext_id: Option<String> = None;
+                    let mut manage_ext_id: Option<String> = None;
                     let mod_key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
 
-                    for (idx, &tab_item) in order_snapshot.iter().enumerate() {
-                        let badge: Option<(&str, egui::Color32)> = match tab_item {
-                            MainTab::Proxy => p_badge.as_deref().map(|s| (s, AMBER)),
-                            MainTab::Repeater => r_badge.as_deref().map(|s| (s, PURPLE)),
-                            MainTab::Extensions => x_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
-                            MainTab::Browsers => b_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
-                            MainTab::Findings => f_badge.as_deref().map(|s| (s, RED)),
+                    for (idx, tab_item) in order_snapshot.iter().enumerate() {
+                        let dyn_badge: Option<(String, egui::Color32)> = match tab_item {
+                            MainTab::Proxy => p_badge.clone().map(|s| (s, AMBER)),
+                            MainTab::Repeater => r_badge.clone().map(|s| (s, PURPLE)),
+                            MainTab::Extensions => x_badge.clone().map(|s| (s, ACCENT_CYAN)),
+                            MainTab::Browsers => b_badge.clone().map(|s| (s, ACCENT_CYAN)),
+                            MainTab::Findings => f_badge.clone().map(|s| (s, RED)),
+                            MainTab::ExtensionTab { extension_id, .. } => {
+                                let running_for_ext = self
+                                    .extensions_state
+                                    .jobs
+                                    .iter()
+                                    .filter(|j| j.extension_id == *extension_id && j.finished_at.is_none())
+                                    .count();
+                                if running_for_ext > 0 {
+                                    Some((running_for_ext.to_string(), ACCENT_CYAN))
+                                } else {
+                                    self.extensions_state
+                                        .extensions
+                                        .iter()
+                                        .find(|e| &e.manifest.id == extension_id)
+                                        .and_then(|e| e.badge.as_ref())
+                                        .map(|b| {
+                                            let col = match b.level.as_str() {
+                                                "error" | "critical" | "high" => RED,
+                                                "warn" | "warning" => AMBER,
+                                                "success" | "ok" => GREEN,
+                                                _ => ACCENT_CYAN,
+                                            };
+                                            (b.text.clone(), col)
+                                        })
+                                }
+                            }
                             _ => None,
                         };
+                        let label_str = self.tab_label(tab_item);
+                        let icon_val = self.tab_icon(tab_item);
+                        let shortcut_hint = if idx < 9 {
+                            format!(" · {mod_key}{}", idx + 1)
+                        } else {
+                            String::new()
+                        };
                         let tooltip = format!(
-                            "{} · {mod_key}{}\nDrag to reorder · Right-click for options",
-                            tab_item.tooltip(),
-                            idx + 1
+                            "{}{shortcut_hint}\nDrag to reorder · Right-click for options",
+                            self.tab_tooltip(tab_item)
                         );
-                        let is_dragging = self.dragging_tab == Some(tab_item);
+                        let is_dragging = self.dragging_tab.as_ref() == Some(tab_item);
                         let resp = icon_nav_tab(
                             ui,
-                            self.tab == tab_item,
+                            &self.tab == tab_item,
                             is_dragging,
-                            tab_item.icon(),
-                            tab_item.label(),
-                            badge,
+                            icon_val,
+                            &label_str,
+                            dyn_badge.as_ref().map(|(s, c)| (s.as_str(), *c)),
                             &tooltip,
                         );
                         if resp.clicked() {
-                            self.tab = tab_item;
-                            if tab_item == MainTab::Extensions {
+                            if *tab_item == MainTab::Extensions {
                                 self.extensions_state.refresh(&self.engine);
                             }
+                            self.tab = tab_item.clone();
                         }
                         if resp.drag_started() {
-                            self.dragging_tab = Some(tab_item);
+                            self.dragging_tab = Some(tab_item.clone());
                         }
                         resp.context_menu(|ui| {
+                            if let MainTab::ExtensionTab { extension_id, .. } = tab_item {
+                                if ui.button("Manage in Extensions").clicked() {
+                                    manage_ext_id = Some(extension_id.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Disable Extension").clicked() {
+                                    disable_ext_id = Some(extension_id.clone());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                            }
                             if idx > 0 && ui.button("← Move Left").clicked() {
-                                move_dir = Some((tab_item, -1));
+                                move_dir = Some((tab_item.clone(), -1));
                                 ui.close_menu();
                             }
                             if idx + 1 < order_snapshot.len() && ui.button("→ Move Right").clicked() {
-                                move_dir = Some((tab_item, 1));
+                                move_dir = Some((tab_item.clone(), 1));
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -1064,9 +1292,9 @@ impl eframe::App for VexorApp {
                         });
 
                         // Draw vertical drop indicator when dragging another tab over this one
-                        if let Some(dragged) = self.dragging_tab {
+                        if let Some(dragged) = self.dragging_tab.clone() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                            if dragged != tab_item {
+                            if &dragged != tab_item {
                                 if let Some(pos) = pointer_pos {
                                     if resp.rect.expand2(egui::vec2(4.0, 2.0)).contains(pos) {
                                         let after = pos.x > resp.rect.center().x;
@@ -1079,7 +1307,7 @@ impl eframe::App for VexorApp {
                                             egui::Stroke::new(2.5_f32, accent_col),
                                         );
                                         if pointer_released {
-                                            reorder_op = Some((dragged, tab_item, after));
+                                            reorder_op = Some((dragged, tab_item.clone(), after));
                                         }
                                     }
                                 }
@@ -1091,7 +1319,7 @@ impl eframe::App for VexorApp {
                         self.dragging_tab = None;
                     }
                     if let Some((from, to, after)) = reorder_op {
-                        self.move_main_tab(from, to, after);
+                        self.move_main_tab(&from, &to, after);
                     }
                     if let Some((tab_item, delta)) = move_dir {
                         if let Some(pos) = self.tab_order.iter().position(|t| *t == tab_item) {
@@ -1104,6 +1332,18 @@ impl eframe::App for VexorApp {
                     }
                     if do_reset_order {
                         self.reset_tab_order();
+                    }
+                    if let Some(ext_id) = manage_ext_id {
+                        self.extensions_state.selected_extension = Some(ext_id);
+                        self.extensions_state.subtab = crate::tabs::extensions::ExtensionManagerSubTab::Installed;
+                        self.tab = MainTab::Extensions;
+                    }
+                    if let Some(ext_id) = disable_ext_id {
+                        if let Ok(info) = self.engine.extension_set_enabled(&ext_id, false) {
+                            self.extensions_state.refresh(&self.engine);
+                            self.sync_extension_tabs();
+                            self.notify(format!("Disabled '{}'.", info.manifest.name));
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1217,7 +1457,7 @@ impl eframe::App for VexorApp {
             }
         }
 
-        match self.tab {
+        match self.tab.clone() {
             MainTab::Proxy => crate::tabs::proxy::show(self, ctx),
             MainTab::Repeater => crate::tabs::repeater::show(self, ctx),
             MainTab::Intruder => crate::tabs::intruder::show(self, ctx),
@@ -1228,6 +1468,9 @@ impl eframe::App for VexorApp {
             MainTab::Comparer => crate::tabs::tools::show_comparer(self, ctx),
             MainTab::Findings => crate::tabs::tools::show_findings(self, ctx),
             MainTab::Settings => crate::tabs::tools::show_settings(self, ctx),
+            MainTab::ExtensionTab { extension_id, tab_id } => {
+                crate::tabs::extension_workspace::show(self, ctx, &extension_id, &tab_id)
+            }
         }
 
         // Floating toast notification (bottom-right, smooth slide-in & fade-out)

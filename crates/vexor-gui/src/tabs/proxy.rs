@@ -1023,6 +1023,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut to_extension: Option<FlowId> = None;
         let mut run_ext_op: Option<(FlowId, String, String)> = None;
         let mut configure_ext_op: Option<(FlowId, String, String)> = None;
+        let mut run_ext_menu: Option<(FlowId, String, String)> = None;
         let mut to_comparer_l: Option<FlowId> = None;
         let mut to_comparer_r: Option<FlowId> = None;
         let mut to_decoder: Option<FlowId> = None;
@@ -1270,44 +1271,86 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                             ui.close_menu();
                         }
                         ui.menu_button("Extensions", |ui| {
-                            let exts = app.extensions_state.extensions.clone();
+                            let exts: Vec<_> = app
+                                .extensions_state
+                                .extensions
+                                .iter()
+                                .filter(|e| e.enabled)
+                                .cloned()
+                                .collect();
                             if exts.is_empty() {
-                                ui.label(RichText::new("No extensions loaded").small().color(text_muted(ui)));
+                                ui.label(RichText::new("No extensions enabled").small().color(text_muted(ui)));
                             }
                             for ext in exts {
                                 ui.menu_button(&ext.manifest.name, |ui| {
-                                    let default_op = ext
-                                        .manifest
-                                        .operations
-                                        .first()
-                                        .map(|o| o.id.clone())
-                                        .unwrap_or_default();
-                                    if ui
-                                        .button("Configure in Extensions…")
-                                        .on_hover_text(&ext.manifest.description)
-                                        .clicked()
-                                    {
-                                        configure_ext_op = Some((f.id, ext.manifest.id.clone(), default_op));
-                                        ui.close_menu();
-                                    }
-                                    if !ext.manifest.operations.is_empty() {
-                                        ui.separator();
-                                        for op in &ext.manifest.operations {
-                                            if ui
-                                                .button(format!("Run: {}", op.id))
-                                                .on_hover_text(&op.description)
-                                                .clicked()
-                                            {
-                                                run_ext_op = Some((f.id, ext.manifest.id.clone(), op.id.clone()));
+                                    // Custom Burp-style context menu items registered by the extension
+                                    let mut had_custom = false;
+                                    if ext.capabilities.context_menu {
+                                        for item in &ext.manifest.context_menus {
+                                            let surface_ok = item.surfaces.is_empty()
+                                                || item.surfaces.iter().any(|s| s == "proxy_history");
+                                            if !surface_ok {
+                                                continue;
+                                            }
+                                            had_custom = true;
+                                            let btn = ui.button(&item.label);
+                                            let btn = if item.description.is_empty() {
+                                                btn
+                                            } else {
+                                                btn.on_hover_text(&item.description)
+                                            };
+                                            if btn.clicked() {
+                                                run_ext_menu = Some((f.id, ext.manifest.id.clone(), item.id.clone()));
                                                 ui.close_menu();
                                             }
                                         }
-                                    } else {
-                                        ui.separator();
-                                        if ui.button("Run default scan").clicked() {
-                                            run_ext_op = Some((f.id, ext.manifest.id.clone(), String::new()));
+                                    }
+
+                                    if ext.capabilities.active_scanner {
+                                        if had_custom {
+                                            ui.separator();
+                                        }
+                                        let tab_name = ext
+                                            .manifest
+                                            .suite_tabs()
+                                            .first()
+                                            .map(|t| t.title.clone())
+                                            .unwrap_or_else(|| ext.manifest.name.clone());
+                                        let default_op = ext
+                                            .manifest
+                                            .operations
+                                            .first()
+                                            .map(|o| o.id.clone())
+                                            .unwrap_or_default();
+                                        if ui
+                                            .button(format!("Send to {tab_name} Tab…"))
+                                            .on_hover_text(&ext.manifest.description)
+                                            .clicked()
+                                        {
+                                            configure_ext_op = Some((f.id, ext.manifest.id.clone(), default_op));
                                             ui.close_menu();
                                         }
+                                        if !ext.manifest.operations.is_empty() {
+                                            ui.separator();
+                                            for op in &ext.manifest.operations {
+                                                if ui
+                                                    .button(format!("Run: {}", op.id))
+                                                    .on_hover_text(&op.description)
+                                                    .clicked()
+                                                {
+                                                    run_ext_op = Some((f.id, ext.manifest.id.clone(), op.id.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        } else {
+                                            ui.separator();
+                                            if ui.button("Run default scan").clicked() {
+                                                run_ext_op = Some((f.id, ext.manifest.id.clone(), String::new()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    } else if !had_custom {
+                                        ui.label(RichText::new("No flow actions registered").small().color(text_muted(ui)));
                                     }
                                 });
                             }
@@ -1442,6 +1485,9 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         }
         if let Some((id, ext_id, operation)) = configure_ext_op {
             app.configure_extension_from_flow(id, &ext_id, &operation);
+        }
+        if let Some((id, ext_id, menu_id)) = run_ext_menu {
+            app.trigger_extension_context_menu(id, &ext_id, &menu_id);
         }
         if let Some(id) = to_comparer_l {
             if let Ok(Some(fl)) = app.engine.get_flow(id) {

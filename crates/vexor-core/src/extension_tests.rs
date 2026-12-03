@@ -632,6 +632,7 @@ fn custom_extension_validates_saves_and_deletes() {
             default_config: json!({"mode": "custom"}),
             config_schema: json!({"type": "object", "properties": {}}),
             operations: vec![],
+            ..Default::default()
         },
         source: "globalThis.VexorExtension = { start() { return { state: {}, actions: [] }; }, onResult({ state }) { return { state, actions: [] }; } };".into(),
     };
@@ -947,4 +948,161 @@ async fn cancellation_interrupts_in_flight_request() {
     drop(socket);
     server.abort();
     engine.extensions.shutdown().await;
+}
+
+#[test]
+fn store_catalog_uninstall_reinstall_and_enable_toggle() {
+    let (_temp, _paths, engine) = test_engine();
+    let catalog = engine.extension_store_catalog();
+    assert!(catalog.iter().any(|e| e.id == "secret-hunter"));
+    assert!(catalog.iter().any(|e| e.id == "jwt-workbench"));
+    assert!(catalog.iter().any(|e| e.id == "request-smuggler"));
+
+    // Disable secret-hunter
+    let disabled = engine.extension_set_enabled("secret-hunter", false).unwrap();
+    assert!(!disabled.enabled);
+
+    // Uninstall secret-hunter (disappears from active list, stays in Store catalog)
+    assert!(engine.extension_uninstall("secret-hunter").unwrap());
+    assert!(!engine.extension_list().iter().any(|e| e.manifest.id == "secret-hunter"));
+    let cat_after = engine.extension_store_catalog();
+    let entry = cat_after.iter().find(|e| e.id == "secret-hunter").unwrap();
+    assert!(!entry.installed);
+
+    // Re-install from Store catalog
+    let reinstalled = engine.extension_install_from_catalog("secret-hunter").unwrap();
+    assert!(reinstalled.enabled);
+    assert!(engine.extension_list().iter().any(|e| e.manifest.id == "secret-hunter"));
+}
+
+#[test]
+fn jwt_workbench_extracts_forges_alg_none_and_sends_to_repeater() {
+    let (_temp, _paths, engine) = test_engine();
+    let sample_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJyb2xlIjoidXNlciJ9.c2lnbmF0dXJl";
+    let flow = crate::model::Flow {
+        id: 0,
+        uid: "jwt-flow-1".into(),
+        ts: crate::model::now(),
+        source: crate::model::FlowSource::Proxy,
+        request: crate::model::HttpRequest {
+            scheme: "https".into(),
+            host: "api.example.test".into(),
+            port: 443,
+            method: "GET".into(),
+            path: "/me".into(),
+            http_version: "HTTP/1.1".into(),
+            headers: vec![
+                ("Host".into(), "api.example.test".into()),
+                ("Authorization".into(), format!("Bearer {sample_jwt}")),
+            ],
+            body: Vec::new(),
+        },
+        response: Some(crate::model::HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            http_version: "HTTP/1.1".into(),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: b"{\"ok\":true}".to_vec(),
+        }),
+        ..Default::default()
+    };
+    let flow_id = engine.store().insert_flow(&flow).unwrap();
+    let before_tabs = engine.repeater_tabs().len();
+
+    engine
+        .extension_context_menu("jwt-workbench", "extract-jwt", flow_id)
+        .unwrap();
+    let ui = engine
+        .extension_render_ui("jwt-workbench", "main")
+        .expect("jwt-workbench renders native UI");
+    assert_eq!(ui.title, "JWT Workbench");
+    assert!(ui.error.is_none());
+
+    engine
+        .extension_ui_action("jwt-workbench", "main", "attack-alg-none", json!({}))
+        .unwrap();
+    let storage = engine.extension_storage_get("jwt-workbench");
+    let forged = storage["token"].as_str().unwrap();
+    assert!(forged.ends_with('.'));
+
+    engine
+        .extension_ui_action("jwt-workbench", "main", "send-repeater", json!({}))
+        .unwrap();
+    let rep = engine.repeater_tabs();
+    assert_eq!(rep.len(), before_tabs + 1);
+    assert!(rep.last().unwrap().request_raw.contains(forged));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secret_hunter_tags_flow_and_installs_remote_extension_over_http() {
+    let (_temp, _paths, engine) = test_engine();
+    let flow = crate::model::Flow {
+        id: 0,
+        uid: "secret-flow-1".into(),
+        ts: crate::model::now(),
+        source: crate::model::FlowSource::Proxy,
+        request: crate::model::HttpRequest {
+            scheme: "https".into(),
+            host: "app.example.test".into(),
+            port: 443,
+            method: "GET".into(),
+            path: "/config.js".into(),
+            http_version: "HTTP/1.1".into(),
+            headers: vec![("Host".into(), "app.example.test".into())],
+            body: Vec::new(),
+        },
+        response: Some(crate::model::HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            http_version: "HTTP/1.1".into(),
+            headers: vec![("Content-Type".into(), "application/javascript".into())],
+            body: b"const key = 'AKIAIOSFODNN7EXAMPLE';".to_vec(),
+        }),
+        ..Default::default()
+    };
+    let flow_id = engine.store().insert_flow(&flow).unwrap();
+    engine
+        .extension_context_menu("secret-hunter", "scan-flow", flow_id)
+        .unwrap();
+    let updated = engine.get_flow(flow_id).unwrap().unwrap();
+    assert!(updated.tags.iter().any(|t| t == "secret-hit"));
+    assert_eq!(updated.highlight.as_deref(), Some("red"));
+    let info = engine
+        .extension_list()
+        .into_iter()
+        .find(|e| e.manifest.id == "secret-hunter")
+        .unwrap();
+    assert_eq!(info.badge.as_ref().map(|b| b.text.as_str()), Some("1"));
+
+    // Serve a remote extension over local HTTP and install it via URL
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.contains("/manifest.json") {
+                r#"{"id":"remote-demo","name":"Remote Demo","version":"1.0.0","description":"Fetched from URL","entry":"extension.js","ui":{"tab":{"id":"main","title":"Remote","icon":"globe"}}}"#
+            } else {
+                r#"globalThis.VexorExtension = { renderUi() { return { title: "Remote Tool", blocks: [{ type: "text", text: "Hello from remote!" }] }; } };"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+    let installed = engine
+        .extension_install_from_url(&format!("http://127.0.0.1:{port}/ext/"))
+        .await
+        .unwrap();
+    assert_eq!(installed.manifest.id, "remote-demo");
+    assert!(installed.capabilities.custom_ui);
+    let ui = engine.extension_render_ui("remote-demo", "main").unwrap();
+    assert_eq!(ui.title, "Remote Tool");
+    server.abort();
 }

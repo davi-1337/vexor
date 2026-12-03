@@ -3,8 +3,17 @@
   "name": "AutoRepeater",
   "version": "1.0.0",
   "author": "Vexor",
+  "category": "Replay",
   "description": "Lightweight PortSwigger AutoRepeater-inspired differential replayer: matches X in requests, replaces X -> Y across headers/path/body/raw, and highlights status & length discrepancies.",
   "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "AutoRepeater",
+      "icon": "repeater",
+      "tooltip": "Differential X -> Y request replayer"
+    }
+  },
   "default_config": {
     "target_part": "raw",
     "match_pattern": "",

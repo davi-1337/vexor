@@ -262,9 +262,14 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             )
                             .wrap(),
                         );
+                        let profile_label = if b.isolated {
+                            format!("Profile: {} (isolated copy)", b.data_dir)
+                        } else {
+                            format!("Profile: {}", b.data_dir)
+                        };
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("Profile: {}", b.data_dir))
+                                RichText::new(profile_label)
                                     .small()
                                     .color(TEXT_MUTED),
                             )
@@ -353,7 +358,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
             let mut launch_profile = app.browsers_state.new_profile.clone();
             let selected_label = match launch_profile.as_deref() {
-                Some(p) if profile_in_use(p) => format!("{p} (in use)"),
+                Some(p) if profile_in_use(p) => format!("{p} (in use — isolated copy)"),
                 Some("default") => "default (project persistent)".into(),
                 Some(p) => p.to_string(),
                 None => "Ephemeral (fresh temporary session)".into(),
@@ -1139,6 +1144,8 @@ mod tests {
             proxy_port: 18080,
             cdp_port: 19222,
             data_dir: data_dir.to_string(),
+            runtime_dir: data_dir.to_string(),
+            isolated: false,
             executable: executable.to_string(),
             headless: true,
             width: 1280,

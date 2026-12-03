@@ -3,8 +3,17 @@
   "name": "Request Smuggler",
   "version": "2.0.0",
   "author": "Vexor",
+  "category": "Active Scanner",
   "description": "AI-first active request-smuggling scanner with CL.TE, TE.CL and TE.TE permutations, HTTP/2 Content-Length differentials, connection-state checks, synchronized controls, repeated timing confirmation, same-connection pipeline proof, a live technique matrix and persistent findings.",
   "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "Smuggler",
+      "icon": "intruder",
+      "tooltip": "HTTP Request Smuggling (CL.TE, TE.CL, TE.TE, H2.CL)"
+    }
+  },
   "default_config": {
     "techniques": ["CL.TE", "TE.CL", "TE.TE"],
     "permutations": ["vanilla", "space1", "nameprefix1", "valueprefix1", "vertwrap", "tabwrap", "connection"],

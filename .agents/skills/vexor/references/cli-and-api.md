@@ -627,9 +627,9 @@ Notes:
 | POST | `/api/v1/browsers/{id}/mouse` | Low-level mouse | `{kind,x,y,button?,click_count?,delta_x?,delta_y?}`; kind is `move`, `down`, `up`, or `wheel` |
 | POST | `/api/v1/browsers/{id}/key` | Low-level key | `{kind,key,code,text?,modifiers?}` |
 
-`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `proxy_port`, `cdp_port`, `headless` (always `true`), `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
+`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `runtime_dir`, `isolated`, `proxy_port`, `cdp_port`, `headless` (always `true`), `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
 
-Launch behavior matches MCP: executable auto-detection; every browser is forced headless and rendered only in the Vexor viewport. Every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
+Launch behavior matches MCP: executable auto-detection; every browser is forced headless and rendered only in the Vexor viewport. Every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Two browsers may request the same `data_dir`: the first uses it directly, while the second receives a temporary profile snapshot in `runtime_dir` with `isolated:true`. This is required because Chromium allows only one writer per user-data-dir; changes made by the isolated browser are discarded when it stops. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
 
 The reload/back/forward/press/scroll/mouse/key routes are intentionally not exposed as MCP tools; use them directly only when necessary.
 

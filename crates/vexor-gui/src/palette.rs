@@ -62,12 +62,12 @@ fn build_items(app: &VexorApp) -> Vec<PaletteItem> {
     let mut items = Vec::with_capacity(32);
 
     // Tabs in current visual order
-    for (idx, &tab) in app.tab_order.iter().enumerate() {
+    for (idx, tab) in app.tab_order.iter().enumerate() {
         items.push(PaletteItem {
             category: "Tab",
-            title: format!("Go to {}", tab.label()),
-            shortcut: format!("{mod_key}{}", idx + 1),
-            action: PaletteAction::SwitchTab(tab),
+            title: format!("Go to {}", app.tab_label(tab)),
+            shortcut: if idx < 9 { format!("{mod_key}{}", idx + 1) } else { String::new() },
+            action: PaletteAction::SwitchTab(tab.clone()),
         });
     }
 
@@ -402,8 +402,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 fn execute_action(app: &mut VexorApp, ctx: &Context, action: PaletteAction) {
     match action {
         PaletteAction::SwitchTab(tab) => {
+            let is_extensions = tab == MainTab::Extensions;
             app.tab = tab;
-            if tab == MainTab::Extensions {
+            if is_extensions {
                 app.extensions_state.refresh(&app.engine);
             }
         }

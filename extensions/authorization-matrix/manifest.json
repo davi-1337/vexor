@@ -3,8 +3,17 @@
   "name": "Authorization Matrix (IDOR / BOLA)",
   "version": "1.0.0",
   "author": "Vexor",
+  "category": "Authorization",
   "description": "AI-first active authorization matrix inspired by Autorize and AuthMatrix. Replays a privileged baseline with configured low-privilege, cross-tenant or unauthenticated roles, compares object responses, repeats confirmed bypasses, saves findings and renders a live role x variant matrix.",
   "entry": "extension.js",
+  "ui": {
+    "tab": {
+      "id": "main",
+      "title": "Auth Matrix",
+      "icon": "lock",
+      "tooltip": "Authorization Matrix (IDOR / BOLA multi-role tester)"
+    }
+  },
   "default_config": {
     "roles": [],
     "variants": [],

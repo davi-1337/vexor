@@ -395,7 +395,7 @@ Args (all optional):
 
 Managed browsers are always headless; there is no visible-desktop mode. Any legacy `headless` field is ignored and `BrowserInfo.headless` is always `true`. The human sees and interacts with the page only through the Vexor Browsers viewport.
 
-Returns: `{ "browser": BrowserInfo }` with the allocated `id` (`b1`, `b2`, ...), `proxy_port`, `cdp_port`, `data_dir`, executable, tabs.
+Returns: `{ "browser": BrowserInfo }` with the allocated `id` (`b1`, `b2`, ...), `proxy_port`, `cdp_port`, `data_dir`, `runtime_dir`, `isolated`, executable, tabs.
 
 Preconditions: a compatible executable exists (explicit or detected); the dedicated proxy port can be reserved; Vexor's proxy can be configured for the new port. Browser launch involves starting mitmproxy-side routing, so proxy/config errors can fail the call.
 
@@ -404,6 +404,7 @@ Side effects: allocates a new browser ID and dedicated proxy port, creates the p
 Gotchas:
 
 - There is **no reuse mode** in `launch`: every successful call creates a new browser ID. Reuse by ID after `vexor_browser_list`; do not launch duplicates.
+- A `data_dir` already active in another browser is accepted. The new browser gets a temporary snapshot of that profile (`runtime_dir`, `isolated:true`) because Chromium cannot share one user-data-dir across processes. Changes in the isolated copy are discarded when it stops.
 - `data_dir` rules:
   - omitted → `<project>/browsers/<new-id>` (e.g. `b3`);
   - a single relative name (`user-a`) → `<project>/browsers/user-a`;

@@ -24,7 +24,7 @@ use crate::tabs::{
 use crate::theme::{accent, is_dark, text_muted, ThemePreset, ThemeSettings, ACCENT_CYAN, AMBER, GREEN, PURPLE, RED};
 use crate::widgets::InspectorAction;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MainTab {
     Proxy,
     Repeater,
@@ -35,6 +35,110 @@ pub enum MainTab {
     Comparer,
     Findings,
     Settings,
+}
+
+impl MainTab {
+    pub fn default_order() -> Vec<Self> {
+        vec![
+            Self::Proxy,
+            Self::Repeater,
+            Self::Intruder,
+            Self::Extensions,
+            Self::Browsers,
+            Self::Findings,
+            Self::Decoder,
+            Self::Comparer,
+            Self::Settings,
+        ]
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::Repeater => "repeater",
+            Self::Intruder => "intruder",
+            Self::Extensions => "extensions",
+            Self::Browsers => "browsers",
+            Self::Findings => "findings",
+            Self::Decoder => "decoder",
+            Self::Comparer => "comparer",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "proxy" => Some(Self::Proxy),
+            "repeater" => Some(Self::Repeater),
+            "intruder" => Some(Self::Intruder),
+            "extensions" => Some(Self::Extensions),
+            "browsers" => Some(Self::Browsers),
+            "findings" => Some(Self::Findings),
+            "decoder" => Some(Self::Decoder),
+            "comparer" => Some(Self::Comparer),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy",
+            Self::Repeater => "Repeater",
+            Self::Intruder => "Intruder",
+            Self::Extensions => "Extensions",
+            Self::Browsers => "Browsers",
+            Self::Findings => "Findings",
+            Self::Decoder => "Decoder",
+            Self::Comparer => "Comparer",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Proxy => Icon::Proxy,
+            Self::Repeater => Icon::Repeater,
+            Self::Intruder => Icon::Intruder,
+            Self::Extensions => Icon::Sparkles,
+            Self::Browsers => Icon::Browsers,
+            Self::Findings => Icon::Findings,
+            Self::Decoder => Icon::Decoder,
+            Self::Comparer => Icon::Comparer,
+            Self::Settings => Icon::Settings,
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Proxy => "HTTP history, Intercept, Site Map, Patterns",
+            Self::Repeater => "Persistent raw HTTP requests",
+            Self::Intruder => "Parameterized batch testing",
+            Self::Extensions => "Sandboxed JavaScript & active scanners",
+            Self::Browsers => "Shared human + AI browsers",
+            Self::Findings => "AI-authored security reports",
+            Self::Decoder => "Decode and transform payloads",
+            Self::Comparer => "Compare payloads and responses",
+            Self::Settings => "Scope, proxy, browser defaults, logs",
+        }
+    }
+
+    pub fn resolve_order(saved: &[String]) -> Vec<Self> {
+        let mut order = Vec::with_capacity(9);
+        for id in saved {
+            if let Some(t) = Self::from_id(id) {
+                if !order.contains(&t) {
+                    order.push(t);
+                }
+            }
+        }
+        for t in Self::default_order() {
+            if !order.contains(&t) {
+                order.push(t);
+            }
+        }
+        order
+    }
 }
 
 pub struct LiveTexture {
@@ -62,6 +166,12 @@ pub struct VexorApp {
     pub browsers_state: BrowsersTabState,
     pub tools: ToolsState,
     pub theme_settings: ThemeSettings,
+    pub loaded_fonts: crate::fonts::LoadedFonts,
+    pub tab_order: Vec<MainTab>,
+    dragging_tab: Option<MainTab>,
+    pub palette: crate::palette::PaletteState,
+    toast_since: Option<Instant>,
+    last_toast_text: Option<String>,
     pub projects: Vec<vexor_core::config::ProjectInfo>,
     pub new_project: String,
     project_switching: bool,
@@ -135,6 +245,7 @@ impl VexorApp {
         let browsers_state = BrowsersTabState::new(&engine);
         let tools = ToolsState::new(&engine);
         let theme_settings = ThemeSettings::load(&engine.paths().home);
+        let tab_order = MainTab::resolve_order(&theme_settings.tab_order);
         let projects = engine.list_projects();
 
         Self {
@@ -150,6 +261,12 @@ impl VexorApp {
             browsers_state,
             tools,
             theme_settings,
+            loaded_fonts: crate::fonts::LoadedFonts::default(),
+            tab_order,
+            dragging_tab: None,
+            palette: crate::palette::PaletteState::default(),
+            toast_since: None,
+            last_toast_text: None,
             projects,
             new_project: String::new(),
             project_switching: false,
@@ -260,6 +377,71 @@ impl VexorApp {
         }
     }
 
+    pub fn notify(&mut self, msg: impl Into<String>) {
+        self.toast = Some(msg.into());
+        self.toast_since = Some(Instant::now());
+        self.last_toast_text = self.toast.clone();
+    }
+
+    pub fn apply_theme_public(&mut self, ctx: &Context) {
+        self.apply_theme(ctx);
+    }
+
+    pub fn open_theme_editor(&mut self) {
+        self.theme_editor_open = true;
+    }
+
+    pub fn open_shortcuts(&mut self) {
+        self.shortcuts_open = true;
+    }
+
+    pub fn switch_project_public(&mut self, name: String) {
+        self.switch_project(name);
+    }
+
+    pub fn adjust_ui_scale(&mut self, ctx: &Context, delta: f32) {
+        let next = ((self.theme_settings.ui_scale + delta) * 20.0).round() / 20.0;
+        self.theme_settings.ui_scale = next.clamp(0.85, 1.35);
+        self.apply_theme(ctx);
+        self.notify(format!("UI scale: {}%", (self.theme_settings.ui_scale * 100.0).round() as i32));
+    }
+
+    pub fn reset_ui_scale(&mut self, ctx: &Context) {
+        self.theme_settings.ui_scale = 1.0;
+        self.apply_theme(ctx);
+        self.notify("UI scale reset to 100%");
+    }
+
+    fn save_tab_order(&mut self) {
+        self.theme_settings.tab_order = self.tab_order.iter().map(|t| t.id().to_string()).collect();
+        let _ = self.theme_settings.save(&self.engine.paths().home);
+    }
+
+    pub fn reset_tab_order(&mut self) {
+        self.tab_order = MainTab::default_order();
+        self.save_tab_order();
+        self.notify("Tab order reset to default.");
+    }
+
+    fn move_main_tab(&mut self, from: MainTab, target: MainTab, after: bool) {
+        if from == target {
+            return;
+        }
+        if let (Some(fi), Some(ti)) = (
+            self.tab_order.iter().position(|t| *t == from),
+            self.tab_order.iter().position(|t| *t == target),
+        ) {
+            let item = self.tab_order.remove(fi);
+            let mut insert_at = if fi < ti { ti - 1 } else { ti };
+            if after {
+                insert_at += 1;
+            }
+            let insert_at = insert_at.min(self.tab_order.len());
+            self.tab_order.insert(insert_at, item);
+            self.save_tab_order();
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &Context) {
         let wants_text = ctx.wants_keyboard_input();
         let input = ctx.input(|i| {
@@ -271,9 +453,20 @@ impl VexorApp {
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::F1),
                 i.key_pressed(egui::Key::Questionmark),
+                i.key_pressed(egui::Key::K),
             )
         });
-        let (primary, shift, escape, arrow_down, arrow_up, f1, question) = input;
+        let (primary, shift, escape, arrow_down, arrow_up, f1, question, key_k) = input;
+
+        // Command Palette toggle (Cmd/Ctrl + K) always works
+        if primary && key_k {
+            self.palette.toggle();
+            return;
+        }
+        // When Command Palette is open, let it own keyboard navigation
+        if self.palette.open {
+            return;
+        }
 
         if f1 || (!wants_text && question) {
             self.shortcuts_open = !self.shortcuts_open;
@@ -290,36 +483,56 @@ impl VexorApp {
         }
 
         if primary {
-            let shortcut = ctx.input(|i| {
+            let num_idx = ctx.input(|i| {
                 if i.key_pressed(egui::Key::Num1) {
-                    Some(MainTab::Proxy)
+                    Some(0)
                 } else if i.key_pressed(egui::Key::Num2) {
-                    Some(MainTab::Repeater)
+                    Some(1)
                 } else if i.key_pressed(egui::Key::Num3) {
-                    Some(MainTab::Intruder)
+                    Some(2)
                 } else if i.key_pressed(egui::Key::Num4) {
-                    Some(MainTab::Browsers)
+                    Some(3)
                 } else if i.key_pressed(egui::Key::Num5) {
-                    Some(MainTab::Findings)
+                    Some(4)
                 } else if i.key_pressed(egui::Key::Num6) {
-                    Some(MainTab::Decoder)
+                    Some(5)
                 } else if i.key_pressed(egui::Key::Num7) {
-                    Some(MainTab::Comparer)
+                    Some(6)
                 } else if i.key_pressed(egui::Key::Num8) {
-                    Some(MainTab::Settings)
+                    Some(7)
                 } else if i.key_pressed(egui::Key::Num9) {
-                    Some(MainTab::Extensions)
+                    Some(8)
                 } else {
                     None
                 }
             });
-            if let Some(tab) = shortcut {
-                self.tab = tab;
+            if let Some(idx) = num_idx {
+                if let Some(&tab) = self.tab_order.get(idx) {
+                    self.tab = tab;
+                    if tab == MainTab::Extensions {
+                        self.extensions_state.refresh(&self.engine);
+                    }
+                }
+            }
+
+            let (zoom_in, zoom_out, zoom_reset) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                    i.key_pressed(egui::Key::Minus),
+                    i.key_pressed(egui::Key::Num0),
+                )
+            });
+            if zoom_in {
+                self.adjust_ui_scale(ctx, 0.05);
+            } else if zoom_out {
+                self.adjust_ui_scale(ctx, -0.05);
+            } else if zoom_reset {
+                self.reset_ui_scale(ctx);
             }
 
             let (focus_filter, send_repeater, send_intruder, toggle_intercept, open_patterns, copy_url, refresh, new_repeater, focus_address) = ctx.input(|i| {
                 (
-                    i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::F),
                     i.key_pressed(egui::Key::R) && !shift,
                     i.key_pressed(egui::Key::I) && !shift,
                     i.key_pressed(egui::Key::I) && shift,
@@ -587,7 +800,27 @@ impl eframe::App for VexorApp {
                                 let eng = self.engine.clone();
                                 self.rt.spawn(async move { eng.stop_proxy().await });
                             }
-                            crate::theme::pill(ui, &format!("● {}", self.proxy_status.listen), GREEN);
+                            let listen_addr = self.proxy_status.listen.clone();
+                            let pill_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("● {listen_addr}"))
+                                            .color(GREEN)
+                                            .size(11.5)
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), 26))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgba_unmultiplied(GREEN.r(), GREEN.g(), GREEN.b(), 110),
+                                    ))
+                                    .rounding(egui::Rounding::same(5.0)),
+                                )
+                                .on_hover_text("Click to copy proxy address");
+                            if pill_resp.clicked() {
+                                ctx.copy_text(listen_addr.clone());
+                                self.notify(format!("Copied proxy address: {listen_addr}"));
+                            }
                         } else {
                             if ui.button(RichText::new("Start Proxy").color(GREEN).strong()).clicked() {
                                 let eng = self.engine.clone();
@@ -639,6 +872,22 @@ impl eframe::App for VexorApp {
                                 self.theme_editor_open = true;
                             }
                         }
+
+                        ui.separator();
+
+                        // Command Palette trigger pill (Raycast / Linear style)
+                        let mod_key = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+                        let cmd_btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("Commands…  {mod_key}"))
+                                    .size(11.5)
+                                    .color(text_muted(ui)),
+                            )
+                            .rounding(egui::Rounding::same(6.0)),
+                        );
+                        if cmd_btn.on_hover_text("Open Command Palette (Cmd/Ctrl+K)").clicked() {
+                            self.palette.toggle();
+                        }
                     });
                 });
 
@@ -656,33 +905,106 @@ impl eframe::App for VexorApp {
                     let extension_running = self.extensions_state.jobs.iter().filter(|job| job.finished_at.is_none()).count();
                     let x_badge = (extension_running > 0).then(|| extension_running.to_string());
 
-                    if icon_nav_tab(ui, self.tab == MainTab::Proxy, Icon::Proxy, "Proxy", p_badge.as_deref().map(|s| (s, AMBER)), "HTTP history, Intercept, Site Map · Ctrl/Cmd+1") {
-                        self.tab = MainTab::Proxy;
+                    let order_snapshot = self.tab_order.clone();
+                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                    let pointer_released = ui.input(|i| i.pointer.any_released());
+                    let accent_col = accent(ui);
+
+                    let mut reorder_op: Option<(MainTab, MainTab, bool)> = None;
+                    let mut move_dir: Option<(MainTab, i32)> = None;
+                    let mut do_reset_order = false;
+                    let mod_key = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+
+                    for (idx, &tab_item) in order_snapshot.iter().enumerate() {
+                        let badge: Option<(&str, egui::Color32)> = match tab_item {
+                            MainTab::Proxy => p_badge.as_deref().map(|s| (s, AMBER)),
+                            MainTab::Repeater => r_badge.as_deref().map(|s| (s, PURPLE)),
+                            MainTab::Extensions => x_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
+                            MainTab::Browsers => b_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
+                            MainTab::Findings => f_badge.as_deref().map(|s| (s, RED)),
+                            _ => None,
+                        };
+                        let tooltip = format!(
+                            "{} · {mod_key}{}\nDrag to reorder · Right-click for options",
+                            tab_item.tooltip(),
+                            idx + 1
+                        );
+                        let is_dragging = self.dragging_tab == Some(tab_item);
+                        let resp = icon_nav_tab(
+                            ui,
+                            self.tab == tab_item,
+                            is_dragging,
+                            tab_item.icon(),
+                            tab_item.label(),
+                            badge,
+                            &tooltip,
+                        );
+                        if resp.clicked() {
+                            self.tab = tab_item;
+                            if tab_item == MainTab::Extensions {
+                                self.extensions_state.refresh(&self.engine);
+                            }
+                        }
+                        if resp.drag_started() {
+                            self.dragging_tab = Some(tab_item);
+                        }
+                        resp.context_menu(|ui| {
+                            if idx > 0 && ui.button("← Move Left").clicked() {
+                                move_dir = Some((tab_item, -1));
+                                ui.close_menu();
+                            }
+                            if idx + 1 < order_snapshot.len() && ui.button("→ Move Right").clicked() {
+                                move_dir = Some((tab_item, 1));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Reset Default Tab Order").clicked() {
+                                do_reset_order = true;
+                                ui.close_menu();
+                            }
+                        });
+
+                        // Draw vertical drop indicator when dragging another tab over this one
+                        if let Some(dragged) = self.dragging_tab {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if dragged != tab_item {
+                                if let Some(pos) = pointer_pos {
+                                    if resp.rect.expand2(egui::vec2(4.0, 2.0)).contains(pos) {
+                                        let after = pos.x > resp.rect.center().x;
+                                        let line_x = if after { resp.rect.max.x + 2.0 } else { resp.rect.min.x - 2.0 };
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(line_x, resp.rect.min.y + 3.0),
+                                                egui::pos2(line_x, resp.rect.max.y - 3.0),
+                                            ],
+                                            egui::Stroke::new(2.5_f32, accent_col),
+                                        );
+                                        if pointer_released {
+                                            reorder_op = Some((dragged, tab_item, after));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if icon_nav_tab(ui, self.tab == MainTab::Repeater, Icon::Repeater, "Repeater", r_badge.as_deref().map(|s| (s, PURPLE)), "Persistent raw HTTP requests · Ctrl/Cmd+2") {
-                        self.tab = MainTab::Repeater;
+
+                    if pointer_released {
+                        self.dragging_tab = None;
                     }
-                    if icon_nav_tab(ui, self.tab == MainTab::Intruder, Icon::Intruder, "Intruder", None, "Parameterized batch testing · Ctrl/Cmd+3") {
-                        self.tab = MainTab::Intruder;
+                    if let Some((from, to, after)) = reorder_op {
+                        self.move_main_tab(from, to, after);
                     }
-                    if icon_nav_tab(ui, self.tab == MainTab::Extensions, Icon::Sparkles, "Extensions", x_badge.as_deref().map(|s| (s, ACCENT_CYAN)), "Sandboxed JavaScript and active scanners · Ctrl/Cmd+9") {
-                        self.tab = MainTab::Extensions;
-                        self.extensions_state.refresh(&self.engine);
+                    if let Some((tab_item, delta)) = move_dir {
+                        if let Some(pos) = self.tab_order.iter().position(|t| *t == tab_item) {
+                            let target_idx = (pos as i32 + delta).clamp(0, (self.tab_order.len() - 1) as i32) as usize;
+                            if target_idx != pos {
+                                self.tab_order.swap(pos, target_idx);
+                                self.save_tab_order();
+                            }
+                        }
                     }
-                    if icon_nav_tab(ui, self.tab == MainTab::Browsers, Icon::Browsers, "Browsers", b_badge.as_deref().map(|s| (s, ACCENT_CYAN)), "Shared human + AI browsers · Ctrl/Cmd+4") {
-                        self.tab = MainTab::Browsers;
-                    }
-                    if icon_nav_tab(ui, self.tab == MainTab::Findings, Icon::Findings, "Findings", f_badge.as_deref().map(|s| (s, RED)), "AI-authored security reports · Ctrl/Cmd+5") {
-                        self.tab = MainTab::Findings;
-                    }
-                    if icon_nav_tab(ui, self.tab == MainTab::Decoder, Icon::Decoder, "Decoder", None, "Decode and transform payloads · Ctrl/Cmd+6") {
-                        self.tab = MainTab::Decoder;
-                    }
-                    if icon_nav_tab(ui, self.tab == MainTab::Comparer, Icon::Comparer, "Comparer", None, "Compare payloads and responses · Ctrl/Cmd+7") {
-                        self.tab = MainTab::Comparer;
-                    }
-                    if icon_nav_tab(ui, self.tab == MainTab::Settings, Icon::Settings, "Settings", None, "Scope, proxy, browser defaults, logs · Ctrl/Cmd+8") {
-                        self.tab = MainTab::Settings;
+                    if do_reset_order {
+                        self.reset_tab_order();
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -745,30 +1067,48 @@ impl eframe::App for VexorApp {
                         }
                         ui.separator();
                         ui.label(
-                            RichText::new(format!("{modifier}+K filter · {modifier}+R repeater · ↑↓ flows"))
+                            RichText::new(format!("{modifier}+K commands · {modifier}+F filter · {modifier}+R repeater"))
                                 .small()
                                 .color(text_muted(ui)),
                         );
                         ui.separator();
                         if ui.small_button("Copy CA").on_hover_text(&ca_path).clicked() {
-                            ui.output_mut(|output| output.copied_text = ca_path.clone());
+                            ctx.copy_text(ca_path.clone());
+                            self.notify("CA certificate path copied.");
                         }
-                        ui.label(RichText::new(self.theme_settings.preset.label()).small().color(text_muted(ui)));
+                        let scale_pct = (self.theme_settings.ui_scale * 100.0).round() as i32;
+                        if scale_pct != 100 {
+                            if ui
+                                .small_button(format!("{scale_pct}%"))
+                                .on_hover_text("Click to reset UI zoom to 100% (Cmd/Ctrl+0)")
+                                .clicked()
+                            {
+                                self.reset_ui_scale(ctx);
+                            }
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                self.loaded_fonts.ui_name, self.loaded_fonts.mono_name
+                            ))
+                            .small()
+                            .color(text_muted(ui)),
+                        );
                     });
                 });
             });
 
-        if let Some(msg) = self.toast.clone() {
-            egui::TopBottomPanel::bottom("vexor_toast")
-                .frame(egui::Frame::none().fill(panel_fill).inner_margin(egui::Margin::symmetric(14.0, 5.0)))
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&msg).color(AMBER));
-                        if ui.small_button("Dismiss").clicked() {
-                            self.toast = None;
-                        }
-                    });
-                });
+        // Auto-dismiss floating toast after 4.5s
+        if self.toast != self.last_toast_text {
+            self.last_toast_text = self.toast.clone();
+            self.toast_since = self.toast.as_ref().map(|_| Instant::now());
+        }
+        if let Some(since) = self.toast_since {
+            if since.elapsed() >= Duration::from_millis(4500) {
+                self.toast = None;
+                self.toast_since = None;
+                self.last_toast_text = None;
+            }
         }
 
         match self.tab {
@@ -783,6 +1123,40 @@ impl eframe::App for VexorApp {
             MainTab::Settings => crate::tabs::tools::show_settings(self, ctx),
         }
 
+        // Floating toast notification (bottom-right, non-disruptive)
+        if let Some(msg) = self.toast.clone() {
+            let screen = ctx.screen_rect();
+            let toast_pos = egui::pos2(screen.max.x - 16.0, screen.max.y - 38.0);
+            egui::Area::new(egui::Id::new("vexor_floating_toast"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0))
+                .show(ctx, |ui| {
+                    let _ = toast_pos;
+                    let is_err = msg.to_ascii_lowercase().contains("error") || msg.to_ascii_lowercase().contains("failed");
+                    let bar_col = if is_err { RED } else { accent(ui) };
+                    egui::Frame::none()
+                        .fill(panel_fill)
+                        .stroke(egui::Stroke::new(1.0_f32, border))
+                        .rounding(egui::Rounding::same(8.0))
+                        .shadow(ctx.style().visuals.popup_shadow)
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 16.0), egui::Sense::hover());
+                                ui.painter().rect_filled(bar_rect, egui::Rounding::same(1.5), bar_col);
+                                ui.label(RichText::new(&msg).size(12.5));
+                                if ui.small_button("×").clicked() {
+                                    self.toast = None;
+                                    self.toast_since = None;
+                                    self.last_toast_text = None;
+                                }
+                            });
+                        });
+                });
+        }
+
+        crate::palette::show(self, ctx);
+
         let mut shortcuts_open = self.shortcuts_open;
         egui::Window::new("Keyboard shortcuts")
             .id(egui::Id::new("vexor_shortcuts"))
@@ -795,17 +1169,23 @@ impl eframe::App for VexorApp {
                     ui,
                     "Global",
                     &[
-                        ("Ctrl/Cmd + 1…8", "Switch workspace tabs"),
-                        ("Ctrl/Cmd + K or F", "Focus VQL / history filter"),
+                        ("Ctrl/Cmd + K", "Open Command Palette (tabs, actions, themes, projects)"),
+                        ("Ctrl/Cmd + 1…9", "Switch workspace tabs (follows your custom tab order)"),
+                        ("Ctrl/Cmd + F", "Focus VQL / HTTP history filter"),
+                        ("Ctrl/Cmd + Shift + I", "Toggle Intercept ON / OFF"),
                         ("Ctrl/Cmd + Shift + R", "Refresh history and findings"),
+                        ("Ctrl/Cmd + / - / 0", "Zoom UI in / out / reset to 100%"),
+                        ("Drag tabs", "Drag main tabs or Repeater tabs to reorder them"),
                         ("F1 or ?", "Show or hide this shortcut panel"),
-                        ("Esc", "Close help, toast, or selected flow detail"),
+                        ("Esc", "Close palette, help, toast, or selected flow detail"),
                     ],
                 );
                 shortcut_section(
                     ui,
                     "Proxy / HTTP History",
                     &[
+                        ("Double-click row", "Open flow directly in Repeater"),
+                        ("Right-click row", "Context menu (Repeater, Intruder, Copy as cURL/Python/JS, Scope)"),
                         ("Ctrl/Cmd + R", "Send selected flow to Repeater"),
                         ("Ctrl/Cmd + I", "Send selected flow to Intruder"),
                         ("Ctrl/Cmd + Shift + C", "Copy selected flow URL"),
@@ -817,9 +1197,10 @@ impl eframe::App for VexorApp {
                     ui,
                     "Repeater",
                     &[
-                        ("Ctrl/Cmd + Space", "Send current request"),
-                        ("Ctrl/Cmd + Enter", "Send current request"),
+                        ("Ctrl/Cmd + Space / Enter", "Send current request"),
                         ("Ctrl/Cmd + T", "Create a new Repeater tab"),
+                        ("Right-click request", "Transform (GET↔POST, Form↔JSON, Beautify) & Copy as code"),
+                        ("Middle-click tab", "Close open Repeater tab (stays saved in collection)"),
                     ],
                 );
                 shortcut_section(
@@ -837,15 +1218,26 @@ impl eframe::App for VexorApp {
             .resizable(false)
             .open(&mut theme_open)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Colors are saved globally and applied immediately.").color(text_muted(ui)));
+                ui.label(RichText::new("Colors & scale are saved globally and applied immediately.").color(text_muted(ui)));
                 ui.add_space(8.0);
                 theme_changed |= crate::theme::color_picker(ui, "Accent", &mut self.theme_settings.custom.accent);
                 theme_changed |= crate::theme::color_picker(ui, "Background", &mut self.theme_settings.custom.background);
                 theme_changed |= crate::theme::color_picker(ui, "Panels", &mut self.theme_settings.custom.panel);
                 theme_changed |= crate::theme::color_picker(ui, "Text", &mut self.theme_settings.custom.text);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("UI Scale:");
+                    if ui
+                        .add(egui::Slider::new(&mut self.theme_settings.ui_scale, 0.85..=1.35).step_by(0.05).fixed_decimals(2))
+                        .changed()
+                    {
+                        theme_changed = true;
+                    }
+                });
                 ui.add_space(8.0);
                 if ui.button("Reset custom palette").clicked() {
                     self.theme_settings.custom = Default::default();
+                    self.theme_settings.ui_scale = 1.0;
                     theme_changed = true;
                 }
             });

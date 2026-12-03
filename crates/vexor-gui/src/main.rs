@@ -1,7 +1,9 @@
 //! Vexor Desktop App entry point (macOS, Linux, Windows).
 
 mod app;
+mod fonts;
 mod icons;
+mod palette;
 mod request_actions;
 mod syntax;
 mod tabs;
@@ -59,7 +61,9 @@ fn main() -> Result<()> {
         "Vexor",
         native_options,
         Box::new(move |cc| {
-            let app = app::VexorApp::new(engine, rt, startup_err, cc.egui_ctx.clone());
+            let loaded_fonts = fonts::install_fonts(&cc.egui_ctx);
+            let mut app = app::VexorApp::new(engine, rt, startup_err, cc.egui_ctx.clone());
+            app.loaded_fonts = loaded_fonts;
             theme::apply_theme(&cc.egui_ctx, &app.theme_settings);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(app))

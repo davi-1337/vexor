@@ -46,6 +46,7 @@ pub struct RepeaterTabState {
     resp_view: BodyView,
     sni_buf: String,
     tab_filter: String,
+    dragging_tab_id: Option<String>,
 }
 
 impl RepeaterTabState {
@@ -61,6 +62,7 @@ impl RepeaterTabState {
             resp_view: BodyView::Pretty,
             sni_buf: String::new(),
             tab_filter: String::new(),
+            dragging_tab_id: None,
         }
     }
 
@@ -313,6 +315,176 @@ fn show_repeater_sidebar(app: &mut VexorApp, ui: &mut egui::Ui) {
     }
 }
 
+fn show_repeater_tab_strip(app: &mut VexorApp, ui: &mut egui::Ui) {
+    let open_tabs: Vec<(String, String, String)> = app
+        .repeater_state
+        .tabs
+        .iter()
+        .filter(|t| t.open)
+        .map(|t| {
+            let method = t
+                .request_raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next())
+                .unwrap_or("REQ")
+                .to_ascii_uppercase();
+            (t.id.clone(), t.name.clone(), method)
+        })
+        .collect();
+
+    let selected = app.repeater_state.selected_tab.clone();
+    let accent = crate::theme::accent(ui);
+    let dark = crate::theme::is_dark(ui);
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let pointer_released = ui.input(|i| i.pointer.any_released());
+
+    let mut select_id: Option<String> = None;
+    let mut close_id: Option<String> = None;
+    let mut reorder_op: Option<(String, String, bool)> = None;
+    let mut create_new = false;
+
+    ScrollArea::horizontal()
+        .id_salt("repeater_open_tab_strip")
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (id, name, method) in &open_tabs {
+                    let is_selected = selected.as_deref() == Some(id.as_str());
+                    let is_dragging = app.repeater_state.dragging_tab_id.as_deref() == Some(id.as_str());
+                    let m_color = crate::theme::method_color_for(method, dark);
+
+                    let m_galley = ui.painter().layout_no_wrap(
+                        method.clone(),
+                        egui::FontId::monospace(10.5),
+                        m_color,
+                    );
+                    let display_name = if name.chars().count() > 22 {
+                        let s: String = name.chars().take(21).collect();
+                        format!("{s}…")
+                    } else {
+                        name.clone()
+                    };
+                    let n_color = if is_selected { accent } else { ui.visuals().text_color() };
+                    let n_galley = ui.painter().layout_no_wrap(
+                        display_name,
+                        egui::FontId::proportional(12.0),
+                        n_color,
+                    );
+
+                    let pad_x = 8.0;
+                    let close_w = 16.0;
+                    let width = pad_x + m_galley.size().x + 6.0 + n_galley.size().x + 6.0 + close_w + 4.0;
+                    let height = 26.0;
+
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.max.x - 11.0, rect.center().y),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    let close_hovered = pointer_pos.map(|p| close_rect.contains(p)).unwrap_or(false);
+
+                    let bg = if is_dragging {
+                        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+                    } else if is_selected {
+                        egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24)
+                    } else if resp.hovered() {
+                        ui.visuals().widgets.hovered.bg_fill
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    };
+                    let stroke_col = if is_selected || is_dragging {
+                        accent
+                    } else {
+                        ui.visuals().widgets.noninteractive.bg_stroke.color
+                    };
+
+                    let p = ui.painter();
+                    p.rect_filled(rect, egui::Rounding::same(6.0), bg);
+                    p.rect_stroke(rect, egui::Rounding::same(6.0), egui::Stroke::new(1.0_f32, stroke_col));
+
+                    let cy = rect.center().y;
+                    let mut x = rect.min.x + pad_x;
+                    p.galley(egui::pos2(x, cy - m_galley.size().y * 0.5), m_galley, m_color);
+                    x += ui.painter().layout_no_wrap(method.clone(), egui::FontId::monospace(10.5), m_color).size().x + 6.0;
+                    p.galley(egui::pos2(x, cy - n_galley.size().y * 0.5), n_galley, n_color);
+
+                    if close_hovered {
+                        p.rect_filled(close_rect, egui::Rounding::same(3.0), ui.visuals().widgets.hovered.bg_fill);
+                    }
+                    p.text(
+                        close_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(12.0),
+                        if close_hovered { RED } else { TEXT_MUTED },
+                    );
+
+                    if resp.drag_started() {
+                        app.repeater_state.dragging_tab_id = Some(id.clone());
+                    }
+                    if resp.clicked() {
+                        if close_hovered {
+                            close_id = Some(id.clone());
+                        } else {
+                            select_id = Some(id.clone());
+                        }
+                    }
+                    if resp.middle_clicked() {
+                        close_id = Some(id.clone());
+                    }
+
+                    // Drop indicator when dragging another tab over this one
+                    if let Some(drag_id) = app.repeater_state.dragging_tab_id.clone() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if drag_id != *id {
+                            if let Some(pos) = pointer_pos {
+                                if rect.expand2(egui::vec2(3.0, 2.0)).contains(pos) {
+                                    let after = pos.x > rect.center().x;
+                                    let line_x = if after { rect.max.x + 2.0 } else { rect.min.x - 2.0 };
+                                    p.line_segment(
+                                        [egui::pos2(line_x, rect.min.y + 2.0), egui::pos2(line_x, rect.max.y - 2.0)],
+                                        egui::Stroke::new(2.5_f32, accent),
+                                    );
+                                    if pointer_released {
+                                        reorder_op = Some((drag_id, id.clone(), after));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    resp.on_hover_text(format!("{name}\nDrag to reorder · Middle-click to close"));
+                }
+
+                if ui.small_button("+").on_hover_text("New Repeater tab · Ctrl/Cmd+T").clicked() {
+                    create_new = true;
+                }
+            });
+        });
+
+    if pointer_released {
+        app.repeater_state.dragging_tab_id = None;
+    }
+    if let Some((from_id, to_id, after)) = reorder_op {
+        app.engine.repeater_reorder_tab(&from_id, &to_id, after);
+        app.repeater_state.sync_from_engine(&app.engine);
+    }
+    if let Some(id) = select_id {
+        select_repeater_tab(app, id);
+    }
+    if let Some(id) = close_id {
+        hide_repeater_tab(app, id);
+    }
+    if create_new {
+        let collection = app.repeater_state.active_collection();
+        let tab = app.engine.repeater_new_tab_in_collection(None, collection);
+        app.repeater_state.sync_from_engine(&app.engine);
+        app.repeater_state.select(&tab.id);
+    }
+}
+
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     egui::SidePanel::left("repeater_sidebar")
         .resizable(true)
@@ -326,6 +498,9 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         .show(ctx, |ui| show_repeater_sidebar(app, ui));
 
     egui::CentralPanel::default().show(ctx, |ui| {
+        show_repeater_tab_strip(app, ui);
+        ui.separator();
+
         let Some(sel_id) = app.repeater_state.selected_tab.clone() else {
             ui.centered_and_justified(|ui| {
                 ui.label(

@@ -903,6 +903,33 @@ impl VexorEngine {
         self.save_repeater();
     }
 
+    /// Reorders a Repeater tab relative to `target_id` (before or after) and persists the order.
+    pub fn repeater_reorder_tab(&self, from_id: &str, target_id: &str, after: bool) {
+        if from_id == target_id {
+            return;
+        }
+        let changed = {
+            let mut st = self.repeater.lock();
+            let from_idx = st.tabs.iter().position(|t| t.id == from_id);
+            let target_idx = st.tabs.iter().position(|t| t.id == target_id);
+            if let (Some(fi), Some(ti)) = (from_idx, target_idx) {
+                let item = st.tabs.remove(fi);
+                let mut insert_at = if fi < ti { ti - 1 } else { ti };
+                if after {
+                    insert_at += 1;
+                }
+                let insert_at = insert_at.min(st.tabs.len());
+                st.tabs.insert(insert_at, item);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.save_repeater();
+        }
+    }
+
     pub async fn repeater_send(
         &self,
         tab_id: Option<&str>,
@@ -1154,6 +1181,12 @@ impl VexorEngine {
             .await?;
         self.log("info", "browser", format!("stopped {id}"));
         Ok(())
+    }
+
+    pub async fn stop_all_browsers(&self) {
+        self.browsers.stop_all().await;
+        self.mitm.push_config(&self.settings(), &[]);
+        self.log("info", "browser", "stopped all managed browsers");
     }
 
     pub async fn change_browser_data_dir(&self, id: &str, data_dir: PathBuf) -> Result<BrowserInfo> {

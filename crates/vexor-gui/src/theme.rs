@@ -55,11 +55,13 @@ impl Default for CustomTheme {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeSettings {
     pub preset: ThemePreset,
     pub custom: CustomTheme,
+    pub ui_scale: f32,
+    pub tab_order: Vec<String>,
 }
 
 impl Default for ThemeSettings {
@@ -67,6 +69,8 @@ impl Default for ThemeSettings {
         Self {
             preset: ThemePreset::Light,
             custom: CustomTheme::default(),
+            ui_scale: 1.0,
+            tab_order: Vec::new(),
         }
     }
 }
@@ -135,11 +139,11 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     let background = rgb(palette.background);
     let panel = rgb(palette.panel);
     let text = rgb(palette.text);
-    let border = if dark { Color32::from_rgb(42, 49, 66) } else { Color32::from_rgb(218, 224, 235) };
-    let code = if dark { Color32::from_rgb(16, 20, 29) } else { Color32::from_rgb(250, 251, 254) };
-    let widget = if dark { Color32::from_rgb(27, 32, 44) } else { Color32::from_rgb(248, 250, 253) };
-    let hovered = if dark { Color32::from_rgb(38, 45, 62) } else { Color32::from_rgb(236, 241, 249) };
-    let striped = if dark { Color32::from_rgb(22, 26, 36) } else { Color32::from_rgb(248, 250, 253) };
+    let border = if dark { Color32::from_rgb(38, 45, 62) } else { Color32::from_rgb(224, 229, 238) };
+    let code = if dark { Color32::from_rgb(15, 19, 28) } else { Color32::from_rgb(250, 251, 254) };
+    let widget = if dark { Color32::from_rgb(25, 30, 42) } else { Color32::from_rgb(246, 248, 252) };
+    let hovered = if dark { Color32::from_rgb(35, 42, 58) } else { Color32::from_rgb(235, 240, 249) };
+    let striped = if dark { Color32::from_rgb(20, 24, 34) } else { Color32::from_rgb(248, 250, 253) };
 
     let mut style: Style = (*ctx.style()).clone();
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
@@ -150,9 +154,9 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     visuals.faint_bg_color = striped;
     visuals.hyperlink_color = accent;
     visuals.selection.bg_fill = if dark {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 58)
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 56)
     } else {
-        Color32::from_rgb(219, 234, 254) // Crisp Burp-style selection blue
+        Color32::from_rgb(219, 234, 254)
     };
     visuals.selection.stroke = Stroke::new(1.0_f32, accent);
     visuals.widgets.noninteractive.bg_fill = panel;
@@ -171,18 +175,36 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, if dark { Color32::BLACK } else { Color32::WHITE });
     visuals.widgets.active.rounding = Rounding::same(6.0);
     visuals.window_rounding = Rounding::same(10.0);
+    visuals.menu_rounding = Rounding::same(8.0);
     visuals.window_stroke = Stroke::new(1.0_f32, border);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 6.0),
+        blur: 16.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(if dark { 110 } else { 32 }),
+    };
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: egui::vec2(0.0, 10.0),
+        blur: 24.0,
+        spread: 0.0,
+        color: Color32::from_black_alpha(if dark { 130 } else { 42 }),
+    };
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.menu_margin = egui::Margin::same(6.0);
-    style.text_styles.insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+    style.spacing.window_margin = egui::Margin::same(14.0);
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    style.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Button, FontId::new(12.5, FontFamily::Proportional));
-    style.text_styles.insert(TextStyle::Small, FontId::new(11.0, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Small, FontId::new(11.5, FontFamily::Proportional));
     style.text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
-    style.text_styles.insert(TextStyle::Heading, FontId::new(16.5, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Heading, FontId::new(17.0, FontFamily::Proportional));
     ctx.set_style(style);
+
+    let scale = settings.ui_scale.clamp(0.85, 1.35);
+    ctx.set_zoom_factor(scale);
 }
 
 pub fn color_picker(ui: &mut egui::Ui, label: &str, value: &mut [u8; 3]) -> bool {

@@ -341,15 +341,17 @@ pub fn inline_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> egui::
     resp
 }
 
-/// Renders a sleek Burp/Caido navigation tab with vector icon, label, optional badge, and active underline.
+/// Renders a sleek Burp/Caido navigation tab with vector icon, label, optional badge,
+/// active underline, and click-and-drag support for reordering.
 pub fn icon_nav_tab(
     ui: &mut Ui,
     selected: bool,
+    dragging: bool,
     icon: Icon,
     label: &str,
     badge: Option<(&str, Color32)>,
     tooltip: &str,
-) -> bool {
+) -> egui::Response {
     let accent = crate::theme::accent(ui);
     let text_col = if selected { accent } else { ui.visuals().text_color() };
     let icon_col = if selected { accent } else { ui.visuals().weak_text_color() };
@@ -372,10 +374,12 @@ pub fn icon_nav_tab(
     }
     let height = 30.0;
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let hovered = resp.hovered();
 
-    let bg_fill = if selected {
+    let bg_fill = if dragging {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+    } else if selected {
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 24)
     } else if hovered {
         ui.visuals().widgets.hovered.bg_fill
@@ -385,6 +389,9 @@ pub fn icon_nav_tab(
 
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(6.0), bg_fill);
+    if dragging {
+        p.rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.0_f32, accent));
+    }
 
     // Bottom Burp-style accent underline on active tab
     if selected {
@@ -422,5 +429,5 @@ pub fn icon_nav_tab(
     }
     let _ = x;
 
-    resp.on_hover_text(tooltip).clicked()
+    resp.on_hover_text(tooltip)
 }

@@ -272,44 +272,56 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 if icon_nav_tab(
                     ui,
                     app.proxy_state.subtab == ProxySubTab::Intercept,
+                    false,
                     Icon::Intercept,
                     "Intercept",
                     p_badge.as_deref().map(|s| (s, AMBER)),
                     "Pause, inspect, and edit live traffic",
-                ) {
+                )
+                .clicked()
+                {
                     app.proxy_state.subtab = ProxySubTab::Intercept;
                     app.proxy_state.sync_intercept(&app.engine);
                 }
                 if icon_nav_tab(
                     ui,
                     app.proxy_state.subtab == ProxySubTab::History,
+                    false,
                     Icon::History,
                     "HTTP History",
                     h_badge.as_deref().map(|s| (s, crate::theme::accent(ui))),
                     "Captured HTTP & WebSocket flows",
-                ) {
+                )
+                .clicked()
+                {
                     app.proxy_state.subtab = ProxySubTab::History;
                     app.proxy_state.refresh_flows(&app.engine);
                 }
                 if icon_nav_tab(
                     ui,
                     app.proxy_state.subtab == ProxySubTab::SiteMap,
+                    false,
                     Icon::SiteMap,
                     "Site Map",
                     None,
                     "Hierarchical tree of hosts and endpoints",
-                ) {
+                )
+                .clicked()
+                {
                     app.proxy_state.subtab = ProxySubTab::SiteMap;
                     app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
                 }
                 if icon_nav_tab(
                     ui,
                     app.proxy_state.subtab == ProxySubTab::MatchReplace,
+                    false,
                     Icon::Replace,
                     "Match & Replace",
                     m_badge.as_deref().map(|s| (s, ACCENT_CYAN)),
                     "Wire-level request/response rewrite rules",
-                ) {
+                )
+                .clicked()
+                {
                     app.proxy_state.subtab = ProxySubTab::MatchReplace;
                 }
                 let active_pat_rules = app.proxy_state.pattern_rules.iter().filter(|r| r.enabled).count();
@@ -317,11 +329,14 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 if icon_nav_tab(
                     ui,
                     app.proxy_state.subtab == ProxySubTab::Patterns,
+                    false,
                     Icon::Search,
                     "Patterns",
                     pat_badge.as_deref().map(|s| (s, crate::theme::PURPLE)),
                     "Global regex/literal search and live auto-tag pattern rules · Ctrl/Cmd+P",
-                ) {
+                )
+                .clicked()
+                {
                     app.proxy_state.subtab = ProxySubTab::Patterns;
                 }
             });

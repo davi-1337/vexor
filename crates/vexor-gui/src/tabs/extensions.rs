@@ -1448,6 +1448,7 @@ mod tests {
         let catalog = context.run(egui::RawInput::default(), |context| show(&mut app, context));
         assert!(output_contains(&catalog, "Request Smuggler"));
         assert!(output_contains(&catalog, "Race Condition + TOCTOU"));
+        assert!(output_contains(&catalog, "Authorization Matrix (IDOR / BOLA)"));
         assert!(output_contains(&catalog, "Start active scan"));
 
         app.extensions_state.new_extension();

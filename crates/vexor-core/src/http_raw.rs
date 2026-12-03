@@ -653,15 +653,87 @@ pub async fn send_race(target: &Target, raws: &[String], opts: &SendOptions) -> 
         .collect()
 }
 
+/// Sends multiple requests back-to-back over one HTTP/1.1 connection and reads
+/// their responses in order. No request is delayed for the prior response.
+pub async fn send_pipeline(
+    target: &Target,
+    raws: &[String],
+    opts: &SendOptions,
+) -> Result<Vec<RawExchange>> {
+    if opts.http2 {
+        bail!("pipeline transport only supports HTTP/1.1");
+    }
+    if raws.is_empty() {
+        return Ok(Vec::new());
+    }
+    let timeout = Duration::from_millis(opts.timeout_ms.max(100));
+    let prepared: Vec<Vec<u8>> = raws
+        .iter()
+        .map(|raw| prepare(raw.as_bytes(), opts.normalize_line_endings, opts.update_content_length))
+        .collect();
+    let start = Instant::now();
+    let fut = async {
+        let tcp = TcpStream::connect((target.host.as_str(), target.port))
+            .await
+            .with_context(|| format!("connect {}:{}", target.host, target.port))?;
+        tcp.set_nodelay(true).ok();
+        let mut io: Box<dyn Io> = if target.tls {
+            let sni = opts.sni.clone().unwrap_or_else(|| target.host.clone());
+            let name = rustls::pki_types::ServerName::try_from(sni.clone())
+                .map_err(|_| anyhow!("invalid SNI {sni}"))?;
+            let stream = tokio_rustls::TlsConnector::from(tls_config(false))
+                .connect(name, tcp)
+                .await
+                .context("TLS handshake")?;
+            Box::new(stream)
+        } else {
+            Box::new(tcp)
+        };
+        for bytes in &prepared {
+            io.write_all(bytes).await?;
+        }
+        io.flush().await?;
+        let mut buffer = Vec::with_capacity(16 * 1024);
+        let mut exchanges = Vec::with_capacity(prepared.len());
+        for (raw, bytes) in raws.iter().zip(&prepared) {
+            let request_start = Instant::now();
+            let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
+            let (response, ttfb) = read_response_buffered(&mut io, &mut buffer, is_head, opts.max_response_bytes, start).await?;
+            exchanges.push(RawExchange {
+                target: target.clone(),
+                protocol: WireProtocol::Http1,
+                request_bytes: bytes.clone(),
+                response,
+                elapsed_ms: request_start.elapsed().as_secs_f64() * 1000.0,
+                ttfb_ms: ttfb,
+            });
+            let _ = raw;
+        }
+        Ok::<_, anyhow::Error>(exchanges)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| anyhow!("pipeline timed out after {} ms", timeout.as_millis()))?
+}
+
 async fn read_response(io: &mut Box<dyn Io>, is_head: bool, max: usize, start: Instant) -> Result<(HttpResponse, f64)> {
-    let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut buffer = Vec::with_capacity(16 * 1024);
+    read_response_buffered(io, &mut buffer, is_head, max, start).await
+}
+
+async fn read_response_buffered(
+    io: &mut Box<dyn Io>,
+    buffer: &mut Vec<u8>,
+    is_head: bool,
+    max: usize,
+    start: Instant,
+) -> Result<(HttpResponse, f64)> {
     let mut tmp = vec![0u8; 32 * 1024];
     let mut ttfb = None;
     loop {
-        // parse head
         let mut hdrs = [httparse::EMPTY_HEADER; 256];
         let mut resp = httparse::Response::new(&mut hdrs);
-        match resp.parse(&buf) {
+        match resp.parse(buffer) {
             Ok(httparse::Status::Complete(n)) => {
                 let status = resp.code.unwrap_or(0);
                 let reason = resp.reason.unwrap_or("").to_string();
@@ -672,86 +744,104 @@ async fn read_response(io: &mut Box<dyn Io>, is_head: bool, max: usize, start: I
                     .map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).to_string()))
                     .collect();
                 if (100..200).contains(&status) && status != 101 {
-                    buf.drain(..n);
+                    buffer.drain(..n);
                     continue;
                 }
-                let mut body: Vec<u8> = buf[n..].to_vec();
+                buffer.drain(..n);
                 let no_body = is_head || status == 204 || status == 304 || status == 101;
                 let chunked = header_get(&headers, "transfer-encoding")
                     .map(|v| v.to_ascii_lowercase().contains("chunked"))
                     .unwrap_or(false);
                 let clen = header_get(&headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok());
+                let mut body = Vec::new();
                 if !no_body {
                     if chunked {
-                        body = read_chunked(io, body, max).await?;
+                        body = read_chunked_buffered(io, buffer, max).await?;
                     } else if let Some(len) = clen {
-                        while body.len() < len.min(max) {
-                            let k = io.read(&mut tmp).await?;
-                            if k == 0 {
+                        let mut remaining = len;
+                        while remaining > 0 {
+                            if !buffer.is_empty() {
+                                let take = remaining.min(buffer.len());
+                                let bytes: Vec<u8> = buffer.drain(..take).collect();
+                                let keep = max.saturating_sub(body.len()).min(bytes.len());
+                                body.extend_from_slice(&bytes[..keep]);
+                                remaining -= take;
+                                continue;
+                            }
+                            let count = io.read(&mut tmp).await?;
+                            if count == 0 {
                                 break;
                             }
-                            body.extend_from_slice(&tmp[..k]);
+                            let take = remaining.min(count);
+                            let keep = max.saturating_sub(body.len()).min(take);
+                            body.extend_from_slice(&tmp[..keep]);
+                            remaining -= take;
+                            if take < count {
+                                buffer.splice(0..0, tmp[take..count].iter().copied());
+                            }
                         }
-                        body.truncate(len.min(max));
                     } else {
+                        body.extend(buffer.drain(..));
                         loop {
-                            let k = match io.read(&mut tmp).await {
-                                Ok(k) => k,
+                            let count = match io.read(&mut tmp).await {
+                                Ok(count) => count,
                                 Err(_) => 0,
                             };
-                            if k == 0 || body.len() >= max {
+                            if count == 0 || body.len() >= max {
                                 break;
                             }
-                            body.extend_from_slice(&tmp[..k]);
+                            let keep = max.saturating_sub(body.len()).min(count);
+                            body.extend_from_slice(&tmp[..keep]);
                         }
                     }
-                } else {
-                    body.clear();
                 }
                 let ttfb = ttfb.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.0);
                 return Ok((HttpResponse { status, reason, http_version: version, headers, body }, ttfb));
             }
             Ok(httparse::Status::Partial) => {}
             Err(e) => {
-                if !buf.is_empty() {
-                    bail!("invalid HTTP response: {e}: {:?}", String::from_utf8_lossy(&buf[..buf.len().min(200)]));
+                if !buffer.is_empty() {
+                    bail!(
+                        "invalid HTTP response: {e}: {:?}",
+                        String::from_utf8_lossy(&buffer[..buffer.len().min(200)])
+                    );
                 }
             }
         }
-        let k = io.read(&mut tmp).await?;
+        let count = io.read(&mut tmp).await?;
         if ttfb.is_none() {
             ttfb = Some(start.elapsed().as_secs_f64() * 1000.0);
         }
-        if k == 0 {
-            if buf.is_empty() {
+        if count == 0 {
+            if buffer.is_empty() {
                 bail!("connection closed without response");
             }
             bail!("connection closed mid-response");
         }
-        buf.extend_from_slice(&tmp[..k]);
-        if buf.len() > 1024 * 1024 && find(&buf, b"\r\n\r\n").is_none() {
+        buffer.extend_from_slice(&tmp[..count]);
+        if buffer.len() > 1024 * 1024 && find(buffer, b"\r\n\r\n").is_none() {
             bail!("response head too large");
         }
     }
 }
 
-async fn read_chunked(io: &mut Box<dyn Io>, mut pending: Vec<u8>, max: usize) -> Result<Vec<u8>> {
+async fn read_chunked_buffered(io: &mut Box<dyn Io>, pending: &mut Vec<u8>, max: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut tmp = vec![0u8; 32 * 1024];
     async fn fill(io: &mut Box<dyn Io>, pending: &mut Vec<u8>, tmp: &mut [u8]) -> Result<bool> {
-        let k = io.read(tmp).await?;
-        if k == 0 {
+        let count = io.read(tmp).await?;
+        if count == 0 {
             return Ok(false);
         }
-        pending.extend_from_slice(&tmp[..k]);
+        pending.extend_from_slice(&tmp[..count]);
         Ok(true)
     }
     loop {
         let line_end = loop {
-            if let Some(p) = find(&pending, b"\r\n") {
-                break p;
+            if let Some(position) = find(pending, b"\r\n") {
+                break position;
             }
-            if !fill(io, &mut pending, &mut tmp).await? {
+            if !fill(io, pending, &mut tmp).await? {
                 return Ok(out);
             }
         };
@@ -760,20 +850,35 @@ async fn read_chunked(io: &mut Box<dyn Io>, mut pending: Vec<u8>, max: usize) ->
             .map_err(|_| anyhow!("bad chunk size {size_line:?}"))?;
         pending.drain(..line_end + 2);
         if size == 0 {
-            // trailers until empty line; best effort
-            return Ok(out);
+            loop {
+                let trailer_end = loop {
+                    if let Some(position) = find(pending, b"\r\n") {
+                        break Some(position);
+                    }
+                    if !fill(io, pending, &mut tmp).await? {
+                        break None;
+                    }
+                };
+                let Some(trailer_end) = trailer_end else {
+                    return Ok(out);
+                };
+                pending.drain(..trailer_end + 2);
+                if trailer_end == 0 {
+                    return Ok(out);
+                }
+            }
         }
         while pending.len() < size + 2 {
-            if !fill(io, &mut pending, &mut tmp).await? {
-                out.extend_from_slice(&pending[..pending.len().min(size)]);
+            if !fill(io, pending, &mut tmp).await? {
+                let keep = max.saturating_sub(out.len()).min(pending.len().min(size));
+                out.extend_from_slice(&pending[..keep]);
+                pending.clear();
                 return Ok(out);
             }
         }
-        out.extend_from_slice(&pending[..size]);
+        let keep = max.saturating_sub(out.len()).min(size);
+        out.extend_from_slice(&pending[..keep]);
         pending.drain(..size + 2);
-        if out.len() > max {
-            return Ok(out);
-        }
     }
 }
 
@@ -985,5 +1090,49 @@ mod tests {
             .unwrap();
         assert_eq!(ex.response.status, 200);
         assert_eq!(ex.response.body, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn pipeline_preserves_the_next_response() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (captured_tx, captured_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while received.windows(4).filter(|window| *window == b"\r\n\r\n").count() < 2 {
+                let count = socket.read(&mut chunk).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                received.extend_from_slice(&chunk[..count]);
+            }
+            let _ = captured_tx.send(received);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none\
+                      HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let requests = vec![
+            "GET /one HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n".to_string(),
+            "GET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".to_string(),
+        ];
+        let exchanges = send_pipeline(
+            &Target::new("127.0.0.1", port, false),
+            &requests,
+            &SendOptions::default(),
+        )
+        .await
+        .unwrap();
+        let captured = captured_rx.await.unwrap();
+        assert_eq!(captured.windows(4).filter(|window| *window == b"GET ").count(), 2);
+        assert_eq!(exchanges.len(), 2);
+        assert_eq!(exchanges[0].response.body, b"one");
+        assert_eq!(exchanges[1].response.body, b"two");
     }
 }

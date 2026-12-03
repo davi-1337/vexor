@@ -14,6 +14,9 @@ fn manifest(id: &str) -> Value {
     let raw = match id {
         "request-smuggler" => include_str!("../../../extensions/request-smuggler/manifest.json"),
         "race-condition" => include_str!("../../../extensions/race-condition/manifest.json"),
+        "authorization-matrix" => {
+            include_str!("../../../extensions/authorization-matrix/manifest.json")
+        }
         _ => panic!("unknown test extension"),
     };
     serde_json::from_str(raw).unwrap()
@@ -23,6 +26,9 @@ fn source(id: &str) -> &'static str {
     match id {
         "request-smuggler" => include_str!("../../../extensions/request-smuggler/extension.js"),
         "race-condition" => include_str!("../../../extensions/race-condition/extension.js"),
+        "authorization-matrix" => {
+            include_str!("../../../extensions/authorization-matrix/extension.js")
+        }
         _ => panic!("unknown test extension"),
     }
 }
@@ -102,6 +108,48 @@ fn race_result(id: &str, statuses: &[u16]) -> Value {
         "action_id": id,
         "label": id,
         "mode": "race",
+        "elapsed_ms": 5.0,
+        "error": null,
+        "exchanges": exchanges,
+        "flow_ids": flow_ids
+    })
+}
+
+fn pipeline_result(id: &str, statuses: &[u16], bodies: &[&str]) -> Value {
+    let exchanges: Vec<_> = statuses
+        .iter()
+        .enumerate()
+        .map(|(index, status)| {
+            let body = bodies.get(index).copied().unwrap_or("");
+            json!({
+                "index": index,
+                "target": { "host": "127.0.0.1", "port": 80, "tls": false },
+                "request": "POST / HTTP/1.1\r\n\r\n",
+                "response": {
+                    "status": status,
+                    "reason": "OK",
+                    "http_version": "HTTP/1.1",
+                    "headers": [],
+                    "body": body,
+                    "body_bytes": body.len(),
+                    "body_truncated": false
+                },
+                "error": null,
+                "timed_out": false,
+                "elapsed_ms": 5.0,
+                "ttfb_ms": 4.0,
+                "flow_id": (index + 20) as i64
+            })
+        })
+        .collect();
+    let flow_ids: Vec<_> = exchanges
+        .iter()
+        .map(|exchange| exchange["flow_id"].clone())
+        .collect();
+    json!({
+        "action_id": id,
+        "label": id,
+        "mode": "pipeline",
         "elapsed_ms": 5.0,
         "error": null,
         "exchanges": exchanges,
@@ -193,6 +241,177 @@ fn smuggler_clte_requires_controls_and_confirmation() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn smuggler_pipeline_confirms_clte_with_a_changed_followup() {
+    let mut config = manifest("request-smuggler")["default_config"].clone();
+    config["techniques"] = json!(["CL.TE"]);
+    config["permutations"] = json!(["vanilla"]);
+    config["confirmations"] = json!(1);
+    config["pipeline_confirm"] = json!(true);
+    let context = extension_context("request-smuggler", config);
+    let started = invoke(
+        source("request-smuggler"),
+        "start",
+        json!({ "context": context }),
+    )
+    .unwrap();
+    let probed = on_result(
+        "request-smuggler",
+        &context,
+        &started["state"],
+        single_result("baseline", Some(200)),
+    );
+    let control = probed["actions"][0]["id"].as_str().unwrap();
+    let break_control = probed["actions"][1]["id"].as_str().unwrap();
+    let candidate = probed["actions"][2]["id"].as_str().unwrap();
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &probed["state"],
+        single_result(control, Some(200)),
+    );
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        single_result(break_control, Some(200)),
+    );
+    let confirming = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        single_result(candidate, None),
+    );
+    let confirm_candidate = confirming["actions"][0]["id"].as_str().unwrap();
+    let confirm_control = confirming["actions"][1]["id"].as_str().unwrap();
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &confirming["state"],
+        single_result(confirm_candidate, None),
+    );
+    let poc = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        single_result(confirm_control, Some(200)),
+    );
+    assert_eq!(poc["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(poc["actions"][0]["mode"], "pipeline");
+    let attack = poc["actions"][0]["id"].as_str().unwrap();
+    let pipeline_control = poc["actions"][1]["id"].as_str().unwrap();
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &poc["state"],
+        pipeline_result(attack, &[200, 400], &["", "Unrecognized method GPOST"]),
+    );
+    let finished = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        pipeline_result(pipeline_control, &[200, 200], &["", "ok"]),
+    );
+    assert_eq!(finished["findings"].as_array().unwrap().len(), 1);
+    assert!(finished["findings"][0]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("same-connection pipeline"));
+    assert_eq!(finished["tabs"][0]["title"], "Smuggler matrix");
+}
+
+#[test]
+fn smuggler_detects_repeated_connection_state_contamination() {
+    let mut config = manifest("request-smuggler")["default_config"].clone();
+    config["techniques"] = json!([]);
+    config["permutations"] = json!([]);
+    config["confirmations"] = json!(1);
+    config["connection_checks"] = json!(true);
+    let context = extension_context("request-smuggler", config);
+    let started = invoke(
+        source("request-smuggler"),
+        "start",
+        json!({ "context": context }),
+    )
+    .unwrap();
+    let probed = on_result(
+        "request-smuggler",
+        &context,
+        &started["state"],
+        single_result("baseline", Some(200)),
+    );
+    assert_eq!(probed["actions"].as_array().unwrap().len(), 3);
+    let control = probed["actions"][0]["id"].as_str().unwrap();
+    let attack = probed["actions"][1]["id"].as_str().unwrap();
+    let direct = probed["actions"][2]["id"].as_str().unwrap();
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &probed["state"],
+        pipeline_result(control, &[200, 200], &["ok", "ok"]),
+    );
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        pipeline_result(attack, &[200, 500], &["ok", "state contaminated"]),
+    );
+    let finished = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        single_result(direct, Some(200)),
+    );
+    assert_eq!(finished["findings"].as_array().unwrap().len(), 1);
+    assert!(finished["findings"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("connection-state"));
+}
+
+#[test]
+fn smuggler_detects_repeated_h2_content_length_differential() {
+    let mut config = manifest("request-smuggler")["default_config"].clone();
+    config["techniques"] = json!([]);
+    config["permutations"] = json!([]);
+    config["confirmations"] = json!(1);
+    config["h2_checks"] = json!(true);
+    let context = extension_context("request-smuggler", config);
+    let started = invoke(
+        source("request-smuggler"),
+        "start",
+        json!({ "context": context }),
+    )
+    .unwrap();
+    let probed = on_result(
+        "request-smuggler",
+        &context,
+        &started["state"],
+        single_result("baseline", Some(200)),
+    );
+    assert_eq!(probed["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(probed["actions"][0]["options"]["http2"], true);
+    let control = probed["actions"][0]["id"].as_str().unwrap();
+    let candidate = probed["actions"][1]["id"].as_str().unwrap();
+    let state = on_result(
+        "request-smuggler",
+        &context,
+        &probed["state"],
+        single_result(control, Some(200)),
+    );
+    let finished = on_result(
+        "request-smuggler",
+        &context,
+        &state["state"],
+        single_result(candidate, Some(400)),
+    );
+    assert_eq!(finished["findings"].as_array().unwrap().len(), 1);
+    assert!(finished["findings"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("H2.CL"));
 }
 
 #[test]
@@ -319,6 +538,73 @@ fn race_and_toctou_require_repeated_differentials() {
 }
 
 #[test]
+fn authorization_matrix_reports_repeated_idor() {
+    let mut config = manifest("authorization-matrix")["default_config"].clone();
+    config["roles"] = json!([{
+        "name": "user-b",
+        "expected": "denied",
+        "headers": {"Cookie": "session=user-b"}
+    }]);
+    config["variants"] = json!(["42"]);
+    config["confirmations"] = json!(2);
+    let mut context = extension_context("authorization-matrix", config);
+    context["raw_request"] = json!(
+        "GET /accounts/{{value}} HTTP/1.1\r\nHost: app.example\r\nCookie: session=admin\r\n\r\n"
+    );
+    let started = invoke(
+        source("authorization-matrix"),
+        "start",
+        json!({ "context": context }),
+    )
+    .unwrap();
+    assert_eq!(started["actions"][0]["id"], "privileged-baseline");
+    let state = on_result(
+        "authorization-matrix",
+        &context,
+        &started["state"],
+        pipeline_result("privileged-baseline", &[200], &["private account 42"]),
+    );
+    assert_eq!(state["actions"][0]["mode"], "single");
+    let initial = state["actions"][0]["id"].as_str().unwrap();
+    assert!(state["actions"][0]["request"]
+        .as_str()
+        .unwrap()
+        .contains("Cookie: session=user-b"));
+    let confirming = on_result(
+        "authorization-matrix",
+        &context,
+        &state["state"],
+        pipeline_result(initial, &[200], &["private account 42"]),
+    );
+    let confirm_one = confirming["actions"][0]["id"].as_str().unwrap();
+    let state = on_result(
+        "authorization-matrix",
+        &context,
+        &confirming["state"],
+        pipeline_result(confirm_one, &[200], &["private account 42"]),
+    );
+    let confirm_two = state["actions"][0]["id"].as_str().unwrap();
+    let finished = on_result(
+        "authorization-matrix",
+        &context,
+        &state["state"],
+        pipeline_result(confirm_two, &[200], &["private account 42"]),
+    );
+    assert_eq!(finished["findings"].as_array().unwrap().len(), 1);
+    assert!(finished["findings"][0]["title"]
+        .as_str()
+        .unwrap()
+        .contains("user-b"));
+    assert_eq!(finished["tabs"][0]["title"], "Authorization matrix");
+    let rendered = finished["tabs"][0].to_string();
+    assert!(rendered.contains("BYPASSED"));
+    assert!(
+        !rendered.contains("session=user-b"),
+        "credentials leaked into tabs"
+    );
+}
+
+#[test]
 fn custom_extension_validates_saves_and_deletes() {
     let (_temp, _paths, engine) = test_engine();
     let id = format!("custom-test-{}", uuid::Uuid::new_v4().simple());
@@ -345,6 +631,7 @@ fn custom_extension_validates_saves_and_deletes() {
             author: "Test".into(),
             default_config: json!({"mode": "custom"}),
             config_schema: json!({"type": "object", "properties": {}}),
+            operations: vec![],
         },
         source: "globalThis.VexorExtension = { start() { return { state: {}, actions: [] }; }, onResult({ state }) { return { state, actions: [] }; } };".into(),
     };
@@ -418,6 +705,7 @@ async fn race_job_sends_real_requests_and_persists_finding() {
             extension_id: "race-condition".into(),
             target: Target::new("127.0.0.1", port, false),
             raw_request: "POST /redeem HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nx=y".into(),
+            operation: None,
             config: json!({ "concurrency": 2, "confirmations": 1, "timeout_ms": 2000 }),
         })
         .unwrap();
@@ -441,6 +729,192 @@ async fn race_job_sends_real_requests_and_persists_finding() {
     assert_eq!(reopened.findings().unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_smuggler_confirms_real_pipeline_desync() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(80), socket.read(&mut buffer))
+                        .await
+                    {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(count)) => received.extend_from_slice(&buffer[..count]),
+                        Ok(Err(_)) => return,
+                    }
+                }
+                let text = String::from_utf8_lossy(&received).to_string();
+                let request_count = text.matches(" HTTP/1.1\r\n").count();
+                if request_count >= 2 && text.contains("\r\n\r\nG") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok\
+                              HTTP/1.1 400 Bad Request\r\nContent-Length: 25\r\nConnection: close\r\n\r\nUnrecognized method GPOST",
+                        )
+                        .await;
+                    return;
+                }
+                if request_count >= 2 {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok\
+                              HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    return;
+                }
+                let body = text
+                    .split_once("\r\n\r\n")
+                    .map(|(_, body)| body)
+                    .unwrap_or("");
+                let content_length = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(body.len());
+                let malformed_chunk = body.contains("1\r\nZ\r\n");
+                let leftover_suffix = body.ends_with('X');
+                if (malformed_chunk && content_length < body.len())
+                    || (leftover_suffix && content_length == body.len())
+                {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    return;
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let (_temp, _paths, engine) = test_engine();
+    let job = engine
+        .extension_start(ExtensionRunRequest {
+            extension_id: "request-smuggler".into(),
+            target: Target::new("127.0.0.1", port, false),
+            raw_request: "POST /checkout HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\nx=y".into(),
+            operation: Some("classic".into()),
+            config: json!({
+                "permutations": ["vanilla"],
+                "confirmations": 1,
+                "pipeline_confirm": true,
+                "stop_on_finding": false,
+                "timeout_ms": 500
+            }),
+        })
+        .unwrap();
+    let job = wait_for_job(&engine, &job.id).await;
+    server.abort();
+    assert_eq!(
+        job.state,
+        ExtensionJobState::Completed,
+        "job error: {:?}",
+        job.error
+    );
+    assert!(!job.finding_ids.is_empty(), "logs: {:?}", job.logs);
+    assert!(job
+        .custom_tabs
+        .iter()
+        .any(|tab| tab.title == "Smuggler matrix"));
+    let findings = engine.findings().unwrap();
+    assert!(findings.iter().any(|finding| {
+        finding.summary.contains("same-connection pipeline")
+            || finding.summary.contains("repeatable parser discrepancy")
+    }));
+    assert_eq!(engine.query_flows("", 50, 0, false).unwrap().1, 0);
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn authorization_matrix_runs_real_idor_and_keeps_history_clean() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 4096];
+                while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        return;
+                    }
+                    received.extend_from_slice(&buffer[..count]);
+                }
+                let text = String::from_utf8_lossy(&received);
+                let (status, body) =
+                    if text.contains("session=admin") || text.contains("session=user-b") {
+                        (200, "PRIVATE_ACCOUNT_42")
+                    } else {
+                        (401, "denied")
+                    };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+
+    let (_temp, _paths, engine) = test_engine();
+    let job = engine
+        .extension_start(ExtensionRunRequest {
+            extension_id: "authorization-matrix".into(),
+            target: Target::new("127.0.0.1", port, false),
+            raw_request: "GET /accounts/{{value}} HTTP/1.1\r\nHost: localhost\r\nCookie: session=admin\r\n\r\n".into(),
+            operation: Some("horizontal".into()),
+            config: json!({
+                "roles": [{"name": "user-b", "expected": "denied", "headers": {"Cookie": "session=user-b"}}],
+                "variants": ["42"],
+                "confirmations": 2,
+                "timeout_ms": 2000
+            }),
+        })
+        .unwrap();
+    let job = wait_for_job(&engine, &job.id).await;
+    server.abort();
+    assert_eq!(
+        job.state,
+        ExtensionJobState::Completed,
+        "job error: {:?}",
+        job.error
+    );
+    assert_eq!(job.finding_ids.len(), 1, "logs: {:?}", job.logs);
+    assert_eq!(job.custom_tabs.len(), 2);
+    assert_eq!(job.custom_tabs[0].title, "Authorization matrix");
+    assert_eq!(
+        engine.extension_flows(20, 0, Some(&job.id)).unwrap().len(),
+        4
+    );
+    assert_eq!(
+        engine.query_flows("", 20, 0, false).unwrap().1,
+        0,
+        "extension requests leaked into HTTP History"
+    );
+    engine.clear_flows().unwrap();
+    assert_eq!(
+        engine.extension_flows(20, 0, Some(&job.id)).unwrap().len(),
+        4,
+        "clearing HTTP History removed extension evidence"
+    );
+    let findings = engine.findings().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].flow_ids.len(), 4);
+    engine.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_interrupts_in_flight_request() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -459,6 +933,7 @@ async fn cancellation_interrupts_in_flight_request() {
             target: Target::new("127.0.0.1", port, false),
             raw_request: "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nx=y"
                 .into(),
+            operation: None,
             config: json!({ "timeout_ms": 30000 }),
         })
         .unwrap();

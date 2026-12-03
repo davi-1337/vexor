@@ -1,9 +1,9 @@
 {
   "id": "request-smuggler",
   "name": "Request Smuggler",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "Vexor",
-  "description": "Active HTTP/1.1 desynchronization probes with CL.TE, TE.CL and TE.TE permutations, controls, timeout differentials and repeated confirmation.",
+  "description": "AI-first active request-smuggling scanner with CL.TE, TE.CL and TE.TE permutations, HTTP/2 Content-Length differentials, connection-state checks, synchronized controls, repeated timing confirmation, same-connection pipeline proof, a live technique matrix and persistent findings.",
   "entry": "extension.js",
   "default_config": {
     "techniques": ["CL.TE", "TE.CL", "TE.TE"],
@@ -11,7 +11,10 @@
     "timeout_ms": 4000,
     "confirmations": 2,
     "convert_get_to_post": true,
-    "stop_on_finding": true
+    "stop_on_finding": false,
+    "pipeline_confirm": false,
+    "connection_checks": false,
+    "h2_checks": false
   },
   "config_schema": {
     "type": "object",
@@ -28,8 +31,65 @@
       },
       "timeout_ms": {"type": "integer", "title": "Probe timeout (ms)", "minimum": 500, "maximum": 30000},
       "confirmations": {"type": "integer", "title": "Confirmation rounds", "minimum": 1, "maximum": 5},
+      "pipeline_confirm": {"type": "boolean", "title": "Confirm CL.TE with same-connection pipeline"},
+      "connection_checks": {"type": "boolean", "title": "Test connection-state contamination"},
+      "h2_checks": {"type": "boolean", "title": "Test HTTP/2 Content-Length differentials"},
       "convert_get_to_post": {"type": "boolean", "title": "Convert GET to POST"},
       "stop_on_finding": {"type": "boolean", "title": "Stop after first confirmed finding"}
     }
-  }
+  },
+  "operations": [
+    {
+      "id": "differential",
+      "description": "Fast CL.TE and TE.CL differential probes with controls, timeout confirmation and a technique matrix.",
+      "default_config": {
+        "techniques": ["CL.TE", "TE.CL"],
+        "permutations": ["vanilla", "space1", "nameprefix1", "valueprefix1", "vertwrap", "tabwrap"],
+        "timeout_ms": 3000,
+        "confirmations": 1,
+        "pipeline_confirm": false,
+        "stop_on_finding": true
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "timeout_ms": {"type": "integer", "title": "Probe timeout (ms)", "minimum": 500, "maximum": 30000}
+        }
+      }
+    },
+    {
+      "id": "full",
+      "description": "Deep request-smuggling scan: all CL.TE, TE.CL and TE.TE permutations, H2.CL differentials, connection-state checks, repeated timing confirmation, same-connection G-desync proof, live matrix and evidence-backed findings.",
+      "default_config": {
+        "techniques": ["CL.TE", "TE.CL", "TE.TE"],
+        "permutations": ["vanilla", "space1", "nameprefix1", "valueprefix1", "vertwrap", "tabwrap", "connection", "linewrapped1", "doublewrapped", "badsetupCR", "badsetupLF", "UPPERCASE", "spjunk", "backslash", "0dsuffix"],
+        "timeout_ms": 4000,
+        "confirmations": 2,
+        "pipeline_confirm": true,
+        "connection_checks": true,
+        "h2_checks": true,
+        "stop_on_finding": false
+      },
+      "config_schema": {
+        "type": "object",
+        "properties": {
+          "timeout_ms": {"type": "integer", "title": "Probe timeout (ms)", "minimum": 500, "maximum": 30000},
+          "confirmations": {"type": "integer", "title": "Timing confirmations", "minimum": 1, "maximum": 5}
+        }
+      }
+    },
+    {
+      "id": "classic",
+      "description": "Focused CL.TE and TE.CL scan with vanilla chunked encoding and same-connection confirmation.",
+      "default_config": {
+        "techniques": ["CL.TE", "TE.CL"],
+        "permutations": ["vanilla"],
+        "timeout_ms": 4000,
+        "confirmations": 2,
+        "pipeline_confirm": true,
+        "stop_on_finding": true
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    }
+  ]
 }

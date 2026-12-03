@@ -222,6 +222,38 @@ impl Store {
         Ok(())
     }
 
+    pub fn list_extension_flows(&self, limit: usize, offset: usize, job_id: Option<&str>) -> Result<Vec<FlowSummary>> {
+        let c = self.conn.lock();
+        let limit = limit.clamp(1, 1000) as i64;
+        let offset = offset as i64;
+        let mut out = Vec::new();
+        if let Some(job_id) = job_id {
+            let client = format!("extension:{job_id}");
+            let mut stmt = c.prepare(
+                "SELECT * FROM flows WHERE source = 'extension' AND client = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            )?;
+            for row in stmt.query_map(params![client, limit, offset], row_to_flow)? {
+                out.push(row?.summary(false));
+            }
+        } else {
+            let mut stmt = c.prepare(
+                "SELECT * FROM flows WHERE source = 'extension' ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            )?;
+            for row in stmt.query_map(params![limit, offset], row_to_flow)? {
+                out.push(row?.summary(false));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_extension_flows(&self) -> Result<()> {
+        self.conn.lock().execute_batch(
+            "DELETE FROM ws_messages WHERE flow_id IN (SELECT id FROM flows WHERE source = 'extension');
+             DELETE FROM flows WHERE source = 'extension';",
+        )?;
+        Ok(())
+    }
+
     pub fn delete_flows(&self, ids: &[FlowId]) -> Result<()> {
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
@@ -234,8 +266,10 @@ impl Store {
     }
 
     pub fn clear_flows(&self) -> Result<()> {
-        let c = self.conn.lock();
-        c.execute_batch("DELETE FROM flows; DELETE FROM ws_messages;")?;
+        self.conn.lock().execute_batch(
+            "DELETE FROM ws_messages WHERE flow_id IN (SELECT id FROM flows WHERE source != 'extension');
+             DELETE FROM flows WHERE source != 'extension';",
+        )?;
         Ok(())
     }
 

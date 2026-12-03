@@ -132,18 +132,60 @@ findings: [{
 }]
 ```
 
-Vexor persists findings in the active project, links evidence flows, and exposes their IDs in the job. Every sent request also appears in HTTP History with source `extension`.
+Vexor persists findings in the active project and links extension evidence flow IDs. Extension traffic is intentionally excluded from ordinary HTTP History; inspect it in **Extension Logging** or through `vexor extension logs`.
+
+## Operations, custom tabs and Extension Logging
+
+Extensions can publish AI-facing operations in `manifest.json`:
+
+```json
+"operations": [
+  {
+    "id": "full",
+    "description": "Deep active scan",
+    "default_config": { "confirmations": 2 },
+    "config_schema": { "type": "object", "properties": {} }
+  }
+]
+```
+
+CLI/MCP pass `operation` and merge configuration in this order: manifest defaults → operation defaults → run config. Inspect operations with `vexor extension operations <id>`.
+
+Callbacks may publish custom tabs:
+
+```javascript
+tabs: [{
+  id: 'my-matrix',
+  title: 'My matrix',
+  blocks: [
+    { type: 'table', columns: ['Role', 'Verdict'], rows: [['user-b', { text: 'BYPASSED', level: 'error' }]] },
+    { type: 'key_values', items: [{ key: 'Confirmed', value: '1' }] }
+  ]
+}]
+```
+
+Supported blocks: `text`, `code`, `key_values`, `table`, `status`. Full job snapshots expose `custom_tabs` through the API/MCP.
+
+Extension traffic is persisted with source `extension`, but intentionally hidden from ordinary HTTP History. Use the **Extension Logging** tab or `vexor extension logs`; flow IDs remain valid for findings and `vexor flow <id>`.
 
 ## CLI and MCP
 
 ```bash
 vexor extension list
 vexor extension show request-smuggler
+vexor extension operations request-smuggler
+vexor extension operations authorization-matrix
 vexor extension validate ./my-manifest.json ./my-extension.js
 vexor extension save ./my-manifest.json ./my-extension.js
 vexor extension duplicate request-smuggler my-smuggler --name "My Smuggler"
 vexor extension delete my-smuggler
-vexor extension run request-smuggler https://target.example request.http --wait
+vexor extension run request-smuggler https://target.example request.http \
+  --operation full --wait
+vexor extension run authorization-matrix https://api.target.example request.http \
+  --operation horizontal --config @roles.json --wait
+vexor extension logs --limit 100
+vexor extension logs --job-id <job-id>
+vexor extension logs --clear
 vexor extension run race-condition https://target.example request.http \
   --config '{"mode":"single_use","concurrency":16,"success_marker":"redeemed"}' --wait
 vexor extension run race-condition --from-flow 42 --config @race.json --wait
@@ -156,7 +198,8 @@ MCP exposes `vexor_extensions_list`, `vexor_extensions_reload`, `vexor_extension
 
 ## Bundled extensions
 
-- **Request Smuggler**: active CL.TE, TE.CL, and TE.TE header-permutation probes based on synchronized controls, malformed controls, timeout differentials, and alternating confirmation rounds.
+- **Request Smuggler**: active CL.TE, TE.CL and TE.TE permutations with synchronized/malformed controls, repeated timeout confirmation, same-connection `G` pipeline proof, connection-state contamination checks, H2.CL downgrade differentials, live technique matrix and findings.
+- **Authorization Matrix (IDOR/BOLA)**: privileged baseline, configured role headers/cookies, `{{value}}`/`{{index}}`/`{{role}}` object variants, response similarity, enforcement markers/statuses, repeated bypass confirmation, role matrix and findings.
 - **Race Condition + TOCTOU**: sequential baseline, last-byte synchronized races, single-use success thresholds, `{{value}}`/`{{index}}`/`{{round}}` variants, response differentials, and replay confirmation.
 
 These tools send real traffic and can alter application state or affect shared connections. Run them only against systems and test data you are authorized to test.

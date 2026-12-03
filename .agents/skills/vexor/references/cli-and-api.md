@@ -384,6 +384,55 @@ The CLI is a convenience subset, not a full REST client. Missing relative to RES
 
 Use MCP where a tool exists; otherwise call REST directly.
 
+## Extensions and Extension Logging
+
+Extensions are active scanners. They are not ordinary passive traffic and their requests are excluded from HTTP History.
+
+```bash
+# Catalog, manifests, AI operations and editable source
+vexor extension list
+vexor extension show request-smuggler
+vexor extension operations request-smuggler
+vexor extension operations authorization-matrix
+
+# Run a declared operation; --config accepts inline JSON or @file.json
+vexor extension run request-smuggler https://target.example request.http \
+  --operation differential --wait
+vexor extension run request-smuggler --from-flow 42 --operation full \
+  --config '{"timeout_ms":4000,"confirmations":2}' --wait
+vexor extension run authorization-matrix https://api.example request.http \
+  --operation horizontal --config @roles.json --wait
+
+# Separate extension-only evidence
+vexor extension logs --limit 100
+vexor extension logs --job-id <job-id>
+vexor extension logs --clear
+
+# Job control and local customization
+vexor extension status
+vexor extension status <job-id>
+vexor extension cancel <job-id>
+vexor extension validate manifest.json extension.js
+vexor extension save manifest.json extension.js
+vexor extension duplicate request-smuggler my-smuggler --name "My Smuggler"
+vexor extension delete my-smuggler
+```
+
+The `authorization-matrix` `roles.json` shape is documented in [mcp-tools.md](mcp-tools.md#authorization-matrix). Credentials must be real authorized test identities and must never appear in chat, logs, findings, or commits.
+
+REST equivalents:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/extensions` | Catalog, manifests, operations and loader errors |
+| `POST /api/v1/extensions/start` | Start `{extension_id, operation, target, raw_request, config}` |
+| `GET /api/v1/extensions/jobs[/:id]` | Job state, logs, exchanges, custom tabs, finding IDs |
+| `POST /api/v1/extensions/jobs/:id/cancel` | Cancel |
+| `GET /api/v1/extensions/logging` | Extension-only flows; filters `limit`, `offset`, `job_id` |
+| `POST /api/v1/extensions/logging/clear` | Clear extension-only evidence |
+| `GET/PUT/DELETE /api/v1/extensions/:id` | Read, validate-override, update or delete local source |
+| `POST /api/v1/extensions/validate` | Validate manifest/source without saving |
+
 ## REST API
 
 ### Base URL, auth, and errors

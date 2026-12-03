@@ -1,0 +1,77 @@
+{
+  "id": "authorization-matrix",
+  "name": "Authorization Matrix (IDOR / BOLA)",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "description": "AI-first active authorization matrix inspired by Autorize and AuthMatrix. Replays a privileged baseline with configured low-privilege, cross-tenant or unauthenticated roles, compares object responses, repeats confirmed bypasses, saves findings and renders a live role x variant matrix.",
+  "entry": "extension.js",
+  "default_config": {
+    "roles": [],
+    "variants": [],
+    "timeout_ms": 7000,
+    "confirmations": 2,
+    "similarity_threshold": 90,
+    "success_statuses": [],
+    "deny_statuses": [401, 403, 404],
+    "success_marker": "",
+    "failure_marker": "",
+    "include_unauthenticated": false,
+    "stop_on_finding": false
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "variants": {
+        "type": "array",
+        "title": "Object variants for {{value}}",
+        "items": {"type": "string"}
+      },
+      "timeout_ms": {"type": "integer", "title": "Request timeout (ms)", "minimum": 500, "maximum": 30000},
+      "confirmations": {"type": "integer", "title": "Confirmation rounds", "minimum": 1, "maximum": 5},
+      "similarity_threshold": {"type": "integer", "title": "Body similarity threshold percent", "minimum": 50, "maximum": 100},
+      "success_statuses": {"type": "array", "title": "Explicit success statuses", "items": {"type": "integer", "minimum": 100, "maximum": 599}},
+      "deny_statuses": {"type": "array", "title": "Enforcement statuses", "items": {"type": "integer", "minimum": 100, "maximum": 599}},
+      "success_marker": {"type": "string", "title": "Success body marker"},
+      "failure_marker": {"type": "string", "title": "Failure body marker"},
+      "include_unauthenticated": {"type": "boolean", "title": "Add an unauthenticated role"},
+      "stop_on_finding": {"type": "boolean", "title": "Stop after first confirmed finding"}
+    }
+  },
+  "operations": [
+    {
+      "id": "matrix",
+      "description": "Run every configured role and object variant, build the full authorization matrix and report confirmed access-control bypasses.",
+      "default_config": {
+        "confirmations": 2,
+        "include_unauthenticated": false
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "horizontal",
+      "description": "IDOR/BOLA focus: replay the privileged request with horizontal roles and object variants, requiring a repeated high-similarity response before reporting.",
+      "default_config": {
+        "confirmations": 2
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "vertical",
+      "description": "Privilege-escalation focus: test lower-privileged and unauthenticated roles against a privileged endpoint.",
+      "default_config": {
+        "confirmations": 2,
+        "include_unauthenticated": true
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "unauthenticated",
+      "description": "Authentication-enforcement focus: strip Authorization and Cookie headers and compare the response against the privileged baseline.",
+      "default_config": {
+        "confirmations": 2,
+        "include_unauthenticated": true
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    }
+  ]
+}

@@ -1021,8 +1021,8 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut to_repeater: Option<FlowId> = None;
         let mut to_intruder: Option<FlowId> = None;
         let mut to_extension: Option<FlowId> = None;
-        let mut run_smuggler: Option<(FlowId, String)> = None;
-        let mut configure_authz: Option<FlowId> = None;
+        let mut run_ext_op: Option<(FlowId, String, String)> = None;
+        let mut configure_ext_op: Option<(FlowId, String, String)> = None;
         let mut to_comparer_l: Option<FlowId> = None;
         let mut to_comparer_r: Option<FlowId> = None;
         let mut to_decoder: Option<FlowId> = None;
@@ -1270,31 +1270,46 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                             ui.close_menu();
                         }
                         ui.menu_button("Extensions", |ui| {
-                            ui.menu_button("Run Request Smuggler", |ui| {
-                                if ui
-                                    .button("Differential probes")
-                                    .on_hover_text("Fast synchronized CL.TE / TE.CL differential checks")
-                                    .clicked()
-                                {
-                                    run_smuggler = Some((f.id, "differential".into()));
-                                    ui.close_menu();
-                                }
-                                if ui
-                                    .button("Full smuggling scan")
-                                    .on_hover_text("CL.TE, TE.CL, TE.TE, parser discrepancies, pipeline confirmation and H2 checks")
-                                    .clicked()
-                                {
-                                    run_smuggler = Some((f.id, "full".into()));
-                                    ui.close_menu();
-                                }
-                            });
-                            if ui
-                                .button("Configure Authorization Matrix")
-                                .on_hover_text("Open the IDOR/BOLA role matrix using this request as the privileged baseline")
-                                .clicked()
-                            {
-                                configure_authz = Some(f.id);
-                                ui.close_menu();
+                            let exts = app.extensions_state.extensions.clone();
+                            if exts.is_empty() {
+                                ui.label(RichText::new("No extensions loaded").small().color(text_muted(ui)));
+                            }
+                            for ext in exts {
+                                ui.menu_button(&ext.manifest.name, |ui| {
+                                    let default_op = ext
+                                        .manifest
+                                        .operations
+                                        .first()
+                                        .map(|o| o.id.clone())
+                                        .unwrap_or_default();
+                                    if ui
+                                        .button("Configure in Extensions…")
+                                        .on_hover_text(&ext.manifest.description)
+                                        .clicked()
+                                    {
+                                        configure_ext_op = Some((f.id, ext.manifest.id.clone(), default_op));
+                                        ui.close_menu();
+                                    }
+                                    if !ext.manifest.operations.is_empty() {
+                                        ui.separator();
+                                        for op in &ext.manifest.operations {
+                                            if ui
+                                                .button(format!("Run: {}", op.id))
+                                                .on_hover_text(&op.description)
+                                                .clicked()
+                                            {
+                                                run_ext_op = Some((f.id, ext.manifest.id.clone(), op.id.clone()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    } else {
+                                        ui.separator();
+                                        if ui.button("Run default scan").clicked() {
+                                            run_ext_op = Some((f.id, ext.manifest.id.clone(), String::new()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
                             }
                         });
                         ui.menu_button("Send to…", |ui| {
@@ -1422,11 +1437,11 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         if let Some(id) = to_extension {
             app.send_flow_to_extension(id);
         }
-        if let Some((id, operation)) = run_smuggler {
-            app.run_extension_from_flow(id, "request-smuggler", &operation);
+        if let Some((id, ext_id, operation)) = run_ext_op {
+            app.run_extension_from_flow(id, &ext_id, &operation);
         }
-        if let Some(id) = configure_authz {
-            app.configure_extension_from_flow(id, "authorization-matrix", "matrix");
+        if let Some((id, ext_id, operation)) = configure_ext_op {
+            app.configure_extension_from_flow(id, &ext_id, &operation);
         }
         if let Some(id) = to_comparer_l {
             if let Ok(Some(fl)) = app.engine.get_flow(id) {

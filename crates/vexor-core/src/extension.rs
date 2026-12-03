@@ -17,8 +17,10 @@ use crate::config::Paths;
 use crate::engine::VexorEngine;
 use crate::events::Event;
 use crate::extension_runtime::{invoke, validate as validate_javascript};
-use crate::http_raw::{parse_request, send, send_race, RawExchange, SendOptions, Target};
-use crate::model::{now, FlowId, FlowSource, Headers, Severity};
+use crate::http_raw::{
+    parse_request, send, send_pipeline, send_race, RawExchange, SendOptions, Target,
+};
+use crate::model::{now, FlowId, Headers, Severity};
 
 const MAX_ACTIONS_PER_CALLBACK: usize = 64;
 const MAX_TOTAL_ACTIONS: usize = 512;
@@ -29,6 +31,16 @@ const MAX_JS_BODY_BYTES: usize = 256 * 1024;
 const MAX_LOGS_PER_JOB: usize = 2000;
 const MAX_JOBS: usize = 32;
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionAgentOperation {
+    pub id: String,
+    pub description: String,
+    #[serde(default)]
+    pub default_config: Value,
+    #[serde(default)]
+    pub config_schema: Value,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtensionManifest {
@@ -44,6 +56,8 @@ pub struct ExtensionManifest {
     pub default_config: Value,
     #[serde(default)]
     pub config_schema: Value,
+    #[serde(default)]
+    pub operations: Vec<ExtensionAgentOperation>,
 }
 
 fn default_entry() -> String {
@@ -69,6 +83,8 @@ pub struct ExtensionRunRequest {
     pub extension_id: String,
     pub target: Target,
     pub raw_request: String,
+    #[serde(default)]
+    pub operation: Option<String>,
     #[serde(default)]
     pub config: Value,
 }
@@ -140,10 +156,19 @@ pub struct ExtensionActionResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExtensionCustomTab {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub blocks: Vec<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtensionJobSnapshot {
     pub id: String,
     pub extension_id: String,
     pub extension_name: String,
+    pub operation: Option<String>,
     pub project: String,
     pub target: Target,
     pub state: ExtensionJobState,
@@ -156,6 +181,7 @@ pub struct ExtensionJobSnapshot {
     pub finding_ids: Vec<i64>,
     pub logs: Vec<ExtensionLog>,
     pub results: Vec<ExtensionActionResult>,
+    pub custom_tabs: Vec<ExtensionCustomTab>,
 }
 
 struct ExtensionJob {
@@ -209,6 +235,7 @@ impl ExtensionManager {
         if let Ok(cwd) = std::env::current_dir() {
             load_extension_dir(&cwd.join("extensions"), &mut definitions, &mut errors);
         }
+        load_extension_dir(&paths.home.join("extensions"), &mut definitions, &mut errors);
         load_extension_dir(
             &paths.project_dir.join("extensions"),
             &mut definitions,
@@ -216,6 +243,48 @@ impl ExtensionManager {
         );
         *self.definitions.write() = definitions;
         *self.load_errors.write() = errors;
+    }
+
+    /// Lightweight metadata fingerprint of all extension directories on disk
+    /// (`./extensions`, `~/.vexor/extensions`, `<project>/extensions`) used for
+    /// zero-rebuild automatic hot-reload.
+    pub fn fingerprint(paths: &Paths) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::time::UNIX_EPOCH;
+
+        let mut h = DefaultHasher::new();
+        let mut roots = Vec::with_capacity(3);
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd.join("extensions"));
+        }
+        roots.push(paths.home.join("extensions"));
+        roots.push(paths.project_dir.join("extensions"));
+
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(&root) else { continue };
+            let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                dir.to_string_lossy().hash(&mut h);
+                let Ok(files) = std::fs::read_dir(&dir) else { continue };
+                let mut fpaths: Vec<_> = files.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+                fpaths.sort();
+                for fp in fpaths {
+                    fp.file_name().and_then(|n| n.to_str()).unwrap_or("").hash(&mut h);
+                    if let Ok(meta) = std::fs::metadata(&fp) {
+                        meta.len().hash(&mut h);
+                        if let Ok(mt) = meta.modified() {
+                            if let Ok(dur) = mt.duration_since(UNIX_EPOCH) {
+                                dur.as_secs().hash(&mut h);
+                                dur.subsec_nanos().hash(&mut h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
     }
 
     pub fn list(&self) -> Vec<ExtensionInfo> {
@@ -320,12 +389,14 @@ impl ExtensionManager {
             .cloned()
             .ok_or_else(|| anyhow!("extension '{}' not found", request.extension_id))?;
         validate_run_request(&request)?;
+        let operation = resolve_operation(&definition.info.manifest, request.operation.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let job = Arc::new(ExtensionJob {
             snapshot: Mutex::new(ExtensionJobSnapshot {
                 id: id.clone(),
                 extension_id: definition.info.manifest.id.clone(),
                 extension_name: definition.info.manifest.name.clone(),
+                operation: operation.as_ref().map(|operation| operation.id.clone()),
                 project: engine.project_name(),
                 target: request.target.clone(),
                 state: ExtensionJobState::Running,
@@ -338,6 +409,7 @@ impl ExtensionManager {
                 finding_ids: Vec::new(),
                 logs: Vec::new(),
                 results: Vec::new(),
+                custom_tabs: Vec::new(),
             }),
             cancelled: AtomicBool::new(false),
             notify: Notify::new(),
@@ -371,7 +443,7 @@ impl ExtensionManager {
         let task_id = id.clone();
         let task = tokio::spawn(async move {
             let outcome = tokio::select! {
-                result = manager.run_job(engine.clone(), definition, request, job.clone()) => result,
+                result = manager.run_job(engine.clone(), definition, operation, request, job.clone()) => result,
                 _ = job.notify.notified() => Ok(()),
             };
             let cancelled = job.cancelled.load(Ordering::Relaxed);
@@ -443,14 +515,19 @@ impl ExtensionManager {
         &self,
         engine: Arc<VexorEngine>,
         definition: ExtensionDefinition,
+        operation: Option<ExtensionAgentOperation>,
         request: ExtensionRunRequest,
         job: Arc<ExtensionJob>,
     ) -> Result<()> {
         let mut config = definition.info.manifest.default_config.clone();
+        if let Some(operation) = &operation {
+            merge_json(&mut config, operation.default_config.clone());
+        }
         merge_json(&mut config, request.config);
         let context = json!({
             "job_id": job.snapshot.lock().id.clone(),
             "extension_id": definition.info.manifest.id,
+            "operation": operation.map(|operation| operation.id),
             "target": request.target,
             "raw_request": request.raw_request,
             "config": config,
@@ -551,6 +628,19 @@ impl ExtensionManager {
             bail!("extension exceeded the {MAX_TOTAL_ACTIONS} action limit");
         }
         drop(snapshot);
+        if step.tabs.len() > 16 {
+            bail!("extension returned more than 16 custom tabs");
+        }
+        if !step.tabs.is_empty() {
+            if step
+                .tabs
+                .iter()
+                .any(|tab| tab.id.trim().is_empty() || tab.title.trim().is_empty())
+            {
+                bail!("custom tabs require non-empty id and title");
+            }
+            job.snapshot.lock().custom_tabs = step.tabs.drain(..).collect();
+        }
         for log in step.logs.drain(..) {
             let level = match log.level.as_str() {
                 "debug" | "info" | "warn" | "error" => log.level,
@@ -637,6 +727,14 @@ fn embedded_extensions() -> Vec<(&'static str, &'static str)> {
             include_str!("../../../extensions/race-condition/manifest.json"),
             include_str!("../../../extensions/race-condition/extension.js"),
         ),
+        (
+            include_str!("../../../extensions/authorization-matrix/manifest.json"),
+            include_str!("../../../extensions/authorization-matrix/extension.js"),
+        ),
+        (
+            include_str!("../../../extensions/auto-repeater/manifest.json"),
+            include_str!("../../../extensions/auto-repeater/extension.js"),
+        ),
     ]
 }
 
@@ -672,6 +770,16 @@ fn validate_manifest(manifest: &ExtensionManifest) -> Result<()> {
             "extension '{}' entry must be a JavaScript file in its manifest directory",
             manifest.id
         );
+    }
+    let mut operation_ids = std::collections::HashSet::new();
+    for operation in &manifest.operations {
+        validate_extension_id(&operation.id)?;
+        if operation.description.trim().is_empty() {
+            bail!("operation '{}' has no description", operation.id);
+        }
+        if !operation_ids.insert(&operation.id) {
+            bail!("duplicate operation id '{}'", operation.id);
+        }
     }
     Ok(())
 }
@@ -767,6 +875,24 @@ fn validate_action(action: &ExtensionAction, default_target: &Target) -> Result<
                 bail!("race action '{}' contains an oversized request", action.id);
             }
         }
+        ExtensionActionMode::Pipeline => {
+            if action.options.http2 {
+                bail!("pipeline action '{}' requires HTTP/1.1", action.id);
+            }
+            if action.requests.len() < 2 || action.requests.len() > 8 {
+                bail!("pipeline action '{}' requires 2..=8 requests", action.id);
+            }
+            if action
+                .requests
+                .iter()
+                .any(|raw| raw.len() > MAX_REQUEST_BYTES)
+            {
+                bail!(
+                    "pipeline action '{}' contains an oversized request",
+                    action.id
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -778,6 +904,7 @@ async fn execute_action(
     default_target: &Target,
 ) -> Result<ExtensionActionResult> {
     let started = Instant::now();
+    let job_id = job.snapshot.lock().id.clone();
     let target = action
         .target
         .clone()
@@ -791,14 +918,43 @@ async fn execute_action(
             let raw = action.request.clone().expect("validated single request");
             let response = send(&target, raw.as_bytes(), &options).await;
             ensure_active(engine, job)?;
-            exchanges.push(record_exchange(engine, &target, 0, raw, response));
+            exchanges.push(record_exchange(engine, &job_id, &target, 0, raw, response));
         }
         ExtensionActionMode::Race => {
             let raws = action.requests.clone();
             let responses = send_race(&target, &raws, &options).await;
             ensure_active(engine, job)?;
             for ((index, response), raw) in responses.into_iter().zip(raws) {
-                exchanges.push(record_exchange(engine, &target, index, raw, response));
+                exchanges.push(record_exchange(
+                    engine, &job_id, &target, index, raw, response,
+                ));
+            }
+        }
+        ExtensionActionMode::Pipeline => {
+            let raws = action.requests.clone();
+            let responses = send_pipeline(&target, &raws, &options).await;
+            ensure_active(engine, job)?;
+            match responses {
+                Ok(responses) => {
+                    for (index, (raw, exchange)) in raws.into_iter().zip(responses).enumerate() {
+                        exchanges.push(record_exchange(
+                            engine,
+                            &job_id,
+                            &target,
+                            index,
+                            raw,
+                            Ok(exchange),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    for (index, raw) in raws.into_iter().enumerate() {
+                        let response = Err(anyhow!("{error:#}"));
+                        exchanges.push(record_exchange(
+                            engine, &job_id, &target, index, raw, response,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -823,13 +979,13 @@ async fn execute_action(
 
 fn record_exchange(
     engine: &VexorEngine,
+    job_id: &str,
     target: &Target,
     index: usize,
     raw: String,
     response: Result<RawExchange>,
 ) -> ExtensionExchange {
-    let flow_id =
-        engine.record_local_flow(FlowSource::Extension, target, raw.as_bytes(), &response);
+    let flow_id = engine.record_extension_flow(job_id, target, raw.as_bytes(), &response);
     let elapsed_ms = response
         .as_ref()
         .map(|exchange| exchange.elapsed_ms)
@@ -900,6 +1056,8 @@ struct JsStep {
     logs: Vec<JsLog>,
     #[serde(default)]
     findings: Vec<JsFinding>,
+    #[serde(default)]
+    tabs: Vec<ExtensionCustomTab>,
 }
 
 fn parse_step(value: Value) -> Result<JsStep> {
@@ -942,6 +1100,7 @@ pub enum ExtensionActionMode {
     #[default]
     Single,
     Race,
+    Pipeline,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -958,6 +1117,28 @@ pub struct ExtensionAction {
     pub requests: Vec<String>,
     #[serde(default)]
     pub options: SendOptions,
+}
+
+fn resolve_operation(
+    manifest: &ExtensionManifest,
+    requested: Option<&str>,
+) -> Result<Option<ExtensionAgentOperation>> {
+    if manifest.operations.is_empty() {
+        if requested.is_some() {
+            bail!("extension '{}' does not declare operations", manifest.id);
+        }
+        return Ok(None);
+    }
+    if let Some(id) = requested {
+        return manifest
+            .operations
+            .iter()
+            .find(|operation| operation.id == id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| anyhow!("extension '{}' has no operation '{id}'", manifest.id));
+    }
+    Ok(manifest.operations.first().cloned())
 }
 
 fn merge_json(base: &mut Value, overlay: Value) {

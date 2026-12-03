@@ -203,6 +203,16 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
             Ok(txt(c.delete(&format!("/api/v1/extensions/{id}")).await?))
         }
         "vexor_extension_run" => Ok(txt(c.post("/api/v1/extensions/start", &a).await?)),
+        "vexor_extension_logging" => {
+            if a.get("clear").and_then(|value| value.as_bool()).unwrap_or(false) {
+                Ok(txt(c.post("/api/v1/extensions/logging/clear", &json!({})).await?))
+            } else {
+                let limit = a.get("limit").and_then(|value| value.as_u64()).unwrap_or(200);
+                let offset = a.get("offset").and_then(|value| value.as_u64()).unwrap_or(0);
+                let job = a.get("job_id").and_then(|value| value.as_str()).map(urlencoded).unwrap_or_default();
+                Ok(txt(c.get(&format!("/api/v1/extensions/logging?limit={limit}&offset={offset}&job_id={job}")).await?))
+            }
+        }
         "vexor_extension_status" => {
             if let Some(id) = a.get("id").and_then(|v| v.as_str()) {
                 Ok(txt(c.get(&format!("/api/v1/extensions/jobs/{id}")).await?))
@@ -495,7 +505,8 @@ fn tool_defs() -> Vec<Value> {
                     "required": ["host", "port", "tls"]
                 },
                 "raw_request": { "type": "string", "description": "Complete HTTP/1.1 request, including authentication and any extension placeholders." },
-                "config": { "type": "object", "description": "Optional configuration overlaid on the extension manifest defaults." }
+                "operation": { "type": "string", "description": "Optional operation published by the extension, e.g. differential, full, matrix, horizontal, vertical or unauthenticated." },
+                "config": { "type": "object", "description": "Optional configuration overlaid on the selected operation and extension defaults." }
             },
             "required": ["extension_id", "target", "raw_request"]
         })),
@@ -507,6 +518,15 @@ fn tool_defs() -> Vec<Value> {
             "type": "object",
             "properties": { "id": { "type": "string" } },
             "required": ["id"]
+        })),
+        tool("vexor_extension_logging", "List or clear extension-only requests. These requests are excluded from ordinary HTTP History but remain valid finding evidence by flow id.", json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "default": 200 },
+                "offset": { "type": "integer", "default": 0 },
+                "job_id": { "type": "string" },
+                "clear": { "type": "boolean", "default": false }
+            }
         })),
         tool("vexor_intruder_start", "Start a parameterized Intruder batch request job using §payload§ markers.", json!({
             "type": "object",

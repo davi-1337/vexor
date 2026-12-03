@@ -1,6 +1,6 @@
-# Vexor MCP Tool Reference (41 tools)
+# Vexor MCP Tool Reference (53 tools)
 
-This is the operational catalog for the Vexor MCP server. It documents the exact tool names, arguments, return shapes, preconditions, and gotchas for the 41 tools exposed by `tools/list`.
+This is the operational catalog for the Vexor MCP server. It documents the exact tool names, arguments, return shapes, preconditions, and gotchas for the 53 tools exposed by `tools/list`.
 
 Source of truth in the repository:
 
@@ -29,6 +29,7 @@ If a live client shows a different catalog, call `tools/list`, compare it with t
 - [Intruder](#intruder)
 - [Findings](#findings)
 - [Utility](#utility)
+- [Extensions and active scanners](#extensions-and-active-scanners)
 - [Browser REST endpoints without MCP tools](#browser-rest-endpoints-without-mcp-tools)
 - [Removed and nonexistent features](#removed-and-nonexistent-features)
 - [Related references](#related-references)
@@ -1123,6 +1124,79 @@ Returns:
 Preconditions: none.
 
 Gotchas: line-based diff; whitespace/order changes can produce noisy results. It is a comparison helper, not proof of semantic difference. Summarize the relevant lines instead of dumping huge diffs.
+
+## Extensions and active scanners
+
+Extensions are sandboxed JavaScript state machines executed by the Rust runner. They send real requests only when explicitly started. Their traffic is stored under `source=extension` and is intentionally **not returned by ordinary HTTP History queries**. Use the extension logging tool for that traffic; the flow IDs remain valid evidence for `vexor_findings_create` and can be fetched with `vexor_flow_get`.
+
+| Tool | Arguments | Behavior |
+|---|---|---|
+| `vexor_extensions_list` | none | Embedded/local extensions, manifests, operations, schemas, load errors |
+| `vexor_extensions_reload` | none | Reload `./extensions` and project extensions |
+| `vexor_extension_get` | `id` | Complete editable manifest and JavaScript source |
+| `vexor_extension_validate` | `manifest`, `source` | Parse and validate the `start`/`onResult` contract without traffic |
+| `vexor_extension_save` | `manifest`, `source` | Validate and create/replace a local override |
+| `vexor_extension_duplicate` | `id`, `new_id`, optional `name` | Copy an installed extension as a local override |
+| `vexor_extension_delete` | `id` | Delete only the local manifest/entry; restores embedded defaults |
+| `vexor_extension_run` | `extension_id`, `target`, `raw_request`, optional `operation`, `config` | Start an active extension job |
+| `vexor_extension_status` | optional `id` | List jobs or inspect state, logs, exchanges, `custom_tabs`, `finding_ids` |
+| `vexor_extension_cancel` | `id` | Cancel and close in-flight operations |
+| `vexor_extension_logging` | `limit`, `offset`, optional `job_id`, optional `clear` | List or clear extension-only traffic |
+
+### Operations
+
+A manifest may declare named operations. Inspect `manifest.operations[]` with `vexor_extension_get`; pass the chosen ID as `operation`. Operation defaults merge under the run `config`.
+
+Bundled operations:
+
+- `request-smuggler`: `differential`, `classic`, `full`. `full` includes TE permutations, H2.CL differential leads, connection-state checks and same-connection CL.TE pipeline confirmation.
+- `authorization-matrix`: `matrix`, `horizontal`, `vertical`, `unauthenticated`.
+- `race-condition`: `single-use`, `toctou`, `differential`.
+
+`vexor_extension_run` example:
+
+```json
+{
+  "extension_id": "request-smuggler",
+  "operation": "full",
+  "target": { "host": "target.example", "port": 443, "tls": true },
+  "raw_request": "POST /checkout HTTP/1.1\r\nHost: target.example\r\n\r\nx=y",
+  "config": { "timeout_ms": 4000, "confirmations": 2 }
+}
+```
+
+### Authorization Matrix
+
+The supplied request is the privileged baseline. Object placeholders are `{{value}}`, `{{index}}`, and `{{role}}`. Roles carry injected headers/cookies and an expectation:
+
+```json
+{
+  "extension_id": "authorization-matrix",
+  "operation": "horizontal",
+  "target": { "host": "api.target.example", "port": 443, "tls": true },
+  "raw_request": "GET /accounts/{{value}} HTTP/1.1\r\nHost: api.target.example\r\nCookie: session=ADMIN\r\n\r\n",
+  "config": {
+    "roles": [
+      {
+        "name": "user-b",
+        "expected": "denied",
+        "headers": { "Cookie": "session=USER_B" },
+        "remove_headers": []
+      }
+    ],
+    "variants": ["42"],
+    "confirmations": 2,
+    "similarity_threshold": 90,
+    "deny_statuses": [401, 403, 404]
+  }
+}
+```
+
+Only `expected: "denied"` roles can produce bypass findings. The privileged and repeated role responses must both be allowed and sufficiently similar (or contain the configured success marker). Tokens are never emitted in custom tabs or reports.
+
+### Custom tabs
+
+Extension callbacks may return `tabs: [{ id, title, blocks }]`. Supported block types are `text`, `code`, `key_values`, `table`, and `status`. The Extension Logging desktop tab renders them; MCP clients receive them in the job's `custom_tabs`. This is how Request Smuggler publishes its technique matrix and Authorization Matrix publishes role/object results.
 
 ## Browser REST endpoints without MCP tools
 

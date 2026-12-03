@@ -676,13 +676,52 @@ impl VexorEngine {
         raw_req: &[u8],
         res: &anyhow::Result<crate::http_raw::RawExchange>,
     ) -> Option<FlowId> {
+        self.record_flow(source, target, raw_req, res, None, true)
+    }
+
+    /// Persists extension evidence without publishing it to ordinary HTTP History.
+    pub fn record_extension_flow(
+        &self,
+        job_id: &str,
+        target: &Target,
+        raw_req: &[u8],
+        res: &anyhow::Result<crate::http_raw::RawExchange>,
+    ) -> Option<FlowId> {
+        self.record_flow(
+            FlowSource::Extension,
+            target,
+            raw_req,
+            res,
+            Some(format!("extension:{job_id}")),
+            false,
+        )
+    }
+
+    pub fn extension_flows(&self, limit: usize, offset: usize, job_id: Option<&str>) -> Result<Vec<FlowSummary>> {
+        self.store().list_extension_flows(limit, offset, job_id)
+    }
+
+    pub fn clear_extension_flows(&self) -> Result<()> {
+        self.store().clear_extension_flows()?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(())
+    }
+
+    fn record_flow(
+        &self,
+        source: FlowSource,
+        target: &Target,
+        raw_req: &[u8],
+        res: &anyhow::Result<crate::http_raw::RawExchange>,
+        client: Option<String>,
+        publish_history: bool,
+    ) -> Option<FlowId> {
         let mut req = parse_request(raw_req, target).ok()?;
         if let Ok(exchange) = res {
             if exchange.protocol == crate::http_raw::WireProtocol::Http2 {
                 req.http_version = "HTTP/2".into();
             }
         }
-        let in_scope = self.settings().scope.contains(&req.host, req.port, &req.path, &req.url());
         let mut flow = Flow {
             id: 0,
             uid: uuid::Uuid::new_v4().to_string(),
@@ -698,14 +737,22 @@ impl VexorEngine {
             tags: vec![],
             notes: String::new(),
             highlight: None,
-            client: Some("vexor".into()),
+            client: client.or_else(|| Some("vexor".into())),
         };
         if let Ok(id) = self.store().insert_flow(&flow) {
             flow.id = id;
-            let summary = flow.summary(in_scope);
-            self.uid_to_id.lock().insert(flow.uid.clone(), id);
-            self.summaries.lock().push(summary.clone());
-            self.emit(Event::FlowNew { flow: summary });
+            if publish_history {
+                let in_scope = self
+                    .settings()
+                    .scope
+                    .contains(&flow.request.host, flow.request.port, &flow.request.path, &flow.request.url());
+                let summary = flow.summary(in_scope);
+                self.uid_to_id.lock().insert(flow.uid.clone(), id);
+                self.summaries.lock().push(summary.clone());
+                self.emit(Event::FlowNew { flow: summary });
+            } else {
+                self.emit(Event::ExtensionsChanged);
+            }
             return Some(id);
         }
         None
@@ -1138,6 +1185,10 @@ impl VexorEngine {
     pub fn extension_reload(&self) {
         self.extensions.reload(&self.paths());
         self.emit(Event::ExtensionsChanged);
+    }
+
+    pub fn extension_fingerprint(&self) -> u64 {
+        crate::extension::ExtensionManager::fingerprint(&self.paths())
     }
 
     // --------------------------------------------------------- Browsers

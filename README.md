@@ -20,11 +20,12 @@
   - **Proxy**: Filterable, paginated virtualized HTTP history, Intercept Queue, hierarchical Site Map, and Match & Replace rules.
   - **Repeater & Logger**: Multi-tab byte-exact raw HTTP/1.x replay with Raw, Escaped and Hex byte views, independent CRLF/Content-Length controls, and Safe/Exact Wire modes for request-smuggling and malformed-request testing. Tabs are organized in a searchable, vertically scrollable collection sidebar; closing a tab keeps it saved in its collection. Optional experimental HTTP/2 (ALPN h2 / h2c prior knowledge) is off by default. AI probes can be sent through the Logger without creating tabs; persistent Repeater tabs are reserved for important workflows.
   - **Intruder**: `Sniper`, `BatteringRam`, `Pitchfork`, and `ClusterBomb` attacks using `§payload§` markers, concurrency controls, and response grep matching.
+  - **Customizable Active Extensions**: Sandboxed JavaScript scanners with editable manifests/source, named AI operations, custom result tabs, and a dedicated **Extension Logging** view isolated from HTTP History. Bundled scanners include **Request Smuggler** (CL.TE/TE.CL/TE.TE, H2.CL differentials, pipeline proof, connection-state checks), **Authorization Matrix** for IDOR/BOLA across roles and object variants, and last-byte synchronized **Race Condition + TOCTOU** testing.
   - **Decoder & Comparer**: Smart multi-layer decoder (JWT, URL, Base64, Hex, HTML, Unicode, MD5/SHA hashes) and line-level response diffing.
   - **Themes**: Light theme by default, dark theme, and a persisted custom palette editor.
 - **AI-First Integration**:
-  - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`; exposes projects, browser control, Logger sends, selective Repeater tabs, findings CRUD, and logs.
-  - **Agent Skill**: Ready-to-use skill in [`skill/SKILL.md`](skill/SKILL.md) and [`.agent/skills/vexor/SKILL.md`](.agent/skills/vexor/SKILL.md).
+  - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`; exposes projects, browser control, Logger sends, Repeater tabs, findings CRUD, extension operations/jobs, and extension-only logging.
+  - **Agent Skill**: Ready-to-use skill in [`skill/SKILL.md`](skill/SKILL.md) and [`.agents/skills/vexor/SKILL.md`](.agents/skills/vexor/SKILL.md).
 
 ---
 
@@ -105,8 +106,9 @@ crates/
   vexor-cli/      `vexor-proxy` crate (`vexor` CLI, headless daemon, and MCP launcher)
   vexor-gui/      Cross-platform `egui`/`eframe` desktop application (`vexor-gui`)
 docs/             Release & contributor documentation (`docs/RELEASING.md`)
+extensions/       Default JavaScript extensions, manifests and API documentation
 skill/            Portable AI skill & VQL reference
-.agent/skills/    Workspace-discovered AI skill
+.agents/skills/   Workspace-discovered AI skill
 ```
 
 ## Installing via Cargo

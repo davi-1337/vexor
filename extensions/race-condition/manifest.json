@@ -35,5 +35,38 @@
       "severity": {"type": "string", "title": "Finding severity", "enum": ["low", "medium", "high", "critical"]},
       "exact_wire": {"type": "boolean", "title": "Preserve raw bytes (disable normalization)"}
     }
-  }
+  },
+  "operations": [
+    {
+      "id": "single-use",
+      "description": "Find single-use operations that accept more concurrent successes than configured.",
+      "default_config": {
+        "mode": "single_use",
+        "concurrency": 16,
+        "confirmations": 2
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "toctou",
+      "description": "Test check-then-act windows with synchronized conflicting variants and repeated confirmation.",
+      "default_config": {
+        "mode": "toctou",
+        "concurrency": 16,
+        "confirmations": 2
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    },
+    {
+      "id": "differential",
+      "description": "Detect repeatable race-only response differentials with an explicit opt-in.",
+      "default_config": {
+        "mode": "differential",
+        "concurrency": 16,
+        "confirmations": 2,
+        "report_differential": true
+      },
+      "config_schema": {"type": "object", "properties": {}}
+    }
+  ]
 }

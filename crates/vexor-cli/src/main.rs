@@ -201,6 +201,15 @@ enum ExtensionCmd {
     List,
     Reload,
     Show { id: String },
+    Operations { id: String },
+    Logs {
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     Validate { manifest: PathBuf, source: PathBuf },
     Save { manifest: PathBuf, source: PathBuf },
     Duplicate {
@@ -212,6 +221,9 @@ enum ExtensionCmd {
     Delete { id: String },
     Run {
         extension_id: String,
+        /// Published extension operation, e.g. differential, full or matrix
+        #[arg(long)]
+        operation: Option<String>,
         /// Target URL/host; inferred from --from-flow when omitted
         target: Option<String>,
         /// Raw request file, or '-' for stdin
@@ -502,6 +514,24 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
             ExtensionCmd::Show { id } => {
                 println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/extensions/{id}")).await?)?);
             }
+            ExtensionCmd::Operations { id } => {
+                let document = c.get(&format!("/api/v1/extensions/{id}")).await?;
+                let operations = document
+                    .get("document")
+                    .and_then(|document| document.get("manifest"))
+                    .and_then(|manifest| manifest.get("operations"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                println!("{}", serde_json::to_string_pretty(&operations)?);
+            }
+            ExtensionCmd::Logs { limit, job_id, clear } => {
+                if clear {
+                    println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/logging/clear", &json!({})).await?)?);
+                } else {
+                    let job = job_id.map(|job| format!("&job_id={}", urlencoded(&job))).unwrap_or_default();
+                    println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/extensions/logging?limit={limit}{job}")).await?)?);
+                }
+            }
             ExtensionCmd::Validate { manifest, source } => {
                 let document = extension_document_input(manifest, source)?;
                 println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/validate", &document).await?)?);
@@ -536,7 +566,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
             ExtensionCmd::Cancel { id } => {
                 println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/jobs/{id}/cancel"), &json!({})).await?)?);
             }
-            ExtensionCmd::Run { extension_id, target, file, from_flow, config, wait } => {
+            ExtensionCmd::Run { extension_id, operation, target, file, from_flow, config, wait } => {
                 let (target, raw_request) = extension_request_input(c, target, file, from_flow).await?;
                 let config = match config {
                     Some(value) if value.starts_with('@') => std::fs::read_to_string(&value[1..])?,
@@ -550,7 +580,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 let mut response = c
                     .post(
                         "/api/v1/extensions/start",
-                        &json!({ "extension_id": extension_id, "target": target, "raw_request": raw_request, "config": config }),
+                        &json!({ "extension_id": extension_id, "operation": operation, "target": target, "raw_request": raw_request, "config": config }),
                     )
                     .await?;
                 if wait {

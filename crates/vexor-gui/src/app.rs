@@ -9,12 +9,13 @@ use parking_lot::Mutex;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use vexor_core::events::{Event, ProxyStatus};
-use vexor_core::model::FlowId;
+use vexor_core::model::{FlowId, FlowSource};
 use vexor_core::VexorEngine;
 
 use crate::icons::{draw_logo, icon_button, icon_nav_tab, icon_only_button, inline_icon, live_status_pill, status_dot, Icon};
 use crate::tabs::{
     browsers::BrowsersTabState,
+    extension_logging::ExtensionLoggingState,
     extensions::ExtensionsTabState,
     intruder::IntruderTabState,
     proxy::{ProxySubTab, ProxyTabState},
@@ -30,6 +31,7 @@ pub enum MainTab {
     Repeater,
     Intruder,
     Extensions,
+    ExtensionLogging,
     Browsers,
     Decoder,
     Comparer,
@@ -44,6 +46,7 @@ impl MainTab {
             Self::Repeater,
             Self::Intruder,
             Self::Extensions,
+            Self::ExtensionLogging,
             Self::Browsers,
             Self::Findings,
             Self::Decoder,
@@ -58,6 +61,7 @@ impl MainTab {
             Self::Repeater => "repeater",
             Self::Intruder => "intruder",
             Self::Extensions => "extensions",
+            Self::ExtensionLogging => "extension-logging",
             Self::Browsers => "browsers",
             Self::Findings => "findings",
             Self::Decoder => "decoder",
@@ -72,6 +76,7 @@ impl MainTab {
             "repeater" => Some(Self::Repeater),
             "intruder" => Some(Self::Intruder),
             "extensions" => Some(Self::Extensions),
+            "extension-logging" => Some(Self::ExtensionLogging),
             "browsers" => Some(Self::Browsers),
             "findings" => Some(Self::Findings),
             "decoder" => Some(Self::Decoder),
@@ -87,6 +92,7 @@ impl MainTab {
             Self::Repeater => "Repeater",
             Self::Intruder => "Intruder",
             Self::Extensions => "Extensions",
+            Self::ExtensionLogging => "Extension Logging",
             Self::Browsers => "Browsers",
             Self::Findings => "Findings",
             Self::Decoder => "Decoder",
@@ -101,6 +107,7 @@ impl MainTab {
             Self::Repeater => Icon::Repeater,
             Self::Intruder => Icon::Intruder,
             Self::Extensions => Icon::Sparkles,
+            Self::ExtensionLogging => Icon::History,
             Self::Browsers => Icon::Browsers,
             Self::Findings => Icon::Findings,
             Self::Decoder => Icon::Decoder,
@@ -115,6 +122,7 @@ impl MainTab {
             Self::Repeater => "Persistent raw HTTP requests",
             Self::Intruder => "Parameterized batch testing",
             Self::Extensions => "Sandboxed JavaScript & active scanners",
+            Self::ExtensionLogging => "Requests and custom views emitted by extensions",
             Self::Browsers => "Shared human + AI browsers",
             Self::Findings => "AI-authored security reports",
             Self::Decoder => "Decode and transform payloads",
@@ -124,7 +132,7 @@ impl MainTab {
     }
 
     pub fn resolve_order(saved: &[String]) -> Vec<Self> {
-        let mut order = Vec::with_capacity(9);
+        let mut order = Vec::with_capacity(10);
         for id in saved {
             if let Some(t) = Self::from_id(id) {
                 if !order.contains(&t) {
@@ -163,6 +171,7 @@ pub struct VexorApp {
     pub repeater_state: RepeaterTabState,
     pub intruder_state: IntruderTabState,
     pub extensions_state: ExtensionsTabState,
+    pub extension_logging_state: ExtensionLoggingState,
     pub browsers_state: BrowsersTabState,
     pub tools: ToolsState,
     pub theme_settings: ThemeSettings,
@@ -182,7 +191,11 @@ pub struct VexorApp {
     decoded_frames: Arc<Mutex<HashMap<String, DecodedFrame>>>,
     events_rx: broadcast::Receiver<Event>,
     flows_dirty: bool,
+    extension_logs_dirty: bool,
     last_flow_refresh: Instant,
+    last_extension_refresh: Instant,
+    last_ext_fp: u64,
+    last_ext_fp_check: Instant,
 }
 
 impl VexorApp {
@@ -242,11 +255,14 @@ impl VexorApp {
         let repeater_state = RepeaterTabState::new(&engine);
         let intruder_state = IntruderTabState::default();
         let extensions_state = ExtensionsTabState::new(&engine);
+        let extension_logging_state = ExtensionLoggingState::new(&engine);
         let browsers_state = BrowsersTabState::new(&engine);
         let tools = ToolsState::new(&engine);
         let theme_settings = ThemeSettings::load(&engine.paths().home);
         let tab_order = MainTab::resolve_order(&theme_settings.tab_order);
         let projects = engine.list_projects();
+
+        let last_ext_fp = engine.extension_fingerprint();
 
         Self {
             engine,
@@ -258,6 +274,7 @@ impl VexorApp {
             repeater_state,
             intruder_state,
             extensions_state,
+            extension_logging_state,
             browsers_state,
             tools,
             theme_settings,
@@ -277,7 +294,11 @@ impl VexorApp {
             decoded_frames,
             events_rx,
             flows_dirty: false,
+            extension_logs_dirty: false,
             last_flow_refresh: Instant::now(),
+            last_extension_refresh: Instant::now(),
+            last_ext_fp,
+            last_ext_fp_check: Instant::now(),
         }
     }
 
@@ -314,6 +335,45 @@ impl VexorApp {
         self.notify("Loaded request into Extensions scanner.");
     }
 
+    pub fn configure_extension_from_flow(&mut self, flow_id: FlowId, extension_id: &str, operation: &str) {
+        if let Ok(Some(flow)) = self.engine.get_flow(flow_id) {
+            let target = vexor_core::http_raw::Target::from_request(&flow.request).url_base();
+            let raw = String::from_utf8_lossy(&flow.request.to_raw()).into_owned();
+            self.extensions_state.refresh(&self.engine);
+            self.extensions_state.prepare_extension_scan(extension_id, operation, target, raw);
+            self.tab = MainTab::Extensions;
+            self.notify(format!("Configured {extension_id} / {operation}."));
+        }
+    }
+
+    pub fn run_extension_from_flow(&mut self, flow_id: FlowId, extension_id: &str, operation: &str) {
+        let Ok(Some(flow)) = self.engine.get_flow(flow_id) else {
+            self.toast = Some(format!("Flow #{flow_id} not found"));
+            return;
+        };
+        let target = vexor_core::http_raw::Target::from_request(&flow.request);
+        let raw = String::from_utf8_lossy(&flow.request.to_raw()).into_owned();
+        self.extensions_state.refresh(&self.engine);
+        self.extensions_state.prepare_extension_scan(extension_id, operation, target.url_base(), raw.clone());
+        let request = vexor_core::extension::ExtensionRunRequest {
+            extension_id: extension_id.into(),
+            target,
+            raw_request: raw,
+            operation: Some(operation.into()),
+            config: self.extensions_state.config.clone(),
+        };
+        match self.engine.extension_start(request) {
+            Ok(job) => {
+                self.extension_logging_state.selected_job = Some(job.id.clone());
+                self.extension_logging_state.refresh(&self.engine);
+                self.extensions_state.selected_job = Some(job.id);
+                self.tab = MainTab::ExtensionLogging;
+                self.notify(format!("Running {extension_id} / {operation}."));
+            }
+            Err(error) => self.toast = Some(format!("Extension error: {error:#}")),
+        }
+    }
+
     pub fn handle_inspector_action(&mut self, action: Option<InspectorAction>) {
         let Some(action) = action else { return };
         match action {
@@ -344,6 +404,13 @@ impl VexorApp {
     }
 
     pub fn jump_to_flow(&mut self, flow_id: FlowId) {
+        if let Ok(Some(flow)) = self.engine.get_flow(flow_id) {
+            if flow.source == FlowSource::Extension {
+                self.extension_logging_state.open_flow(&self.engine, flow);
+                self.tab = MainTab::ExtensionLogging;
+                return;
+            }
+        }
         if !self.proxy_state.flows.iter().any(|f| f.id == flow_id) {
             self.proxy_state.query = format!("id:{flow_id}");
             self.proxy_state.offset = 0;
@@ -377,6 +444,7 @@ impl VexorApp {
         self.intruder_state = IntruderTabState::default();
         self.intruder_state.refresh(&self.engine);
         self.extensions_state = ExtensionsTabState::new(&self.engine);
+        self.extension_logging_state = ExtensionLoggingState::new(&self.engine);
         self.browsers_state = BrowsersTabState::new(&self.engine);
         self.tools = ToolsState::new(&self.engine);
         self.browser_textures.clear();
@@ -670,6 +738,7 @@ impl VexorApp {
                     if self.tab == MainTab::Extensions {
                         self.extensions_state.refresh(&self.engine);
                     }
+                    self.extension_logs_dirty = true;
                 }
                 Event::Intruder { .. } => {
                     self.intruder_state.refresh(&self.engine);
@@ -702,6 +771,17 @@ impl VexorApp {
             }
         }
 
+        if self.extension_logs_dirty {
+            self.extension_logs_dirty = false;
+            if self.tab == MainTab::ExtensionLogging {
+                self.extension_logging_state.refresh(&self.engine);
+                self.last_extension_refresh = Instant::now();
+            }
+        }
+        if self.tab == MainTab::ExtensionLogging && self.last_extension_refresh.elapsed() >= Duration::from_millis(250) {
+            self.extension_logging_state.refresh(&self.engine);
+            self.last_extension_refresh = Instant::now();
+        }
         if dirty_flows {
             self.flows_dirty = true;
         }
@@ -737,6 +817,18 @@ impl VexorApp {
                 );
             }
             repaint = true;
+        }
+
+        // Lightweight plug-and-play hot-reload: detect new/edited extensions on disk every 2s.
+        if self.last_ext_fp_check.elapsed() >= Duration::from_secs(2) {
+            self.last_ext_fp_check = Instant::now();
+            let fp = self.engine.extension_fingerprint();
+            if fp != self.last_ext_fp {
+                self.last_ext_fp = fp;
+                self.engine.extension_reload();
+                self.extensions_state.refresh(&self.engine);
+                self.notify("Extensions hot-reloaded from disk.");
+            }
         }
 
         if repaint {
@@ -1120,6 +1212,7 @@ impl eframe::App for VexorApp {
             MainTab::Repeater => crate::tabs::repeater::show(self, ctx),
             MainTab::Intruder => crate::tabs::intruder::show(self, ctx),
             MainTab::Extensions => crate::tabs::extensions::show(self, ctx),
+            MainTab::ExtensionLogging => crate::tabs::extension_logging::show(self, ctx),
             MainTab::Browsers => crate::tabs::browsers::show(self, ctx),
             MainTab::Decoder => crate::tabs::tools::show_decoder(self, ctx),
             MainTab::Comparer => crate::tabs::tools::show_comparer(self, ctx),

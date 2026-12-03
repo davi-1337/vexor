@@ -138,6 +138,8 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/extensions/reload", post(reload_extensions))
         .route("/api/v1/extensions/validate", post(validate_extension))
         .route("/api/v1/extensions/start", post(start_extension))
+        .route("/api/v1/extensions/logging", get(list_extension_logging))
+        .route("/api/v1/extensions/logging/clear", post(clear_extension_logging))
         .route("/api/v1/extensions/:id", get(get_extension_document).put(save_extension).delete(delete_extension))
         .route("/api/v1/extensions/jobs", get(list_extension_jobs))
         .route("/api/v1/extensions/jobs/:id", get(get_extension_job))
@@ -634,6 +636,36 @@ async fn delete_extension(State(s): State<AppState>, Path(id): Path<String>) -> 
         "extensions": s.engine.extension_list(),
         "errors": s.engine.extension_load_errors(),
     })))
+}
+
+#[derive(Deserialize)]
+struct ExtensionLoggingQuery {
+    #[serde(default = "default_extension_log_limit")]
+    limit: usize,
+    #[serde(default)]
+    offset: usize,
+    job_id: Option<String>,
+}
+
+fn default_extension_log_limit() -> usize {
+    200
+}
+
+async fn list_extension_logging(
+    State(s): State<AppState>,
+    Query(query): Query<ExtensionLoggingQuery>,
+) -> ApiResult<Value> {
+    let flows = s.engine.extension_flows(
+        query.limit.clamp(1, 500),
+        query.offset,
+        query.job_id.as_deref(),
+    )?;
+    Ok(Json(json!({ "flows": flows })))
+}
+
+async fn clear_extension_logging(State(s): State<AppState>) -> ApiResult<Value> {
+    s.engine.clear_extension_flows()?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn start_extension(State(s): State<AppState>, Json(request): Json<ExtensionRunRequest>) -> ApiResult<Value> {

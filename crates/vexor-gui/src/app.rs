@@ -760,6 +760,16 @@ impl VexorApp {
                     self.reload_project_state(ctx);
                     dirty_flows = false;
                 }
+                Event::ExtensionNotify { extension_id, message } => {
+                    self.notify(format!("[{extension_id}] {message}"));
+                }
+                Event::ExtensionNavigate { target } => {
+                    if let Some(tab) = MainTab::from_id(target.trim()) {
+                        self.tab = tab;
+                    } else if let Some(fid) = target.trim().strip_prefix("flow:").and_then(|s| s.parse::<FlowId>().ok()) {
+                        self.jump_to_flow(fid);
+                    }
+                }
                 Event::Log { entry } => {
                     if entry.level == "error" {
                         if entry.source == "project" {

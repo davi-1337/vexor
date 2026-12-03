@@ -33,6 +33,8 @@ pub enum Event {
     BrowserDialog { browser: String, tab: String, kind: String, message: String, url: String },
     RepeaterChanged,
     ExtensionsChanged,
+    ExtensionNotify { extension_id: String, message: String },
+    ExtensionNavigate { target: String },
     Intruder { job: JobStatus },
     SettingsChanged,
     ProjectChanged { project: String },

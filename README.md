@@ -29,6 +29,22 @@
 
 ---
 
+## Screenshots
+
+### Repeater, collections, and workspace tabs
+
+Raw byte-exact requests, persistent Repeater collections, Safe/Exact-wire modes, HTTP/2, and extension tabs in the desktop workspace.
+
+![Vexor Repeater workspace with collections and workspace tabs](docs/images/repeater.png)
+
+### Managed browsers with live proxy traffic
+
+A shared human + AI headless browser session with its own proxy port, project profile, live viewport, and browser-attributed flows.
+
+![Vexor managed browser viewport and live proxy traffic](docs/images/browsers.png)
+
+---
+
 ## Requirements
 
 - **Rust** 1.80+

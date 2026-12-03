@@ -1,18 +1,26 @@
-//! Native Tern Surface Protocol (TSP v1) dashboard and scrollback renderer for Vexor.
+//! Native Tern Surface Protocol (TSP) dashboard and scrollback renderer for Vexor.
 //!
-//! Speaks the official Stencil Tern Surface Protocol (`ESC _ tsp;... ESC \`)
-//! following the Designing Views guide (`Font::Sans`, flat 4-tile `stats` strip,
-//! underline `tabs`, full-width selectable `table` beside a `48ch` detail `card`,
-//! `danger` confirm strip in the `dock`), with an automatic plain-text fallback
-//! when executed outside Tern.
+//! Built directly on Stencil's official `tern-sdk` following the Designing Views guide:
+//! - Head row with project/proxy status badges, Toggle Intercept, and Refresh
+//! - Flat 4-tile `stats` strip (Flows, Intercept Queue, Findings, Browsers)
+//! - Underline `tabs` (History, Findings, Extensions, Browsers)
+//! - Full-width selectable `table` beside a `44ch–56ch` detail `card` with primary action
+//!   and `danger` confirm strip in the dock
+//! - Automatic plain-text fallback when executed outside Tern
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Value};
+use tern_sdk::{
+    nodes, spans,
+    ui::{
+        self, BadgeSpec, Bound, Column, Extent, Node, StatItem, TableRow, Text, TextAlign,
+        TextCell, Tone, View,
+    },
+    Font, Input, Options, Session, SurfaceOptions,
+};
 use vexor_server::client::{urlencoded, VexorClient};
-
-use crate::tsp::{TspInput, TspSession, WireNode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -51,6 +59,18 @@ impl Page {
         let n = Self::ALL.len();
         Self::ALL[(self.index() + if back { n - 1 } else { 1 }) % n]
     }
+}
+
+#[derive(Clone, Debug)]
+enum Msg {
+    Page(String),
+    Select(Page, String),
+    Refresh,
+    ToggleIntercept,
+    Act(Page, String),
+    Ask(Page, String),
+    Confirm,
+    Keep,
 }
 
 #[derive(Clone, Debug)]
@@ -124,32 +144,36 @@ pub struct TernDash {
     error: Option<String>,
 }
 
-fn method_tone(method: &str) -> &'static str {
+fn mono(v: impl Into<String>) -> Text {
+    ui::span(v).style("mono").into()
+}
+
+fn method_tone(method: &str) -> Tone {
     match method {
-        "GET" => "accent",
-        "POST" => "success",
-        "PUT" | "PATCH" => "warning",
-        "DELETE" => "error",
-        _ => "neutral",
+        "GET" => Tone::Accent,
+        "POST" => Tone::Success,
+        "PUT" | "PATCH" => Tone::Warning,
+        "DELETE" => Tone::Error,
+        _ => Tone::Neutral,
     }
 }
 
-fn status_tone(status: Option<u16>) -> &'static str {
+fn status_tone(status: Option<u16>) -> Tone {
     match status {
-        Some(200..=299) => "success",
-        Some(300..=399) => "accent",
-        Some(400..=499) => "warning",
-        Some(500..=599) => "error",
-        _ => "neutral",
+        Some(200..=299) => Tone::Success,
+        Some(300..=399) => Tone::Accent,
+        Some(400..=499) => Tone::Warning,
+        Some(500..=599) => Tone::Error,
+        _ => Tone::Neutral,
     }
 }
 
-fn severity_tone(sev: &str) -> &'static str {
+fn severity_tone(sev: &str) -> Tone {
     match sev.to_ascii_lowercase().as_str() {
-        "critical" | "high" => "error",
-        "medium" => "warning",
-        "low" => "accent",
-        _ => "neutral",
+        "critical" | "high" => Tone::Error,
+        "medium" => Tone::Warning,
+        "low" => Tone::Accent,
+        _ => Tone::Neutral,
     }
 }
 
@@ -295,614 +319,552 @@ impl TernDash {
         }
     }
 
-    async fn toggle_intercept(&mut self, client: &VexorClient) {
-        let next = !self.intercept_on;
-        match client
-            .post(
-                "/api/v1/intercept/toggle",
-                &json!({ "requests": next, "responses": false }),
-            )
-            .await
-        {
-            Ok(_) => {
-                self.intercept_on = next;
-                self.note = if next {
-                    "Intercept ON".into()
-                } else {
-                    "Intercept OFF (Forwarding)".into()
-                };
-            }
-            Err(e) => self.note = format!("Intercept error: {e}"),
-        }
-    }
-
-    async fn act_selected(&mut self, client: &VexorClient) {
-        let Some(id) = self.selected[self.page.index()].clone() else {
-            return;
-        };
-        match self.page {
-            Page::History => {
-                if let Ok(fid) = id.parse::<i64>() {
-                    match client
-                        .post("/api/v1/repeater/tabs", &json!({ "flow_id": fid }))
-                        .await
-                    {
-                        Ok(_) => self.note = format!("Sent flow #{fid} to Repeater"),
-                        Err(e) => self.note = format!("Repeater error: {e}"),
-                    }
+    async fn apply_msg(&mut self, msg: Msg, client: &VexorClient) {
+        match msg {
+            Msg::Page(id) => {
+                if let Some(p) = Page::from_id(&id) {
+                    self.page = p;
                 }
             }
-            Page::Extensions => match client.post("/api/v1/extensions/reload", &json!({})).await {
-                Ok(_) => {
-                    self.refresh(client).await;
-                    self.note = "Reloaded extensions from disk".into();
-                }
-                Err(e) => self.note = format!("Reload error: {e}"),
-            },
-            Page::Findings | Page::Browsers => {
+            Msg::Select(page, id) => self.select(page, &id),
+            Msg::Refresh => {
                 self.refresh(client).await;
                 self.note = "Refreshed".into();
             }
-        }
-    }
-
-    async fn confirm_risk(&mut self, client: &VexorClient) {
-        let Some((page, id)) = self.confirming.take() else {
-            return;
-        };
-        let res = match page {
-            Page::History => client.delete(&format!("/api/v1/flows/{id}")).await,
-            Page::Findings => client.delete(&format!("/api/v1/findings/{id}")).await,
-            Page::Browsers => client.delete(&format!("/api/v1/browsers/{id}")).await,
-            Page::Extensions => Ok(Value::Null),
-        };
-        match res {
-            Ok(_) => {
-                self.note = format!("Completed action on {id}");
-                self.refresh(client).await;
+            Msg::ToggleIntercept => {
+                let next = !self.intercept_on;
+                match client
+                    .post(
+                        "/api/v1/intercept/toggle",
+                        &json!({ "requests": next, "responses": false }),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        self.intercept_on = next;
+                        self.note = if next {
+                            "Intercept ON".into()
+                        } else {
+                            "Intercept OFF (Forwarding)".into()
+                        };
+                    }
+                    Err(e) => self.note = format!("Intercept error: {e}"),
+                }
             }
-            Err(e) => self.note = format!("Action failed: {e}"),
+            Msg::Act(page, id) => match page {
+                Page::History => {
+                    if let Ok(fid) = id.parse::<i64>() {
+                        match client
+                            .post("/api/v1/repeater/tabs", &json!({ "flow_id": fid }))
+                            .await
+                        {
+                            Ok(_) => self.note = format!("Sent flow #{fid} to Repeater"),
+                            Err(e) => self.note = format!("Repeater error: {e}"),
+                        }
+                    }
+                }
+                Page::Extensions => {
+                    match client.post("/api/v1/extensions/reload", &json!({})).await {
+                        Ok(_) => {
+                            self.refresh(client).await;
+                            self.note = "Reloaded extensions from disk".into();
+                        }
+                        Err(e) => self.note = format!("Reload error: {e}"),
+                    }
+                }
+                Page::Findings | Page::Browsers => {
+                    self.refresh(client).await;
+                    self.note = "Refreshed".into();
+                }
+            },
+            Msg::Ask(page, id) => {
+                if self.risk(page, &id).is_some() {
+                    self.confirming = Some((page, id));
+                }
+            }
+            Msg::Confirm => {
+                let Some((page, id)) = self.confirming.take() else {
+                    return;
+                };
+                let res = match page {
+                    Page::History => client.delete(&format!("/api/v1/flows/{id}")).await,
+                    Page::Findings => client.delete(&format!("/api/v1/findings/{id}")).await,
+                    Page::Browsers => client.delete(&format!("/api/v1/browsers/{id}")).await,
+                    Page::Extensions => Ok(Value::Null),
+                };
+                match res {
+                    Ok(_) => {
+                        self.note = format!("Completed action on {id}");
+                        self.refresh(client).await;
+                    }
+                    Err(e) => self.note = format!("Action failed: {e}"),
+                }
+            }
+            Msg::Keep => self.confirming = None,
         }
     }
 
-    /// Builds the official TSP v1 `main` and `dock` node trees.
-    pub fn build_tsp_view(&self) -> (Vec<WireNode>, Vec<WireNode>) {
-        let mut main = vec![self.head_node(), self.stats_node(), self.nav_node()];
+    fn act_selected_msg(&self) -> Option<Msg> {
+        let id = self.selected[self.page.index()].clone()?;
+        Some(Msg::Act(self.page, id))
+    }
+
+    fn view(&self, plain: bool) -> View<Msg> {
+        let mut main = nodes![self.head(), self.stats().key("stats"), self.nav()];
         if let Some(err) = &self.error {
             main.push(
-                WireNode::new("err", "card")
-                    .prop("tone", json!("error"))
-                    .prop("head", json!("Vexor API unreachable"))
-                    .child(WireNode::new("err_txt", "text").prop("text", json!(err))),
+                ui::card()
+                    .key("err")
+                    .tone(Tone::Error)
+                    .head("Vexor API unreachable")
+                    .child(ui::text(err.clone()).key("err_txt"))
+                    .into(),
             );
         } else {
-            main.push(self.body_node());
+            main.push(self.body(plain));
         }
 
-        let mut dock = Vec::new();
+        let mut dock: Vec<Node<Msg>> = Vec::new();
         if let Some((page, id)) = &self.confirming {
             if let Some(risk) = self.risk(*page, id) {
-                dock.push(confirm_node(&risk));
+                dock.push(confirm_card(&risk).into());
             }
         }
-        dock.push(self.legend_node());
-        (main, dock)
+        dock.push(self.legend().into());
+        View::new().main(main).dock(dock)
     }
 
-    /// Clean plain-text rendering for terminals that do not support TSP.
-    pub fn render_plain(&self) -> String {
-        let mut out = String::new();
-        let status = if self.proxy_running { "ACTIVE" } else { "OFFLINE" };
-        let intercept = if self.intercept_on { "INTERCEPT ON" } else { "FORWARDING" };
-        out.push_str(&format!(
-            "Vexor  [{}]  Proxy: {} ({})  {}\n",
-            self.project, self.proxy_listen, status, intercept
-        ));
-        out.push_str(&format!(
-            "Stats: {} flows ({} visible) · {} intercept · {} findings · {} extensions · {} browsers\n",
-            self.total_flows,
-            self.flows.len(),
-            self.intercept_pending,
-            self.findings.len(),
-            self.extensions.len(),
-            self.browsers.len()
-        ));
-        out.push_str(&"-".repeat(88));
-        out.push('\n');
-
-        if let Some(err) = &self.error {
-            out.push_str(&format!("ERROR: {err}\n"));
-            return out;
-        }
-
-        match self.page {
-            Page::History => {
-                out.push_str("History:\n");
-                if self.flows.is_empty() {
-                    out.push_str("  (no flows captured yet)\n");
-                }
-                for f in &self.flows {
-                    let st = f.status.map(|s| s.to_string()).unwrap_or_else(|| "...".into());
-                    out.push_str(&format!(
-                        "  #{:<5} {:<7} {:<24} {:<32} {:>3}  {:>8}  {:>5.0}ms\n",
-                        f.id,
-                        f.method,
-                        f.host,
-                        f.path,
-                        st,
-                        format_bytes(f.resp_len),
-                        f.duration_ms
-                    ));
-                }
-            }
-            Page::Findings => {
-                out.push_str("Findings:\n");
-                if self.findings.is_empty() {
-                    out.push_str("  (no findings recorded)\n");
-                }
-                for f in &self.findings {
-                    out.push_str(&format!(
-                        "  [{:<8}] {} ({} flows)\n",
-                        f.severity.to_uppercase(),
-                        f.title,
-                        f.flow_count
-                    ));
-                }
-            }
-            Page::Extensions => {
-                out.push_str("Extensions:\n");
-                for e in &self.extensions {
-                    let origin = if e.builtin { "BUILT-IN" } else { "LOCAL" };
-                    out.push_str(&format!(
-                        "  {:<24} v{:<8} [{:<8}] ops: {}\n",
-                        e.name,
-                        e.version,
-                        origin,
-                        if e.operations.is_empty() {
-                            "default".into()
-                        } else {
-                            e.operations.join(", ")
-                        }
-                    ));
-                }
-            }
-            Page::Browsers => {
-                out.push_str("Browsers:\n");
-                if self.browsers.is_empty() {
-                    out.push_str("  (no headless browsers running)\n");
-                }
-                for b in &self.browsers {
-                    out.push_str(&format!(
-                        "  {:<6} {:<18} 127.0.0.1:{:<5} {}\n",
-                        b.id, b.name, b.proxy_port, b.active_url
-                    ));
-                }
-            }
-        }
-        out
-    }
-
-    fn head_node(&self) -> WireNode {
+    fn head(&self) -> ui::Row<Msg> {
         let meta = if self.query.is_empty() {
             format!("{} · {}", self.project, self.proxy_listen)
         } else {
             format!("{} · {} · VQL: {}", self.project, self.proxy_listen, self.query)
         };
-        let title = WireNode::new("title", "text").prop(
-            "spans",
-            json!([
-                { "text": "Vexor", "style": "title" },
-                { "text": format!("  {meta}"), "style": "muted" }
-            ]),
-        );
-        let proxy_badge = WireNode::new("proxy_badge", "badge")
-            .prop("text", json!(if self.proxy_running { "Proxy Active" } else { "Proxy Offline" }))
-            .prop("tone", json!(if self.proxy_running { "success" } else { "error" }));
-        let intercept_btn = WireNode::new("btn_intercept", "button")
-            .prop("text", json!(if self.intercept_on { "Intercept ON" } else { "Forwarding" }))
-            .prop("variant", json!(if self.intercept_on { "primary" } else { "quiet" }))
-            .prop("keys", json!(["i"]));
-        let refresh_btn = WireNode::new("btn_refresh", "button")
-            .prop("text", json!("Refresh"))
-            .prop("icon", json!("repeat"))
-            .prop("keys", json!(["r"]));
+        let title = ui::text(spans![
+            ui::span("Vexor").style("title"),
+            " ",
+            ui::span(meta).style("muted"),
+        ])
+        .key("title");
 
-        WireNode::new("head", "row")
-            .prop("justify", json!("between"))
-            .prop("align", json!("center"))
+        let proxy_badge = if self.proxy_running {
+            ui::badge("Proxy Active").tone(Tone::Success)
+        } else {
+            ui::badge("Proxy Offline").tone(Tone::Error)
+        };
+        let intercept_btn = ui::button(if self.intercept_on {
+            "Intercept ON"
+        } else {
+            "Forwarding"
+        })
+        .key("intercept")
+        .variant(if self.intercept_on { "primary" } else { "quiet" })
+        .keys(["i"])
+        .on_click(Msg::ToggleIntercept);
+        let refresh = ui::button("Refresh")
+            .key("refresh")
+            .icon("repeat")
+            .keys(["r"])
+            .on_click(Msg::Refresh);
+
+        ui::row()
+            .key("head")
+            .justify("between")
+            .align("center")
             .child(title)
             .child(
-                WireNode::new("head_end", "row")
-                    .prop("gap", json!("sm"))
-                    .prop("align", json!("center"))
-                    .children(vec![proxy_badge, intercept_btn, refresh_btn]),
+                ui::row()
+                    .key("end")
+                    .gap("sm")
+                    .align("center")
+                    .children(nodes![proxy_badge.key("proxy_status"), intercept_btn, refresh]),
             )
     }
 
-    fn stats_node(&self) -> WireNode {
-        let items = json!([
-            {
-                "label": "Flows",
-                "value": self.total_flows.to_string(),
-                "sub": format!("{} visible", self.flows.len())
-            },
-            {
-                "label": "Intercept",
-                "value": self.intercept_pending.to_string(),
-                "sub": if self.intercept_on { "paused live" } else { "forwarding" },
-                "tone": if self.intercept_on || self.intercept_pending > 0 { "warning" } else { "neutral" }
-            },
-            {
-                "label": "Findings",
-                "value": self.findings.len().to_string(),
-                "sub": "security reports",
-                "tone": if self.findings.is_empty() { "neutral" } else { "error" }
-            },
-            {
-                "label": "Browsers",
-                "value": self.browsers.len().to_string(),
-                "sub": format!("{} extensions", self.extensions.len())
-            }
-        ]);
-        WireNode::new("stats", "stats").prop("items", items)
+    fn stats(&self) -> ui::Stats<Msg> {
+        let mut intercept_stat = StatItem::new("Intercept", self.intercept_pending.to_string())
+            .sub(if self.intercept_on { "paused live" } else { "forwarding" });
+        if self.intercept_pending > 0 || self.intercept_on {
+            intercept_stat = intercept_stat.tone(Tone::Warning);
+        }
+
+        let mut findings_stat = StatItem::new("Findings", self.findings.len().to_string())
+            .sub("security reports");
+        if !self.findings.is_empty() {
+            findings_stat = findings_stat.tone(Tone::Error);
+        }
+
+        ui::stats([
+            StatItem::new("Flows", self.total_flows.to_string())
+                .sub(format!("{} visible", self.flows.len())),
+            intercept_stat,
+            findings_stat,
+            StatItem::new("Browsers", self.browsers.len().to_string())
+                .sub(format!("{} extensions", self.extensions.len())),
+        ])
     }
 
-    fn nav_node(&self) -> WireNode {
-        WireNode::new("nav", "tabs")
-            .prop("active", json!(self.page.id()))
-            .prop(
-                "tabs",
-                json!([
-                    { "id": "history", "label": format!("History ({})", self.flows.len()) },
-                    { "id": "findings", "label": format!("Findings ({})", self.findings.len()) },
-                    { "id": "extensions", "label": format!("Extensions ({})", self.extensions.len()) },
-                    { "id": "browsers", "label": format!("Browsers ({})", self.browsers.len()) }
-                ]),
-            )
+    fn nav(&self) -> ui::Tabs<Msg> {
+        let count = |n: usize| ui::span(n.to_string()).style("muted");
+        ui::tabs()
+            .key("nav")
+            .active(self.page.id())
+            .tab("history", spans!["History ", count(self.flows.len())])
+            .tab("findings", spans!["Findings ", count(self.findings.len())])
+            .tab("extensions", spans!["Extensions ", count(self.extensions.len())])
+            .tab("browsers", spans!["Browsers ", count(self.browsers.len())])
+            .on_select(|id| Msg::Page(id.to_owned()))
     }
 
-    fn body_node(&self) -> WireNode {
+    fn body(&self, plain: bool) -> Node<Msg> {
         let selected = self.selected[self.page.index()].as_deref();
-        let (table, detail) = match self.page {
+        let (table, detail): (Node<Msg>, Option<ui::Card<Msg>>) = match self.page {
             Page::History => (
-                self.history_table_node(),
+                self.history_table().into(),
                 selected
                     .and_then(|id| self.flows.iter().find(|f| f.id.to_string() == id))
-                    .map(flow_card_node),
+                    .map(flow_card),
             ),
             Page::Findings => (
-                self.findings_table_node(),
+                self.findings_table().into(),
                 selected
                     .and_then(|id| self.findings.iter().find(|f| f.id == id))
-                    .map(finding_card_node),
+                    .map(finding_card),
             ),
             Page::Extensions => (
-                self.extensions_table_node(),
+                self.extensions_table().into(),
                 selected
                     .and_then(|id| self.extensions.iter().find(|e| e.id == id))
-                    .map(extension_card_node),
+                    .map(extension_card),
             ),
             Page::Browsers => (
-                self.browsers_table_node(),
+                self.browsers_table().into(),
                 selected
                     .and_then(|id| self.browsers.iter().find(|b| b.id == id))
-                    .map(browser_card_node),
+                    .map(browser_card),
             ),
         };
 
-        let Some(card) = detail else {
-            return table;
-        };
-        WireNode::new("body", "row")
-            .prop("gap", json!("md"))
-            .prop("align", json!("start"))
-            .child(WireNode::new("table_col", "col").prop("grow", json!(1.0)).child(table))
-            .child(
-                WireNode::new("detail_col", "col")
-                    .prop("width", json!({ "min": "44ch", "max": "56ch" }))
-                    .child(card),
-            )
-    }
-
-    fn history_table_node(&self) -> WireNode {
-        let rows: Vec<Value> = self
-            .flows
-            .iter()
-            .map(|f| {
-                let st_text = f.status.map(|s| s.to_string()).unwrap_or_else(|| "...".into());
-                json!({
-                    "id": f.id.to_string(),
-                    "cells": {
-                        "id": f.id.to_string(),
-                        "method": { "badge": f.method, "tone": method_tone(&f.method) },
-                        "host": f.host,
-                        "path": f.path,
-                        "status": { "badge": st_text, "tone": status_tone(f.status) },
-                        "len": format_bytes(f.resp_len),
-                        "ms": format!("{:.0} ms", f.duration_ms),
-                    }
-                })
-            })
-            .collect();
-        let mut t = WireNode::new("history_table", "table")
-            .prop("selectable", json!(true))
-            .prop("empty", json!("No HTTP flows captured yet."))
-            .prop(
-                "columns",
-                json!([
-                    { "key": "id", "label": "#", "align": "end", "mono": true, "priority": 3 },
-                    { "key": "method", "label": "Method", "priority": 4 },
-                    { "key": "host", "label": "Host", "mono": true, "priority": 4 },
-                    { "key": "path", "label": "Path", "grow": 1.0, "mono": true, "priority": 10 },
-                    { "key": "status", "label": "Status", "align": "end", "priority": 5 },
-                    { "key": "len", "label": "Length", "align": "end", "mono": true, "priority": 2 },
-                    { "key": "ms", "label": "Time", "align": "end", "mono": true, "priority": 1 }
-                ]),
-            )
-            .prop("rows", json!(rows));
-        if let Some(sel) = &self.selected[Page::History.index()] {
-            t = t.prop("selected", json!(sel));
+        let mut parts: Vec<Node<Msg>> = nodes![
+            ui::col()
+                .key("list")
+                .gap("sm")
+                .grow(1.0)
+                .basis(0.0)
+                .child(table)
+        ];
+        if let Some(card) = detail {
+            parts.push(
+                card.key("detail")
+                    .min(Bound::w(Extent::Ch(44.0)))
+                    .max(Bound::w(Extent::Ch(56.0)))
+                    .into(),
+            );
         }
-        t
-    }
-
-    fn findings_table_node(&self) -> WireNode {
-        let rows: Vec<Value> = self
-            .findings
-            .iter()
-            .map(|f| {
-                json!({
-                    "id": f.id,
-                    "cells": {
-                        "sev": { "badge": f.severity.to_uppercase(), "tone": severity_tone(&f.severity) },
-                        "title": f.title,
-                        "flows": f.flow_count.to_string(),
-                    }
-                })
-            })
-            .collect();
-        let mut t = WireNode::new("findings_table", "table")
-            .prop("selectable", json!(true))
-            .prop("empty", json!("No security findings recorded yet."))
-            .prop(
-                "columns",
-                json!([
-                    { "key": "sev", "label": "Severity", "priority": 5 },
-                    { "key": "title", "label": "Title", "grow": 1.0, "priority": 10 },
-                    { "key": "flows", "label": "Flows", "align": "end", "mono": true, "priority": 2 }
-                ]),
-            )
-            .prop("rows", json!(rows));
-        if let Some(sel) = &self.selected[Page::Findings.index()] {
-            t = t.prop("selected", json!(sel));
-        }
-        t
-    }
-
-    fn extensions_table_node(&self) -> WireNode {
-        let rows: Vec<Value> = self
-            .extensions
-            .iter()
-            .map(|e| {
-                json!({
-                    "id": e.id,
-                    "cells": {
-                        "name": e.name,
-                        "ver": format!("v{}", e.version),
-                        "src": { "badge": if e.builtin { "BUILT-IN" } else { "LOCAL" }, "tone": if e.builtin { "success" } else { "warning" } },
-                        "ops": e.operations.len().to_string(),
-                    }
-                })
-            })
-            .collect();
-        let mut t = WireNode::new("extensions_table", "table")
-            .prop("selectable", json!(true))
-            .prop("empty", json!("No extensions loaded."))
-            .prop(
-                "columns",
-                json!([
-                    { "key": "name", "label": "Extension", "grow": 1.0, "priority": 10 },
-                    { "key": "ver", "label": "Version", "mono": true, "priority": 3 },
-                    { "key": "src", "label": "Origin", "priority": 4 },
-                    { "key": "ops", "label": "Ops", "align": "end", "mono": true, "priority": 2 }
-                ]),
-            )
-            .prop("rows", json!(rows));
-        if let Some(sel) = &self.selected[Page::Extensions.index()] {
-            t = t.prop("selected", json!(sel));
-        }
-        t
-    }
-
-    fn browsers_table_node(&self) -> WireNode {
-        let rows: Vec<Value> = self
-            .browsers
-            .iter()
-            .map(|b| {
-                json!({
-                    "id": b.id,
-                    "cells": {
-                        "id": { "text": b.id, "dot": "success" },
-                        "name": b.name,
-                        "url": if b.active_url.is_empty() { "about:blank" } else { &b.active_url },
-                        "port": b.proxy_port.to_string(),
-                    }
-                })
-            })
-            .collect();
-        let mut t = WireNode::new("browsers_table", "table")
-            .prop("selectable", json!(true))
-            .prop("empty", json!("No headless browsers running."))
-            .prop(
-                "columns",
-                json!([
-                    { "key": "id", "label": "ID", "mono": true, "priority": 4 },
-                    { "key": "name", "label": "Name", "priority": 5 },
-                    { "key": "url", "label": "Active URL", "grow": 1.0, "mono": true, "priority": 10 },
-                    { "key": "port", "label": "Proxy Port", "align": "end", "mono": true, "priority": 3 }
-                ]),
-            )
-            .prop("rows", json!(rows));
-        if let Some(sel) = &self.selected[Page::Browsers.index()] {
-            t = t.prop("selected", json!(sel));
-        }
-        t
-    }
-
-    fn legend_node(&self) -> WireNode {
-        let keys = if self.confirming.is_some() {
-            json!([
-                { "text": "enter", "style": "key" }, { "text": " confirm  ", "style": "muted" },
-                { "text": "esc", "style": "key" }, { "text": " cancel", "style": "muted" }
-            ])
+        if plain {
+            ui::col().key(self.page.id()).gap("md").children(parts).into()
         } else {
-            json!([
-                { "text": "↑↓", "style": "key" }, { "text": " select  ", "style": "muted" },
-                { "text": "tab", "style": "key" }, { "text": " view  ", "style": "muted" },
-                { "text": "a", "style": "key" }, { "text": " action  ", "style": "muted" },
-                { "text": "i", "style": "key" }, { "text": " intercept  ", "style": "muted" },
-                { "text": "r", "style": "key" }, { "text": " refresh  ", "style": "muted" },
-                { "text": "q", "style": "key" }, { "text": " quit", "style": "muted" }
+            ui::row()
+                .key(self.page.id())
+                .gap("md")
+                .align("start")
+                .children(parts)
+                .into()
+        }
+    }
+
+    fn history_table(&self) -> ui::Table<Msg> {
+        let mut t = ui::table()
+            .key("history_table")
+            .selectable(true)
+            .empty("No HTTP flows captured yet. Route a browser or send traffic through the proxy.")
+            .cols([
+                Column::new("id", "#").align(TextAlign::End).mono(true).priority(3.0),
+                Column::new("method", "Method").priority(4.0),
+                Column::new("host", "Host").mono(true).priority(4.0),
+                Column::new("path", "Path").grow(1.0).mono(true).priority(10.0),
+                Column::new("status", "Status").align(TextAlign::End).priority(5.0),
+                Column::new("len", "Length").align(TextAlign::End).mono(true).priority(2.0),
+                Column::new("ms", "Time").align(TextAlign::End).mono(true).priority(1.0),
             ])
+            .on_select(|id| Msg::Select(Page::History, id.to_owned()));
+
+        if let Some(sel) = &self.selected[Page::History.index()] {
+            t = t.selected(sel.clone());
+        }
+        for f in &self.flows {
+            let status_cell = match f.status {
+                Some(code) => BadgeSpec::new(code.to_string()).tone(status_tone(Some(code))),
+                None => BadgeSpec::new("...").tone(Tone::Neutral),
+            };
+            t = t.row(
+                TableRow::new(f.id.to_string())
+                    .cell("id", f.id.to_string())
+                    .cell("method", BadgeSpec::new(&f.method).tone(method_tone(&f.method)))
+                    .cell("host", TextCell::new(&f.host))
+                    .cell("path", TextCell::new(&f.path))
+                    .cell("status", status_cell)
+                    .cell("len", format_bytes(f.resp_len))
+                    .cell("ms", format!("{:.0} ms", f.duration_ms)),
+            );
+        }
+        t
+    }
+
+    fn findings_table(&self) -> ui::Table<Msg> {
+        let mut t = ui::table()
+            .key("findings_table")
+            .selectable(true)
+            .empty("No security findings recorded yet.")
+            .cols([
+                Column::new("sev", "Severity").priority(5.0),
+                Column::new("title", "Title").grow(1.0).priority(10.0),
+                Column::new("flows", "Flows").align(TextAlign::End).mono(true).priority(2.0),
+            ])
+            .on_select(|id| Msg::Select(Page::Findings, id.to_owned()));
+
+        if let Some(sel) = &self.selected[Page::Findings.index()] {
+            t = t.selected(sel.clone());
+        }
+        for f in &self.findings {
+            t = t.row(
+                TableRow::new(&f.id)
+                    .cell(
+                        "sev",
+                        BadgeSpec::new(f.severity.to_uppercase()).tone(severity_tone(&f.severity)),
+                    )
+                    .cell("title", TextCell::new(&f.title))
+                    .cell("flows", f.flow_count.to_string()),
+            );
+        }
+        t
+    }
+
+    fn extensions_table(&self) -> ui::Table<Msg> {
+        let mut t = ui::table()
+            .key("extensions_table")
+            .selectable(true)
+            .empty("No extensions loaded.")
+            .cols([
+                Column::new("name", "Extension").grow(1.0).priority(10.0),
+                Column::new("ver", "Version").mono(true).priority(3.0),
+                Column::new("src", "Origin").priority(4.0),
+                Column::new("ops", "Ops").align(TextAlign::End).mono(true).priority(2.0),
+            ])
+            .on_select(|id| Msg::Select(Page::Extensions, id.to_owned()));
+
+        if let Some(sel) = &self.selected[Page::Extensions.index()] {
+            t = t.selected(sel.clone());
+        }
+        for e in &self.extensions {
+            t = t.row(
+                TableRow::new(&e.id)
+                    .cell("name", TextCell::new(&e.name))
+                    .cell("ver", format!("v{}", e.version))
+                    .cell(
+                        "src",
+                        if e.builtin {
+                            BadgeSpec::new("BUILT-IN").tone(Tone::Success)
+                        } else {
+                            BadgeSpec::new("LOCAL").tone(Tone::Warning)
+                        },
+                    )
+                    .cell("ops", e.operations.len().to_string()),
+            );
+        }
+        t
+    }
+
+    fn browsers_table(&self) -> ui::Table<Msg> {
+        let mut t = ui::table()
+            .key("browsers_table")
+            .selectable(true)
+            .empty("No headless browsers running. Launch one from `vexor browser launch` or `vexor-gui`.")
+            .cols([
+                Column::new("id", "ID").mono(true).priority(4.0),
+                Column::new("name", "Name").priority(5.0),
+                Column::new("url", "Active URL").grow(1.0).mono(true).priority(10.0),
+                Column::new("port", "Proxy Port").align(TextAlign::End).mono(true).priority(3.0),
+            ])
+            .on_select(|id| Msg::Select(Page::Browsers, id.to_owned()));
+
+        if let Some(sel) = &self.selected[Page::Browsers.index()] {
+            t = t.selected(sel.clone());
+        }
+        for b in &self.browsers {
+            t = t.row(
+                TableRow::new(&b.id)
+                    .cell("id", TextCell::new(&b.id).dot(Tone::Success))
+                    .cell("name", TextCell::new(&b.name))
+                    .cell(
+                        "url",
+                        TextCell::new(if b.active_url.is_empty() {
+                            "about:blank"
+                        } else {
+                            &b.active_url
+                        }),
+                    )
+                    .cell("port", b.proxy_port.to_string()),
+            );
+        }
+        t
+    }
+
+    fn legend(&self) -> ui::Row<Msg> {
+        let key = |k: &'static str| ui::span(k).style("key");
+        let muted = |s: &str| ui::span(s).style("muted");
+        let keys = if self.confirming.is_some() {
+            spans![key("enter"), muted(" confirm  "), key("esc"), muted(" cancel")]
+        } else {
+            spans![
+                key("↑↓"),
+                muted(" select  "),
+                key("tab"),
+                muted(" view  "),
+                key("a"),
+                muted(" action  "),
+                key("i"),
+                muted(" intercept  "),
+                key("r"),
+                muted(" refresh  "),
+                key("q"),
+                muted(" quit"),
+            ]
         };
-        WireNode::new("legend", "row")
-            .prop("justify", json!("between"))
-            .prop("align", json!("center"))
-            .child(WireNode::new("keys", "text").prop("spans", keys))
-            .child(WireNode::new("note", "text").prop("spans", json!([{ "text": self.note, "style": "muted" }])))
+        ui::row()
+            .key("legend")
+            .justify("between")
+            .align("center")
+            .child(ui::text(keys).key("keys"))
+            .child(ui::text(muted(&self.note)).key("note"))
     }
 }
 
-fn flow_card_node(f: &FlowRow) -> WireNode {
-    let st = f.status.map(|s| s.to_string()).unwrap_or_else(|| "pending".into());
-    WireNode::new("detail", "card")
-        .prop("head", json!(format!("Flow #{}", f.id)))
-        .prop("meta", json!(f.host))
-        .prop("end", json!("detail.end"))
-        .child(
-            WireNode::new("detail.end", "button")
-                .prop("text", json!("Send to Repeater"))
-                .prop("variant", json!("primary"))
-                .prop("keys", json!(["a"])),
+fn flow_card(f: &FlowRow) -> ui::Card<Msg> {
+    let status_str = f
+        .status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "pending".into());
+    let kv = ui::kv()
+        .item("Method", ui::span(&f.method).style("strong"))
+        .item("Host", mono(format!("{}://{}", f.scheme, f.host)))
+        .item("Path", mono(&f.path))
+        .item("Status", mono(status_str))
+        .item("Length", mono(format_bytes(f.resp_len)))
+        .item("Latency", mono(format!("{:.1} ms", f.duration_ms)))
+        .item("MIME", mono(if f.mime.is_empty() { "-" } else { &f.mime }))
+        .item("Source", mono(&f.source));
+    ui::card()
+        .head(format!("Flow #{}", f.id))
+        .meta(&f.host)
+        .end(
+            ui::button("Send to Repeater")
+                .key("act")
+                .variant("primary")
+                .keys(["a"])
+                .on_click(Msg::Act(Page::History, f.id.to_string())),
         )
-        .child(WireNode::new("detail_kv", "kv").prop(
-            "items",
-            json!([
-                { "k": "Method", "v": f.method },
-                { "k": "Host", "v": format!("{}://{}", f.scheme, f.host) },
-                { "k": "Path", "v": f.path },
-                { "k": "Status", "v": st },
-                { "k": "Length", "v": format_bytes(f.resp_len) },
-                { "k": "Latency", "v": format!("{:.1} ms", f.duration_ms) },
-                { "k": "MIME", "v": if f.mime.is_empty() { "-" } else { &f.mime } },
-                { "k": "Source", "v": f.source }
-            ]),
-        ))
+        .child(kv.key("kv"))
         .child(
-            WireNode::new("detail_bar", "row").child(
-                WireNode::new("btn_delete", "button")
-                    .prop("text", json!("Delete flow"))
-                    .prop("variant", json!("danger")),
+            ui::row().key("bar").child(
+                ui::button("Delete flow")
+                    .key("del")
+                    .variant("danger")
+                    .on_click(Msg::Ask(Page::History, f.id.to_string())),
             ),
         )
 }
 
-fn finding_card_node(f: &FindingRow) -> WireNode {
-    WireNode::new("detail", "card")
-        .prop("head", json!(f.title))
-        .prop("meta", json!(f.id))
-        .prop("tone", json!(severity_tone(&f.severity)))
-        .child(WireNode::new("detail_kv", "kv").prop(
-            "items",
-            json!([
-                { "k": "Severity", "v": f.severity.to_uppercase() },
-                { "k": "Linked flows", "v": f.flow_count.to_string() },
-                { "k": "Description", "v": f.description },
-                { "k": "Evidence", "v": if f.evidence.is_empty() { "-" } else { &f.evidence } }
-            ]),
-        ))
+fn finding_card(f: &FindingRow) -> ui::Card<Msg> {
+    let kv = ui::kv()
+        .item("Severity", ui::span(f.severity.to_uppercase()).style("strong"))
+        .item("Linked flows", mono(f.flow_count.to_string()))
+        .item("Description", &f.description)
+        .item("Evidence", mono(if f.evidence.is_empty() { "-" } else { &f.evidence }));
+    ui::card()
+        .head(&f.title)
+        .meta(&f.id)
+        .tone(severity_tone(&f.severity))
+        .child(kv.key("kv"))
         .child(
-            WireNode::new("detail_bar", "row").child(
-                WireNode::new("btn_delete", "button")
-                    .prop("text", json!("Delete finding"))
-                    .prop("variant", json!("danger")),
+            ui::row().key("bar").child(
+                ui::button("Delete finding")
+                    .key("del")
+                    .variant("danger")
+                    .on_click(Msg::Ask(Page::Findings, f.id.clone())),
             ),
         )
 }
 
-fn extension_card_node(e: &ExtensionRow) -> WireNode {
+fn extension_card(e: &ExtensionRow) -> ui::Card<Msg> {
     let ops = if e.operations.is_empty() {
         "default".to_string()
     } else {
         e.operations.join(", ")
     };
-    WireNode::new("detail", "card")
-        .prop("head", json!(e.name))
-        .prop("meta", json!(e.id))
-        .prop("end", json!("detail.end"))
-        .child(
-            WireNode::new("detail.end", "button")
-                .prop("text", json!("Reload"))
-                .prop("variant", json!("primary"))
-                .prop("keys", json!(["a"])),
+    let kv = ui::kv()
+        .item("ID", mono(&e.id))
+        .item("Version", mono(&e.version))
+        .item("Origin", if e.builtin { "Built-in" } else { "Local plug-and-play" })
+        .item("Operations", mono(ops))
+        .item("Description", &e.description);
+    ui::card()
+        .head(&e.name)
+        .meta(&e.id)
+        .end(
+            ui::button("Reload")
+                .key("act")
+                .variant("primary")
+                .keys(["a"])
+                .on_click(Msg::Act(Page::Extensions, e.id.clone())),
         )
-        .child(WireNode::new("detail_kv", "kv").prop(
-            "items",
-            json!([
-                { "k": "ID", "v": e.id },
-                { "k": "Version", "v": e.version },
-                { "k": "Origin", "v": if e.builtin { "Built-in" } else { "Local plug-and-play" } },
-                { "k": "Operations", "v": ops },
-                { "k": "Description", "v": e.description }
-            ]),
-        ))
+        .child(kv.key("kv"))
 }
 
-fn browser_card_node(b: &BrowserRow) -> WireNode {
-    WireNode::new("detail", "card")
-        .prop("head", json!(b.name))
-        .prop("meta", json!(b.id))
-        .child(WireNode::new("detail_kv", "kv").prop(
-            "items",
-            json!([
-                { "k": "ID", "v": b.id },
-                { "k": "Proxy Port", "v": format!("127.0.0.1:{}", b.proxy_port) },
-                { "k": "Tabs", "v": b.tab_count.to_string() },
-                { "k": "Profile", "v": b.data_dir },
-                { "k": "Executable", "v": b.executable }
-            ]),
-        ))
+fn browser_card(b: &BrowserRow) -> ui::Card<Msg> {
+    let kv = ui::kv()
+        .item("ID", mono(&b.id))
+        .item("Proxy Port", mono(format!("127.0.0.1:{}", b.proxy_port)))
+        .item("Tabs", mono(b.tab_count.to_string()))
+        .item("Profile", mono(&b.data_dir))
+        .item("Executable", mono(&b.executable));
+    ui::card()
+        .head(&b.name)
+        .meta(&b.id)
+        .child(kv.key("kv"))
         .child(
-            WireNode::new("detail_bar", "row").child(
-                WireNode::new("btn_delete", "button")
-                    .prop("text", json!("Stop browser"))
-                    .prop("variant", json!("danger")),
+            ui::row().key("bar").child(
+                ui::button("Stop browser")
+                    .key("del")
+                    .variant("danger")
+                    .on_click(Msg::Ask(Page::Browsers, b.id.clone())),
             ),
         )
 }
 
-fn confirm_node(risk: &Risk) -> WireNode {
-    WireNode::new("confirm", "card")
-        .prop("tone", json!("error"))
-        .prop("head", json!(risk.ask))
-        .prop("end", json!("confirm.end"))
+fn confirm_card(risk: &Risk) -> ui::Card<Msg> {
+    let buttons = ui::row()
+        .gap("sm")
         .child(
-            WireNode::new("confirm.end", "row")
-                .prop("gap", json!("sm"))
-                .child(
-                    WireNode::new("btn_keep", "button")
-                        .prop("text", json!("Keep"))
-                        .prop("variant", json!("quiet"))
-                        .prop("keys", json!(["esc"])),
-                )
-                .child(
-                    WireNode::new("btn_confirm", "button")
-                        .prop("text", json!(risk.button))
-                        .prop("variant", json!("danger"))
-                        .prop("keys", json!(["enter"])),
-                ),
+            ui::button("Keep")
+                .key("keep")
+                .variant("quiet")
+                .keys(["esc"])
+                .on_click(Msg::Keep),
         )
-        .child(WireNode::new("confirm_txt", "text").prop("text", json!(risk.then)))
+        .child(
+            ui::button(risk.button)
+                .key("go")
+                .variant("danger")
+                .keys(["enter"])
+                .on_click(Msg::Confirm),
+        );
+    ui::card()
+        .key("confirm")
+        .tone(Tone::Error)
+        .head(risk.ask.clone())
+        .end(buttons)
+        .child(ui::text(risk.then).key("t"))
 }
 
 fn parse_flows(val: Option<&Value>) -> Vec<FlowRow> {
@@ -1029,96 +991,67 @@ pub async fn run_tern_ui(
     let tick = Duration::from_millis(interval_ms.max(250));
 
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let Some(mut session) = TspSession::connect("vexor", env!("CARGO_PKG_VERSION"))? else {
-            print!("{}", dash.render_plain());
+        let Some(mut session) = Session::<Msg>::connect(Options::new().app("vexor"))? else {
+            print!("{}", dash.view(true).plain(100));
             return Ok(());
         };
-
         if once {
-            session.open_flow("Vexor")?;
-            let (main, dock) = dash.build_tsp_view();
-            session.render(main, dock)?;
+            let sf = session.open(
+                SurfaceOptions::flow()
+                    .title("Vexor")
+                    .font(Font::Sans)
+                    .listen(false),
+            )?;
+            session.render(sf, dash.view(false))?;
+            session.close_surface(sf, true)?;
             session.close()?;
             return Ok(());
         }
-
-        session.open_screen("Vexor")?;
-        let (main, dock) = dash.build_tsp_view();
-        session.render(main, dock)?;
+        let sf = session.open(SurfaceOptions::screen().title("Vexor").font(Font::Sans))?;
+        session.render(sf, dash.view(false))?;
         let mut next = Instant::now() + tick;
 
         loop {
             let left = next.saturating_duration_since(Instant::now());
-            match session.next_input(left)? {
+            match session.next(Some(left))? {
                 None => {
                     handle.block_on(dash.refresh(&client));
                     next = Instant::now() + tick;
                 }
-                Some(TspInput::Event { kind, node_id, value }) => match (kind.as_str(), node_id.as_str()) {
-                    ("close", _) => break,
-                    ("click", "btn_refresh") => {
-                        handle.block_on(dash.refresh(&client));
-                        dash.note = "Refreshed".into();
+                Some(Input::Msg(msg, _)) => {
+                    handle.block_on(dash.apply_msg(msg, &client));
+                }
+                Some(Input::Key(key)) => {
+                    if key.is("escape") && dash.confirming.is_some() {
+                        dash.confirming = None;
+                    } else if key.is("enter") && dash.confirming.is_some() {
+                        handle.block_on(dash.apply_msg(Msg::Confirm, &client));
+                    } else if key.is("escape") || key.is("q") || key.is("ctrl+c") {
+                        break;
+                    } else if key.is("tab") || key.is("]") {
+                        dash.page = dash.page.turn(false);
+                    } else if key.is("shift+tab") || key.is("[") {
+                        dash.page = dash.page.turn(true);
+                    } else if key.is("up") || key.is("k") {
+                        dash.pick(dash.page, -1);
+                    } else if key.is("down") || key.is("j") {
+                        dash.pick(dash.page, 1);
+                    } else if key.is("r") {
+                        handle.block_on(dash.apply_msg(Msg::Refresh, &client));
                         next = Instant::now() + tick;
-                    }
-                    ("click", "btn_intercept") => handle.block_on(dash.toggle_intercept(&client)),
-                    ("click", "detail.end") => handle.block_on(dash.act_selected(&client)),
-                    ("click", "btn_delete") => {
-                        if let Some(id) = dash.selected[dash.page.index()].clone() {
-                            if dash.risk(dash.page, &id).is_some() {
-                                dash.confirming = Some((dash.page, id));
-                            }
+                    } else if key.is("i") {
+                        handle.block_on(dash.apply_msg(Msg::ToggleIntercept, &client));
+                    } else if key.is("a") {
+                        if let Some(m) = dash.act_selected_msg() {
+                            handle.block_on(dash.apply_msg(m, &client));
                         }
+                    } else {
+                        continue;
                     }
-                    ("click", "btn_confirm") => handle.block_on(dash.confirm_risk(&client)),
-                    ("click", "btn_keep") => dash.confirming = None,
-                    ("select", "nav") => {
-                        if let Some(tab) = value.as_deref().and_then(Page::from_id) {
-                            dash.page = tab;
-                        }
-                    }
-                    ("select", "history_table") => {
-                        if let Some(id) = value {
-                            dash.select(Page::History, &id);
-                        }
-                    }
-                    ("select", "findings_table") => {
-                        if let Some(id) = value {
-                            dash.select(Page::Findings, &id);
-                        }
-                    }
-                    ("select", "extensions_table") => {
-                        if let Some(id) = value {
-                            dash.select(Page::Extensions, &id);
-                        }
-                    }
-                    ("select", "browsers_table") => {
-                        if let Some(id) = value {
-                            dash.select(Page::Browsers, &id);
-                        }
-                    }
-                    _ => continue,
-                },
-                Some(TspInput::Key(k)) => match k.as_str() {
-                    "escape" if dash.confirming.is_some() => dash.confirming = None,
-                    "enter" if dash.confirming.is_some() => handle.block_on(dash.confirm_risk(&client)),
-                    "escape" | "q" | "ctrl+c" => break,
-                    "tab" | "]" => dash.page = dash.page.turn(false),
-                    "shift+tab" | "[" => dash.page = dash.page.turn(true),
-                    "up" | "k" => dash.pick(dash.page, -1),
-                    "down" | "j" => dash.pick(dash.page, 1),
-                    "r" => {
-                        handle.block_on(dash.refresh(&client));
-                        dash.note = "Refreshed".into();
-                        next = Instant::now() + tick;
-                    }
-                    "i" => handle.block_on(dash.toggle_intercept(&client)),
-                    "a" => handle.block_on(dash.act_selected(&client)),
-                    _ => continue,
-                },
+                }
+                Some(Input::Event(_) | Input::Clipboard(_)) => continue,
             }
-            let (main, dock) = dash.build_tsp_view();
-            session.render(main, dock)?;
+            session.render(sf, dash.view(false))?;
         }
 
         session.close()?;
@@ -1194,26 +1127,25 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_tsp_trees_and_plain_fallback_for_all_pages() {
+    fn renders_all_four_pages_and_plain_fallback() {
         let mut d = sample_dash();
         for page in Page::ALL {
             d.page = page;
-            let (main, dock) = d.build_tsp_view();
-            assert_eq!(main.len(), 4); // head, stats, nav, body
-            assert_eq!(dock.len(), 1); // legend
-            let plain = d.render_plain();
-            assert!(plain.contains("Vexor"));
-            assert!(plain.contains("demo-app"));
+            let rendered = d.view(true).plain(100);
+            assert!(rendered.contains("Vexor"));
+            assert!(rendered.contains("demo-app"));
         }
-
         d.page = Page::History;
+        let hist = d.view(true).plain(100);
+        assert!(hist.contains("/v1/users"));
+        assert!(hist.contains("Flow #10"));
+
         d.pick(Page::History, 1);
         assert_eq!(d.selected[Page::History.index()].as_deref(), Some("11"));
 
         d.confirming = Some((Page::History, "11".into()));
-        let (_, dock) = d.build_tsp_view();
-        assert_eq!(dock.len(), 2); // confirm card + legend
-        assert_eq!(dock[0].id, "confirm");
+        let with_confirm = d.view(false).plain(100);
+        assert!(with_confirm.contains("Delete flow #11"));
     }
 
     #[test]

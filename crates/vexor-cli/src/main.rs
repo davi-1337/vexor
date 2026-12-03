@@ -18,7 +18,6 @@ use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 
 mod skills;
 mod tern;
-mod tsp;
 
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]

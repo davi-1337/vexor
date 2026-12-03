@@ -1014,3 +1014,50 @@ fn show_browser_drawer(app: &mut VexorApp, ui: &mut egui::Ui, browser: &BrowserI
         });
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use vexor_core::config::Paths;
+
+    #[test]
+    fn repro_sidebar_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::resolve(Some(temp.path().to_path_buf()), Some("browsers-ui-test"));
+        let engine = VexorEngine::open(paths).unwrap();
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let ctx = egui::Context::default();
+        let _ = crate::fonts::install_fonts(&ctx);
+        let mut app = VexorApp::new(engine, rt, None, ctx.clone());
+        crate::theme::apply_theme(&ctx, &app.theme_settings);
+        app.tab = crate::app::MainTab::Browsers;
+
+        let mut widths = Vec::new();
+        for frame in 0..30 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                show(&mut app, ctx);
+            });
+            let state = egui::panel::PanelState::load(&ctx, egui::Id::new("browsers_sidebar"));
+            let w = state.map(|s| s.rect.width()).unwrap_or(-1.0);
+            widths.push((frame, w));
+        }
+        eprintln!("Sidebar widths over 30 frames: {widths:?}");
+        let first = widths[1].1;
+        let last = widths.last().unwrap().1;
+        assert!(
+            (last - first).abs() < 1.0,
+            "browsers_sidebar drifted from {first} to {last}: {widths:?}"
+        );
+    }
+}

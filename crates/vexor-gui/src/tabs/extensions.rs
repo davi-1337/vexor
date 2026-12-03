@@ -98,6 +98,19 @@ impl ExtensionsTabState {
         self.subtab = ExtensionSubTab::Scanner;
     }
 
+    pub fn prepare_extension_scan(
+        &mut self,
+        extension_id: &str,
+        operation: &str,
+        target: String,
+        raw_request: String,
+    ) {
+        self.selected_extension = Some(extension_id.into());
+        self.selected_operation = Some(operation.into());
+        self.load_target_and_request(target, raw_request);
+        self.reset_config();
+    }
+
     fn reset_config(&mut self) {
         let extension = self.selected_extension.as_ref().and_then(|id| {
             self.extensions
@@ -166,6 +179,11 @@ impl ExtensionsTabState {
             .and_then(|extension| extension.manifest.operations.first())
             .map(|operation| operation.id.clone());
         self.reset_config();
+    }
+
+    #[cfg(test)]
+    fn new_extension(&mut self) {
+        self.new_extension_from_template(ExtensionTemplate::Blank);
     }
 
     fn new_extension_from_template(&mut self, template: ExtensionTemplate) {

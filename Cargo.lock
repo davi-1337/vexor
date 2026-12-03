@@ -4611,22 +4611,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "vexor-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "vexor-core",
- "vexor-server",
-]
-
-[[package]]
 name = "vexor-core"
 version = "0.1.0"
 dependencies = [
@@ -4688,6 +4672,22 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vexor-core",
+ "vexor-server",
+]
+
+[[package]]
+name = "vexor-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
  "vexor-core",
  "vexor-server",
 ]

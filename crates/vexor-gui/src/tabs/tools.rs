@@ -686,6 +686,35 @@ pub fn show_settings(app: &mut VexorApp, ctx: &Context) {
                         .desired_width(f32::INFINITY),
                 );
 
+                cols[0].add_space(12.0);
+                cols[0].heading("UI & Search Experience");
+                if cols[0]
+                    .checkbox(
+                        &mut app.theme_settings.vql_autocomplete,
+                        "Enable VQL search autocomplete (Caido-style suggestions on Tab)",
+                    )
+                    .changed()
+                {
+                    let _ = app.theme_settings.save(&app.engine.paths().home);
+                    app.notify(if app.theme_settings.vql_autocomplete {
+                        "VQL autocomplete enabled."
+                    } else {
+                        "VQL autocomplete disabled."
+                    });
+                }
+                cols[0].horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} saved search presets", app.theme_settings.search_presets.len()))
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    if ui.small_button("Reset Default Presets").clicked() {
+                        app.theme_settings.search_presets = crate::theme::default_search_presets();
+                        let _ = app.theme_settings.save(&app.engine.paths().home);
+                        app.notify("Search presets reset to defaults.");
+                    }
+                });
+
                 // Right: Proxy, TLS CA & Browser Defaults
                 cols[1].heading("Proxy & Browser Settings");
                 egui::Grid::new("settings_grid").num_columns(2).spacing([12.0, 8.0]).show(&mut cols[1], |ui| {

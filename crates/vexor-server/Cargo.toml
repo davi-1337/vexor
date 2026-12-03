@@ -4,9 +4,13 @@ description = "Vexor local HTTP/WebSocket API, client, and MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["proxy", "http", "mcp", "security", "api"]
+categories = ["network-programming", "web-programming"]
 
 [dependencies]
-vexor-core = { path = "../vexor-core" }
+vexor-core = { version = "0.1.0", path = "../vexor-core" }
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true

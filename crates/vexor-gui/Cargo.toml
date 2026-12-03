@@ -1,17 +1,19 @@
 [package]
 name = "vexor-gui"
-description = "Vexor cross-platform Burp-style desktop app (macOS, Linux, Windows)"
+description = "Vexor cross-platform Burp/Caido-style desktop app (macOS, Linux, Windows)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "vexor-gui"
 path = "src/main.rs"
 
 [dependencies]
-vexor-core = { path = "../vexor-core" }
-vexor-server = { path = "../vexor-server" }
+vexor-core = { version = "0.1.0", path = "../vexor-core" }
+vexor-server = { version = "0.1.0", path = "../vexor-server" }
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true

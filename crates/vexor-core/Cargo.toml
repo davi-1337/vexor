@@ -4,6 +4,10 @@ description = "Vexor engine: mitmproxy bridge, flow store, repeater, intruder, A
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["proxy", "http", "security", "mitmproxy", "web-security"]
+categories = ["network-programming", "development-tools"]
 
 [dependencies]
 anyhow.workspace = true

@@ -68,6 +68,7 @@ pub struct ProxyTabState {
     pub query: String,
     pub query_err: Option<String>,
     pub scope_only: bool,
+    pub new_preset_name: String,
     pub limit: usize,
     pub offset: usize,
     pub sort: FlowSort,
@@ -117,6 +118,7 @@ impl ProxyTabState {
             query: String::new(),
             query_err: None,
             scope_only: s.history_only_in_scope,
+            new_preset_name: String::new(),
             limit: 250,
             offset: 0,
             sort: FlowSort::Id,
@@ -555,6 +557,135 @@ fn add_history_filter(app: &mut VexorApp, snippet: &str) {
     set_history_query(app, query);
 }
 
+fn vql_suggestions(query: &str, hosts: &[String], browser_ids: &[String]) -> Vec<(&'static str, String, &'static str)> {
+    let trailing_space = query.ends_with(char::is_whitespace);
+    let raw_token = if trailing_space {
+        ""
+    } else {
+        query.split_whitespace().last().unwrap_or("")
+    };
+    let (neg, token) = if let Some(rest) = raw_token.strip_prefix('-') {
+        ("-", rest)
+    } else {
+        ("", raw_token)
+    };
+    let lower = token.to_ascii_lowercase();
+
+    let mut out: Vec<(&'static str, String, &'static str)> = Vec::new();
+    if let Some((field, val_prefix)) = lower.split_once(':') {
+        match field {
+            "method" => {
+                for m in ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] {
+                    if m.to_ascii_lowercase().starts_with(val_prefix) {
+                        out.push(("Method", format!("{neg}method:{m}"), "Filter by HTTP method"));
+                    }
+                }
+            }
+            "status" => {
+                for (v, d) in [
+                    ("2xx", "All 2xx success responses"),
+                    ("3xx", "All 3xx redirects"),
+                    ("4xx", "All 4xx client errors"),
+                    ("5xx", "All 5xx server errors"),
+                    (">=400", "Errors (4xx & 5xx)"),
+                    ("200", "HTTP 200 OK"),
+                    ("401", "HTTP 401 Unauthorized"),
+                    ("403", "HTTP 403 Forbidden"),
+                ] {
+                    if v.starts_with(val_prefix) {
+                        out.push(("Status", format!("{neg}status:{v}"), d));
+                    }
+                }
+            }
+            "mime" => {
+                for m in ["json", "html", "script", "xml", "css", "image", "text", "font"] {
+                    if m.starts_with(val_prefix) {
+                        out.push(("MIME", format!("{neg}mime:{m}"), "Filter by response MIME"));
+                    }
+                }
+            }
+            "source" => {
+                for s in ["proxy", "browser", "repeater", "intruder", "logger", "extension"] {
+                    if s.starts_with(val_prefix) {
+                        out.push(("Source", format!("{neg}source:{s}"), "Traffic origin"));
+                    }
+                }
+            }
+            "has" => {
+                for h in ["params", "response", "body", "cookies"] {
+                    if h.starts_with(val_prefix) {
+                        out.push(("Has", format!("{neg}has:{h}"), "Presence filter"));
+                    }
+                }
+            }
+            "host" => {
+                for h in hosts {
+                    if h.to_ascii_lowercase().contains(val_prefix) {
+                        out.push(("Host", format!("{neg}host:{h}"), "Captured host"));
+                        if out.len() >= 7 {
+                            break;
+                        }
+                    }
+                }
+            }
+            "browser" => {
+                for b in browser_ids {
+                    if b.to_ascii_lowercase().starts_with(val_prefix) {
+                        out.push(("Browser", format!("{neg}browser:{b}"), "Active managed browser"));
+                    }
+                }
+            }
+            "ext" => {
+                for e in ["js", "css", "png", "jpg", "svg", "woff2", "ico", "json"] {
+                    if e.starts_with(val_prefix) {
+                        out.push(("Ext", format!("{neg}ext:{e}"), "URL file extension"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        const FIELDS: &[(&str, &str)] = &[
+            ("host:", "Match request host"),
+            ("method:", "HTTP method (GET, POST, …)"),
+            ("status:", "Status code or class (2xx, >=400)"),
+            ("mime:", "Response MIME (json, html, …)"),
+            ("path:", "Match URL path"),
+            ("req:", "Search raw request text"),
+            ("resp:", "Search raw response text"),
+            ("source:", "Origin (proxy, repeater, browser)"),
+            ("browser:", "Filter by managed browser ID"),
+            ("ext:", "File extension (-ext:png)"),
+            ("has:params", "Requests with query/body params"),
+            ("ws:true", "WebSocket flows"),
+            ("error:true", "Failed / errored flows"),
+        ];
+        for &(f, desc) in FIELDS {
+            if lower.is_empty() || f.starts_with(&lower) {
+                out.push(("VQL", format!("{neg}{f}"), desc));
+            }
+        }
+    }
+
+    out.truncate(7);
+    out
+}
+
+fn apply_vql_suggestion(query: &mut String, replacement: &str) {
+    if query.ends_with(char::is_whitespace) || query.is_empty() {
+        query.push_str(replacement);
+    } else if let Some(idx) = query.rfind(char::is_whitespace) {
+        query.truncate(idx + 1);
+        query.push_str(replacement);
+    } else {
+        query.clear();
+        query.push_str(replacement);
+    }
+    if !replacement.ends_with(':') {
+        query.push(' ');
+    }
+}
+
 fn show_history(app: &mut VexorApp, ctx: &Context) {
     // Bottom detail panel when a flow is selected
     if app.proxy_state.selected_flow.is_some() {
@@ -568,15 +699,19 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
+        let mut vql_input_rect = egui::Rect::NOTHING;
+        let mut vql_focused = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("VQL").strong().color(crate::theme::accent(ui)))
                 .on_hover_text("host:api method:POST status:2xx mime:json\nsource:logger browser:b1 has:params ws:true\nresp:\"token\" -ext:png -ext:js\nand / or / not, regex ~, comparisons >=, parentheses");
             let resp = ui.add(
                 TextEdit::singleline(&mut app.proxy_state.query)
-                    .hint_text("host:api method:POST status:2xx browser:b1 resp:\"token\"")
+                    .hint_text("host:api method:POST status:2xx browser:b1 resp:\"token\" (Tab to autocomplete)")
                     .desired_width((ui.available_width() - 230.0).max(260.0))
                     .font(egui::TextStyle::Monospace),
             );
+            vql_input_rect = resp.rect;
+            vql_focused = resp.has_focus();
             if app.focus_filter {
                 resp.request_focus();
                 app.focus_filter = false;
@@ -603,7 +738,158 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             });
         });
 
+        // Caido-style VQL Autocomplete popup (toggleable in Settings)
+        if app.theme_settings.vql_autocomplete && vql_focused {
+            let mut hosts: Vec<String> = app.proxy_state.flows.iter().map(|f| f.host.clone()).collect();
+            hosts.sort();
+            hosts.dedup();
+            let browser_ids: Vec<String> = app.browsers_state.browsers.iter().map(|b| b.id.clone()).collect();
+            let suggestions = vql_suggestions(&app.proxy_state.query, &hosts, &browser_ids);
+
+            if !suggestions.is_empty() {
+                let mut accepted: Option<String> = None;
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+                    accepted = Some(suggestions[0].1.clone());
+                }
+
+                let panel_fill = ctx.style().visuals.window_fill;
+                let border = ctx.style().visuals.widgets.noninteractive.bg_stroke.color;
+                let accent_col = crate::theme::accent(ui);
+                let popup_pos = egui::pos2(vql_input_rect.min.x, vql_input_rect.max.y + 4.0);
+                let popup_w = vql_input_rect.width().clamp(300.0, 480.0);
+
+                egui::Area::new(egui::Id::new("vql_autocomplete_popup"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(popup_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(panel_fill)
+                            .stroke(egui::Stroke::new(1.0_f32, border))
+                            .rounding(egui::Rounding::same(8.0))
+                            .shadow(ctx.style().visuals.popup_shadow)
+                            .inner_margin(egui::Margin::same(6.0))
+                            .show(ui, |ui| {
+                                ui.set_width(popup_w);
+                                for (idx, (kind, token, desc)) in suggestions.iter().enumerate() {
+                                    let row_resp = ui
+                                        .horizontal(|ui| {
+                                            mini_badge(ui, kind, accent_col);
+                                            ui.label(RichText::new(token).monospace().strong());
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let hint = if idx == 0 {
+                                                    format!("{desc}  [Tab]")
+                                                } else {
+                                                    (*desc).to_string()
+                                                };
+                                                ui.label(RichText::new(hint).small().color(text_muted(ui)));
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_resp.rect.expand(2.0),
+                                            egui::Rounding::same(4.0),
+                                            egui::Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 22),
+                                        );
+                                    }
+                                    if row_resp.clicked() {
+                                        accepted = Some(token.clone());
+                                    }
+                                }
+                            });
+                    });
+
+                if let Some(tok) = accepted {
+                    apply_vql_suggestion(&mut app.proxy_state.query, &tok);
+                    app.proxy_state.offset = 0;
+                    app.proxy_state.refresh_flows(&app.engine);
+                    app.focus_filter = true;
+                }
+            }
+        }
+
         ui.horizontal_wrapped(|ui| {
+            // Caido-style Search Presets dropdown (apply, save, delete)
+            let mut apply_preset_query: Option<String> = None;
+            let mut delete_preset_idx: Option<usize> = None;
+            let mut save_preset: Option<(String, String)> = None;
+            let mut reset_presets = false;
+
+            ui.menu_button("Presets", |ui| {
+                ui.set_min_width(280.0);
+                ui.label(RichText::new("Search Presets (Caido-style)").small().strong().color(text_muted(ui)));
+                ui.separator();
+                let presets_snapshot = app.theme_settings.search_presets.clone();
+                if presets_snapshot.is_empty() {
+                    ui.label(RichText::new("No saved presets.").small().color(text_muted(ui)));
+                } else {
+                    for (idx, preset) in presets_snapshot.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let btn = ui
+                                .button(RichText::new(&preset.name).strong())
+                                .on_hover_text(&preset.query);
+                            if btn.clicked() {
+                                apply_preset_query = Some(preset.query.clone());
+                                ui.close_menu();
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Delete preset").clicked() {
+                                    delete_preset_idx = Some(idx);
+                                }
+                            });
+                        });
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Save current VQL query:").small().color(text_muted(ui)));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut app.proxy_state.new_preset_name)
+                            .hint_text("Preset name…")
+                            .desired_width(175.0),
+                    );
+                    let can_save = !app.proxy_state.query.trim().is_empty()
+                        && !app.proxy_state.new_preset_name.trim().is_empty();
+                    if ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
+                        save_preset = Some((
+                            app.proxy_state.new_preset_name.trim().to_string(),
+                            app.proxy_state.query.trim().to_string(),
+                        ));
+                        ui.close_menu();
+                    }
+                });
+                ui.separator();
+                if ui.small_button("Reset default presets").clicked() {
+                    reset_presets = true;
+                    ui.close_menu();
+                }
+            });
+
+            if let Some(q) = apply_preset_query {
+                set_history_query(app, q);
+            }
+            if let Some(idx) = delete_preset_idx {
+                if idx < app.theme_settings.search_presets.len() {
+                    let removed = app.theme_settings.search_presets.remove(idx);
+                    let _ = app.theme_settings.save(&app.engine.paths().home);
+                    app.notify(format!("Deleted preset '{}'.", removed.name));
+                }
+            }
+            if let Some((name, query)) = save_preset {
+                app.theme_settings
+                    .search_presets
+                    .push(crate::theme::SearchPreset { name: name.clone(), query });
+                let _ = app.theme_settings.save(&app.engine.paths().home);
+                app.proxy_state.new_preset_name.clear();
+                app.notify(format!("Saved search preset '{name}'."));
+            }
+            if reset_presets {
+                app.theme_settings.search_presets = crate::theme::default_search_presets();
+                let _ = app.theme_settings.save(&app.engine.paths().home);
+                app.notify("Search presets reset to defaults.");
+            }
+
             let mut new_filter = None;
             egui::ComboBox::from_id_salt("history_method_filter")
                 .selected_text("Method")
@@ -708,6 +994,8 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut to_repeater: Option<FlowId> = None;
         let mut to_intruder: Option<FlowId> = None;
         let mut to_extension: Option<FlowId> = None;
+        let mut run_smuggler: Option<(FlowId, String)> = None;
+        let mut configure_authz: Option<FlowId> = None;
         let mut to_comparer_l: Option<FlowId> = None;
         let mut to_comparer_r: Option<FlowId> = None;
         let mut to_decoder: Option<FlowId> = None;
@@ -954,6 +1242,34 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                             to_extension = Some(f.id);
                             ui.close_menu();
                         }
+                        ui.menu_button("Extensions", |ui| {
+                            ui.menu_button("Run Request Smuggler", |ui| {
+                                if ui
+                                    .button("Differential probes")
+                                    .on_hover_text("Fast synchronized CL.TE / TE.CL differential checks")
+                                    .clicked()
+                                {
+                                    run_smuggler = Some((f.id, "differential".into()));
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button("Full smuggling scan")
+                                    .on_hover_text("CL.TE, TE.CL, TE.TE, parser discrepancies, pipeline confirmation and H2 checks")
+                                    .clicked()
+                                {
+                                    run_smuggler = Some((f.id, "full".into()));
+                                    ui.close_menu();
+                                }
+                            });
+                            if ui
+                                .button("Configure Authorization Matrix")
+                                .on_hover_text("Open the IDOR/BOLA role matrix using this request as the privileged baseline")
+                                .clicked()
+                            {
+                                configure_authz = Some(f.id);
+                                ui.close_menu();
+                            }
+                        });
                         ui.menu_button("Send to…", |ui| {
                             if ui.button("Comparer (Left)").clicked() {
                                 to_comparer_l = Some(f.id);
@@ -1078,6 +1394,12 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         }
         if let Some(id) = to_extension {
             app.send_flow_to_extension(id);
+        }
+        if let Some((id, operation)) = run_smuggler {
+            app.run_extension_from_flow(id, "request-smuggler", &operation);
+        }
+        if let Some(id) = configure_authz {
+            app.configure_extension_from_flow(id, "authorization-matrix", "matrix");
         }
         if let Some(id) = to_comparer_l {
             if let Ok(Some(fl)) = app.engine.get_flow(id) {

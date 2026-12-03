@@ -1,0 +1,71 @@
+name: Publish Crate (vexor-proxy)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run cargo publish --dry-run instead of publishing"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish vexor-core, vexor-server, and vexor-proxy to crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests before publishing
+        run: cargo test --workspace --exclude vexor-gui
+
+      - name: Verify or publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          DRY_RUN="${{ inputs.dry_run }}"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            DRY_RUN="false"
+          fi
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "Running dry-run package checks..."
+            cargo package -p vexor-core --allow-dirty
+            cargo publish -p vexor-core --dry-run
+            echo "Dry-run succeeded for vexor-core. (Dependent crates verify after vexor-core is on crates.io.)"
+            exit 0
+          fi
+
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not configured in GitHub repository settings."
+            exit 1
+          fi
+
+          publish_if_needed() {
+            local crate="$1"
+            echo "Publishing ${crate}..."
+            if cargo publish -p "${crate}" --locked; then
+              echo "Published ${crate}."
+            else
+              echo "Skipping ${crate} (already published or publish error — check logs above)."
+            fi
+          }
+
+          publish_if_needed vexor-core
+          sleep 20
+          publish_if_needed vexor-server
+          sleep 20
+          publish_if_needed vexor-proxy

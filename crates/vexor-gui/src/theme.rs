@@ -55,6 +55,41 @@ impl Default for CustomTheme {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchPreset {
+    pub name: String,
+    pub query: String,
+}
+
+pub fn default_search_presets() -> Vec<SearchPreset> {
+    vec![
+        SearchPreset {
+            name: "API & JSON".into(),
+            query: "mime:json".into(),
+        },
+        SearchPreset {
+            name: "Errors (4xx / 5xx)".into(),
+            query: "status:>=400".into(),
+        },
+        SearchPreset {
+            name: "Auth & Cookies".into(),
+            query: "req:\"Authorization\" or req:\"Cookie\" or resp:\"Set-Cookie\"".into(),
+        },
+        SearchPreset {
+            name: "Mutations (POST/PUT/DELETE)".into(),
+            query: "method:POST or method:PUT or method:PATCH or method:DELETE".into(),
+        },
+        SearchPreset {
+            name: "Hide Static Assets".into(),
+            query: "-ext:png -ext:jpg -ext:svg -ext:css -ext:woff2 -ext:ico".into(),
+        },
+    ]
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeSettings {
@@ -62,6 +97,10 @@ pub struct ThemeSettings {
     pub custom: CustomTheme,
     pub ui_scale: f32,
     pub tab_order: Vec<String>,
+    #[serde(default = "default_true")]
+    pub vql_autocomplete: bool,
+    #[serde(default = "default_search_presets")]
+    pub search_presets: Vec<SearchPreset>,
 }
 
 impl Default for ThemeSettings {
@@ -71,6 +110,8 @@ impl Default for ThemeSettings {
             custom: CustomTheme::default(),
             ui_scale: 1.0,
             tab_order: Vec::new(),
+            vql_autocomplete: true,
+            search_presets: default_search_presets(),
         }
     }
 }

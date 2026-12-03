@@ -1,16 +1,26 @@
 //! Reusable syntax-highlighted, line-numbered Request & Response inspector widgets
 //! and live syntax-highlighted HTTP editor for Repeater / Intercept.
 
+mod capture;
+mod pretty;
+mod viewport;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use capture::Capture;
+use viewport::Search;
 use egui::text::{CCursor, CCursorRange};
-use egui::{Color32, Id, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui};
-use vexor_core::codec::{hexdump, parse_query, pretty_json};
+use egui::{Id, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui};
+use vexor_core::codec::parse_query;
 use vexor_core::model::{HttpRequest, HttpResponse};
 
 use crate::icons::{inline_icon, Icon};
 use crate::syntax::{highlight_http, highlight_http_with_search_active, SyntaxColors};
-use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted, AMBER, RED};
+use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Default)]
 pub enum BodyView {
     #[default]
     Pretty,
@@ -18,6 +28,7 @@ pub enum BodyView {
     Headers,
     Params,
     Hex,
+    Render,
 }
 
 pub enum InspectorAction {
@@ -160,170 +171,6 @@ pub fn http_code_editor_searched(
     )
 }
 
-fn inline_find_bar(ui: &mut Ui, key: &str, haystack: &str) -> Option<regex::Regex> {
-    let q_id = ui.id().with(("http_find_q", key));
-    let rx_id = ui.id().with(("http_find_rx", key));
-    let mut query: String = ui.data(|d| d.get_temp(q_id)).unwrap_or_default();
-    let mut use_regex: bool = ui.data(|d| d.get_temp(rx_id)).unwrap_or(false);
-
-    let compiled = if query.trim().is_empty() {
-        Ok(None)
-    } else {
-        vexor_core::patterns::compile_pattern(&query, use_regex, true).map(Some)
-    };
-    let count = match &compiled {
-        Ok(Some(rx)) => rx.find_iter(haystack).count(),
-        _ => 0,
-    };
-
-    ui.horizontal(|ui| {
-        ui.add(
-            TextEdit::singleline(&mut query)
-                .hint_text("Find pattern (literal or regex)...")
-                .desired_width(190.0)
-                .font(egui::TextStyle::Monospace),
-        );
-        ui.checkbox(&mut use_regex, "Regex");
-        if !query.is_empty() {
-            match &compiled {
-                Ok(Some(_)) => {
-                    mini_badge(
-                        ui,
-                        &format!("{count} match{}", if count == 1 { "" } else { "es" }),
-                        if count > 0 { AMBER } else { text_muted(ui) },
-                    );
-                }
-                Err(_) => mini_badge(ui, "invalid regex", RED),
-                _ => {}
-            }
-            if ui.small_button("×").clicked() {
-                query.clear();
-            }
-        }
-    });
-
-    ui.data_mut(|d| {
-        d.insert_temp(q_id, query);
-        d.insert_temp(rx_id, use_regex);
-    });
-    compiled.ok().flatten()
-}
-
-/// Read-only, line-numbered, syntax-highlighted HTTP viewer.
-fn highlighted_http_pane(
-    ui: &mut Ui,
-    raw_text: &str,
-    min_width: f32,
-    min_height: f32,
-    search: Option<&regex::Regex>,
-    active: Option<(usize, usize)>,
-    focus_active: bool,
-    editor_id: Id,
-) -> egui::Response {
-    let dark = is_dark(ui);
-    let mut display = if raw_text.len() > 256 * 1024 {
-        let mut s = raw_text[..256 * 1024].to_string();
-        s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
-        s
-    } else {
-        raw_text.to_string()
-    };
-    if focus_active {
-        apply_search_selection(ui, editor_id, &display, active);
-    }
-
-    let line_count = display.lines().count().max(1);
-    let code_width = code_content_width(ui, &display).max(min_width - 64.0);
-    let gutter_text: String = (1..=line_count).map(|n| format!("{n:>4}\n")).collect();
-
-    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    let code_bg = ui.visuals().extreme_bg_color;
-    let gutter_bg = if dark {
-        Color32::from_rgb(13, 16, 24)
-    } else {
-        Color32::from_rgb(241, 244, 249)
-    };
-    let gutter_fg = text_muted(ui);
-
-    egui::Frame::none()
-        .fill(code_bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(egui::Margin::same(0.0))
-        .show(ui, |ui| {
-            ui.set_min_size(egui::vec2(code_width.max(min_width - 16.0), min_height.max(80.0)));
-            ui.horizontal_top(|ui| {
-                // Line number gutter
-                egui::Frame::none()
-                    .fill(gutter_bg)
-                    .inner_margin(egui::Margin::symmetric(6.0, 6.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(gutter_text.trim_end()).monospace().size(12.5).color(gutter_fg));
-                    });
-
-                // Syntax-highlighted selectable code pane
-                egui::Frame::none()
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                    .show(ui, |ui| {
-                        let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
-                            let job = highlight_http_with_search_active(
-                                string,
-                                dark,
-                                wrap_width,
-                                search,
-                                active,
-                            );
-                            ui.fonts(|f| f.layout_job(job))
-                        };
-                        ui.add(
-                            TextEdit::multiline(&mut display)
-                                .id(editor_id)
-                                .font(egui::TextStyle::Monospace)
-                                .frame(false)
-                                .desired_width(code_width)
-                                .desired_rows(line_count)
-                                .interactive(true)
-                                .layouter(&mut layouter),
-                        )
-                    })
-                    .inner
-            })
-            .inner
-        })
-        .inner
-}
-
-fn plain_code_pane(ui: &mut Ui, text: &mut String, min_width: f32, min_height: f32) {
-    let slice = if text.len() > 256 * 1024 {
-        let mut s = text[..256 * 1024].to_string();
-        s.push_str("\n\n... [truncated in viewer for responsiveness] ...");
-        *text = s;
-        text
-    } else {
-        text
-    };
-    let desired_width = code_content_width(ui, slice).max(min_width - 16.0);
-    let rows = slice.lines().count().max(1);
-    let border = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    let code_bg = ui.visuals().extreme_bg_color;
-    egui::Frame::none()
-        .fill(code_bg)
-        .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(6.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-        .show(ui, |ui| {
-            ui.set_min_size(egui::vec2(desired_width, min_height.max(80.0)));
-            ui.add(
-                TextEdit::multiline(slice)
-                    .font(egui::TextStyle::Monospace)
-                    .code_editor()
-                    .desired_width(desired_width)
-                    .desired_rows(rows)
-                    .interactive(true),
-            );
-        });
-}
-
 pub fn render_request_viewer(
     ui: &mut Ui,
     id_salt: &str,
@@ -333,6 +180,10 @@ pub fn render_request_viewer(
     let mut act = None;
     let dark = is_dark(ui);
     let sc = SyntaxColors::for_theme(dark);
+    let capture = Capture::Request(req);
+    if *view == BodyView::Render {
+        *view = BodyView::Pretty;
+    }
 
     ui.horizontal_wrapped(|ui| {
         inline_icon(ui, Icon::ArrowRight, 13.0, method_color_for(&req.method, dark));
@@ -352,104 +203,19 @@ pub fn render_request_viewer(
         ui.selectable_value(view, BodyView::Params, "Params");
         ui.selectable_value(view, BodyView::Hex, "Hex");
         ui.separator();
-        let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
-        if ui.small_button("Copy").clicked() {
-            ui.output_mut(|o| o.copied_text = raw_str.clone());
-        }
-        ui.menu_button("Send", |ui| {
-            if ui.button("Decoder").clicked() {
-                act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&req.decoded_body()).to_string()));
-                ui.close_menu();
-            }
-            if ui.button("Comparer (left)").clicked() {
-                act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
-                ui.close_menu();
-            }
-        });
+        capture.toolbar(ui, id_salt, *view, &mut act);
     });
     ui.separator();
 
-    let req_text_for_view = match *view {
-        BodyView::Raw => Some(String::from_utf8_lossy(&req.to_raw()).to_string()),
-        BodyView::Pretty => {
-            let decoded = req.decoded_body();
-            let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
-            let mut head = format!("{} {} {}\n", req.method, req.path, req.http_version);
-            for (k, v) in &req.headers {
-                head.push_str(&format!("{k}: {v}\n"));
-            }
-            if !pretty_body.is_empty() {
-                head.push('\n');
-                head.push_str(&pretty_body);
-            }
-            Some(head)
-        }
-        _ => None,
-    };
-    let req_search = req_text_for_view
-        .as_deref()
-        .and_then(|t| inline_find_bar(ui, &format!("req_{id_salt}"), t));
-
-    let pane_width = finite_available_width(ui);
-    let pane_height = finite_available_height(ui);
+    if matches!(view, BodyView::Raw | BodyView::Pretty | BodyView::Hex) {
+        capture.pane(ui, id_salt, *view, Search::Inline, &mut act);
+        return act;
+    }
     ScrollArea::both()
         .id_salt(format!("req_scroll_{id_salt}"))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
             match *view {
-            BodyView::Raw | BodyView::Pretty => {
-                if let Some(s) = &req_text_for_view {
-                    let req_editor_id = ui.make_persistent_id(("req_editor", id_salt));
-                    let resp = highlighted_http_pane(
-                        ui,
-                        s,
-                        pane_width,
-                        pane_height,
-                        req_search.as_ref(),
-                        None,
-                        false,
-                        req_editor_id,
-                    );
-                    let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
-                    let body_str = String::from_utf8_lossy(&req.decoded_body()).to_string();
-                    resp.context_menu(|ui| {
-                        if ui.button("Copy Raw Request").clicked() {
-                            ui.ctx().copy_text(raw_str.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy Body").clicked() {
-                            ui.ctx().copy_text(body_str.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy as cURL").clicked() {
-                            ui.ctx().copy_text(vexor_server::to_curl(req));
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy as Python requests").clicked() {
-                            ui.ctx().copy_text(crate::request_actions::to_python_requests(req));
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy as JS fetch()").clicked() {
-                            ui.ctx().copy_text(crate::request_actions::to_js_fetch(req));
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Send Body to Decoder").clicked() {
-                            act = Some(InspectorAction::SendToDecoder(body_str.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Send to Comparer (Left)").clicked() {
-                            act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Send to Comparer (Right)").clicked() {
-                            act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
-                            ui.close_menu();
-                        }
-                    });
-                }
-            }
             BodyView::Headers => {
                 egui::Grid::new(format!("req_hdrs_{id_salt}"))
                     .striped(true)
@@ -471,13 +237,12 @@ pub fn render_request_viewer(
             }
             BodyView::Params => {
                 let qparams = req.query_params();
-                let body_str = String::from_utf8_lossy(&req.decoded_body()).to_string();
                 let bparams = if req
                     .header("content-type")
                     .map(|c| c.contains("x-www-form-urlencoded"))
                     .unwrap_or(false)
                 {
-                    parse_query(&body_str)
+                    parse_query(&String::from_utf8_lossy(&req.decoded_body()))
                 } else {
                     vec![]
                 };
@@ -504,34 +269,20 @@ pub fn render_request_viewer(
                         });
                 }
             }
-            BodyView::Hex => {
-                let mut h = hexdump(&req.to_raw(), 64 * 1024);
-                plain_code_pane(ui, &mut h, pane_width, pane_height);
-            }
+            BodyView::Raw | BodyView::Pretty | BodyView::Hex | BodyView::Render => unreachable!(),
             }
         });
     act
 }
 
 pub fn response_text_for_view(resp: &HttpResponse, view: BodyView) -> Option<String> {
-    match view {
-        BodyView::Raw => Some(String::from_utf8_lossy(&resp.to_raw_decoded()).to_string()),
-        BodyView::Pretty => {
-            let decoded = resp.decoded_body();
-            let pretty_body =
-                pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
-            let mut text = format!("{} {} {}\n", resp.http_version, resp.status, resp.reason);
-            for (k, v) in &resp.headers {
-                text.push_str(&format!("{k}: {v}\n"));
-            }
-            if !pretty_body.is_empty() {
-                text.push('\n');
-                text.push_str(&pretty_body);
-            }
-            Some(text)
-        }
-        BodyView::Headers | BodyView::Params | BodyView::Hex => None,
-    }
+    Capture::Response(resp).text(view)
+}
+
+/// Shared with Repeater find. The caller supplies the same project/exchange
+/// identity as the viewer; switching responses evicts the previous document.
+pub fn cached_response_text(ctx: &egui::Context, id_salt: &str, resp: &HttpResponse, view: BodyView) -> Option<Arc<String>> {
+    Capture::Response(resp).cached_text(ctx, id_salt, view)
 }
 
 pub fn render_response_viewer(
@@ -580,6 +331,10 @@ fn render_response_viewer_impl(
     let mut act = None;
     let dark = is_dark(ui);
     let sc = SyntaxColors::for_theme(dark);
+    let html = resp.is_some_and(|r| Capture::Response(r).html());
+    if *view == BodyView::Render && !html {
+        *view = BodyView::Pretty;
+    }
 
     ui.horizontal_wrapped(|ui| {
         ui.strong("Response");
@@ -599,28 +354,14 @@ fn render_response_viewer_impl(
         ui.separator();
         ui.selectable_value(view, BodyView::Pretty, "Pretty");
         ui.selectable_value(view, BodyView::Raw, "Raw");
+        if html {
+            ui.selectable_value(view, BodyView::Render, "Render");
+        }
         ui.selectable_value(view, BodyView::Headers, "Headers");
         ui.selectable_value(view, BodyView::Hex, "Hex");
         if let Some(r) = resp {
             ui.separator();
-            let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-            if ui.small_button("Copy").clicked() {
-                ui.output_mut(|o| o.copied_text = raw_str.clone());
-            }
-            ui.menu_button("Send", |ui| {
-                if ui.button("Decoder").clicked() {
-                    act = Some(InspectorAction::SendToDecoder(String::from_utf8_lossy(&r.decoded_body()).to_string()));
-                    ui.close_menu();
-                }
-                if ui.button("Comparer (left)").clicked() {
-                    act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
-                    ui.close_menu();
-                }
-                if ui.button("Comparer (right)").clicked() {
-                    act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
-                    ui.close_menu();
-                }
-            });
+            Capture::Response(r).toolbar(ui, id_salt, *view, &mut act);
         }
     });
     ui.separator();
@@ -630,71 +371,21 @@ fn render_response_viewer_impl(
         return None;
     };
 
-    let resp_text_for_view = response_text_for_view(r, *view);
-    let inline_search = if show_inline_find {
-        resp_text_for_view
-            .as_deref()
-            .and_then(|t| inline_find_bar(ui, &format!("resp_{id_salt}"), t))
-    } else {
-        None
-    };
-    let resp_search = if show_inline_find {
-        inline_search.as_ref()
-    } else {
-        external_search
-    };
-    let active = if show_inline_find { None } else { active };
-    let focus_active = !show_inline_find && focus_active;
-
-    let pane_width = finite_available_width(ui);
-    let pane_height = finite_available_height(ui);
+    if *view == BodyView::Render {
+        crate::html_preview::show(ui, ui.make_persistent_id(("render", id_salt)), r);
+        return act;
+    }
+    if matches!(view, BodyView::Raw | BodyView::Pretty | BodyView::Hex) {
+        let search = if show_inline_find { Search::Inline } else {
+            Search::External { regex: external_search, active, navigate: focus_active }
+        };
+        Capture::Response(r).pane(ui, id_salt, *view, search, &mut act);
+        return act;
+    }
     ScrollArea::both()
         .id_salt(format!("resp_scroll_{id_salt}"))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_min_size(egui::vec2((pane_width - 18.0).max(160.0), (pane_height - 18.0).max(80.0)));
-            match *view {
-            BodyView::Raw | BodyView::Pretty => {
-                if let Some(s) = &resp_text_for_view {
-                    let resp_editor_id = ui.make_persistent_id(("resp_editor", id_salt));
-                    let resp = highlighted_http_pane(
-                        ui,
-                        s,
-                        pane_width,
-                        pane_height,
-                        resp_search,
-                        active,
-                        focus_active,
-                        resp_editor_id,
-                    );
-                    let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
-                    let body_str = String::from_utf8_lossy(&r.decoded_body()).to_string();
-                    resp.context_menu(|ui| {
-                        if ui.button("Copy Raw Response").clicked() {
-                            ui.ctx().copy_text(raw_str.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("Copy Body").clicked() {
-                            ui.ctx().copy_text(body_str.clone());
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Send Body to Decoder").clicked() {
-                            act = Some(InspectorAction::SendToDecoder(body_str.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Send to Comparer (Left)").clicked() {
-                            act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
-                            ui.close_menu();
-                        }
-                        if ui.button("Send to Comparer (Right)").clicked() {
-                            act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
-                            ui.close_menu();
-                        }
-                    });
-                }
-            }
-            BodyView::Headers | BodyView::Params => {
                 egui::Grid::new(format!("resp_hdrs_{id_salt}"))
                     .striped(true)
                     .num_columns(2)
@@ -712,12 +403,6 @@ fn render_response_viewer_impl(
                             ui.end_row();
                         }
                     });
-            }
-            BodyView::Hex => {
-                let mut h = hexdump(&r.to_raw(), 64 * 1024);
-                plain_code_pane(ui, &mut h, pane_width, pane_height);
-            }
-            }
         });
     act
 }

@@ -1,19 +1,25 @@
 //! Repeater tab: multi-tab raw HTTP/1.x request editor and response viewer.
 
+mod collections;
+#[cfg(test)]
+mod workspace_tests;
+
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use egui::{Context, Key, RichText, ScrollArea, TextEdit};
 use regex::Regex;
 use vexor_core::codec::hexdump;
 use vexor_core::http_raw::prepare;
-use vexor_core::repeater::{RepeaterTab, DEFAULT_COLLECTION};
+use tokio::sync::oneshot;
+use vexor_core::repeater::{RepeaterCollection, RepeaterEntry, RepeaterTab, DEFAULT_COLLECTION};
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
 use crate::theme::{pill, AMBER, GREEN, PURPLE, RED, TEXT_MUTED};
 use crate::widgets::{
     http_code_editor_searched, readonly_code_view, render_response_viewer,
-    render_response_viewer_searched, response_text_for_view, BodyView,
+    cached_response_text, render_response_viewer_searched, BodyView,
 };
 
 #[derive(Default)]
@@ -42,29 +48,61 @@ enum RequestByteView {
     Hex,
 }
 
-fn escaped_wire(bytes: &[u8], max: usize) -> String {
-    let mut out = String::with_capacity(bytes.len().min(max) * 2);
-    for &byte in bytes.iter().take(max) {
+fn escaped_wire(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
         match byte {
             b'\r' => out.push_str("\\r"),
             b'\n' => out.push_str("\\n\n"),
             b'\t' => out.push_str("\\t"),
             0 => out.push_str("\\0"),
             0x20..=0x7e => out.push(byte as char),
-            _ => out.push_str(&format!("\\x{byte:02x}")),
+            _ => write!(&mut out, "\\x{byte:02x}").unwrap(),
         }
     }
-    if bytes.len() > max {
-        out.push_str(&format!("\n... {} bytes omitted ...", bytes.len() - max));
-    }
     out
+}
+
+struct WireView {
+    tab_id: String,
+    view: RequestByteView,
+    normalize: bool,
+    update_cl: bool,
+    byte_count: usize,
+    text: String,
+}
+
+impl WireView {
+    fn get<'a>(slot: &'a mut Option<Self>, tab: &RepeaterTab, view: RequestByteView) -> &'a Self {
+        let normalize = tab.options.normalize_line_endings;
+        let update_cl = tab.options.update_content_length;
+        if !slot.as_ref().is_some_and(|w| w.tab_id == tab.id && w.view == view && w.normalize == normalize && w.update_cl == update_cl) {
+            let bytes = prepare(tab.request_raw.as_bytes(), normalize, update_cl);
+            let text = match view {
+                RequestByteView::Hex => hexdump(&bytes, bytes.len()),
+                RequestByteView::Escaped => escaped_wire(&bytes),
+                RequestByteView::Raw => unreachable!("raw editor uses the original text"),
+            };
+            *slot = Some(Self { tab_id: tab.id.clone(), view, normalize, update_cl, byte_count: bytes.len(), text });
+        }
+        slot.as_ref().unwrap()
+    }
+}
+
+struct PendingSend {
+    done: oneshot::Receiver<bool>,
+    advance_from: Option<String>,
 }
 
 pub struct RepeaterTabState {
     pub tabs: Vec<RepeaterTab>,
     pub selected_tab: Option<String>,
     pub history_cursor: Option<usize>,
-    pub sending: bool,
+    collections: Vec<RepeaterCollection>,
+    collection_editor: Option<collections::Editor>,
+    pending_send: Option<PendingSend>,
+    advance_after_send: bool,
+    wire_view: Option<WireView>,
     request_view: RequestByteView,
     resp_view: BodyView,
     sni_buf: String,
@@ -81,7 +119,11 @@ impl RepeaterTabState {
             tabs,
             selected_tab,
             history_cursor: None,
-            sending: false,
+            collections: engine.repeater_collections(),
+            collection_editor: None,
+            pending_send: None,
+            advance_after_send: false,
+            wire_view: None,
             request_view: RequestByteView::Raw,
             resp_view: BodyView::Pretty,
             sni_buf: String::new(),
@@ -109,7 +151,25 @@ impl RepeaterTabState {
         } else {
             self.sni_buf.clear();
         }
-        self.sending = false;
+        self.collections = engine.repeater_collections();
+        self.wire_view = None;
+    }
+
+    fn poll_send(&mut self) {
+        let Some(pending) = &mut self.pending_send else { return };
+        let success = match pending.done.try_recv() {
+            Ok(success) => success,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => false,
+        };
+        let from = pending.advance_from.take();
+        self.pending_send = None;
+        let Some(from) = from.filter(|id| success && self.selected_tab.as_ref() == Some(id)) else { return };
+        let mut tabs = self.tabs.iter().skip_while(|t| t.id != from);
+        let Some(current) = tabs.next() else { return };
+        if let Some(id) = tabs.find(|t| t.open && t.collection == current.collection).map(|t| t.id.clone()) {
+            self.select(&id);
+        }
     }
 
     fn refresh_sni(&mut self, id: &str) {
@@ -190,26 +250,9 @@ fn collect_matches(regex: &Regex, text: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn request_search_text(tab: &RepeaterTab, view: RequestByteView) -> String {
-    match view {
-        RequestByteView::Raw => tab.request_raw.clone(),
-        RequestByteView::Escaped => {
-            let wire = prepare(
-                tab.request_raw.as_bytes(),
-                tab.options.normalize_line_endings,
-                tab.options.update_content_length,
-            );
-            escaped_wire(&wire, 256 * 1024)
-        }
-        RequestByteView::Hex => {
-            let wire = prepare(
-                tab.request_raw.as_bytes(),
-                tab.options.normalize_line_endings,
-                tab.options.update_content_length,
-            );
-            hexdump(&wire, 256 * 1024)
-        }
-    }
+fn selected_entry(tab: &RepeaterTab, cursor: Option<usize>) -> Option<&RepeaterEntry> {
+    let last = tab.history.len().checked_sub(1)?;
+    tab.history.get(cursor.unwrap_or(last).min(last))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,194 +454,22 @@ fn select_repeater_tab(app: &mut VexorApp, id: String) {
 }
 
 fn hide_repeater_tab(app: &mut VexorApp, id: String) {
-    if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
-        tab.open = false;
-        let _ = app.engine.repeater_update_tab(tab);
-        app.repeater_state.sync_from_engine(&app.engine);
+    match app.engine.repeater_set_tab_open(&id, false) {
+        Ok(()) => app.repeater_state.sync_from_engine(&app.engine),
+        Err(error) => app.notify(error.to_string()),
     }
 }
 
 fn reopen_repeater_tab(app: &mut VexorApp, id: String) {
-    if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
-        tab.open = true;
-        let _ = app.engine.repeater_update_tab(tab);
-        app.repeater_state.sync_from_engine(&app.engine);
-        app.repeater_state.select(&id);
-    }
-}
-
-fn show_repeater_sidebar(app: &mut VexorApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("COLLECTIONS").small().strong().color(TEXT_MUTED));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let open = app.repeater_state.tabs.iter().filter(|tab| tab.open).count();
-            ui.label(
-                RichText::new(format!("{open}/{} open", app.repeater_state.tabs.len()))
-                    .small()
-                    .monospace()
-                    .color(TEXT_MUTED),
-            );
-        });
-    });
-    ui.add_space(4.0);
-
-    let collection = app.repeater_state.active_collection();
-    if ui
-        .button("+ New Tab")
-        .on_hover_text(format!("Create an open tab in \"{collection}\""))
-        .clicked()
-    {
-        let tab = app.engine.repeater_new_tab_in_collection(None, collection);
-        app.repeater_state.sync_from_engine(&app.engine);
-        select_repeater_tab(app, tab.id);
-    }
-
-    ui.horizontal(|ui| {
-        let clear_width = if app.repeater_state.tab_filter.is_empty() { 0.0 } else { 24.0 };
-        let width = (ui.available_width() - clear_width).max(80.0);
-        ui.add_sized(
-            [width, 22.0],
-            TextEdit::singleline(&mut app.repeater_state.tab_filter).hint_text("Filter tabs..."),
-        );
-        if !app.repeater_state.tab_filter.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
-            app.repeater_state.tab_filter.clear();
-        }
-    });
-    ui.add_space(2.0);
-    ui.separator();
-
-    let filter = app.repeater_state.tab_filter.trim().to_lowercase();
-    let mut groups: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
-    for tab in &app.repeater_state.tabs {
-        let collection = normalize_collection(&tab.collection);
-        if !filter.is_empty()
-            && !tab.name.to_lowercase().contains(&filter)
-            && !collection.to_lowercase().contains(&filter)
-        {
-            continue;
-        }
-        groups
-            .entry(collection)
-            .or_default()
-            .push((tab.id.clone(), tab.name.clone(), tab.open));
-    }
-    let mut collection_names: Vec<String> = app
-        .repeater_state
-        .tabs
-        .iter()
-        .map(|tab| normalize_collection(&tab.collection))
-        .collect();
-    collection_names.sort();
-    collection_names.dedup();
-    let selected = app.repeater_state.selected_tab.clone();
-    let mut select_id = None;
-    let mut close_id = None;
-    let mut open_id = None;
-    let mut move_tab = None;
-
-    ScrollArea::vertical()
-        .id_salt("repeater_collection_scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if groups.is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("No tabs match this filter.").small().color(TEXT_MUTED));
-            }
-            for (collection, tabs) in &groups {
-                let open_count = tabs.iter().filter(|(_, _, open)| *open).count();
-                ui.add_space(7.0);
-                ui.label(
-                    RichText::new(format!("{collection}   {open_count}/{}", tabs.len()))
-                        .small()
-                        .strong()
-                        .color(TEXT_MUTED),
-                );
-                for (id, name, open) in tabs {
-                    let is_selected = selected.as_deref() == Some(id.as_str());
-                    ui.horizontal(|ui| {
-                        let color = if !open {
-                            TEXT_MUTED
-                        } else if is_selected {
-                            crate::theme::accent(ui)
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        let label = format!("{} {name}", if *open { "●" } else { "○" });
-                        let row_width = (ui.available_width() - if *open { 24.0 } else { 0.0 }).max(60.0);
-                        let response = ui
-                            .add_sized(
-                                [row_width, 21.0],
-                                egui::Button::new(RichText::new(label).small().color(color))
-                                    .frame(false)
-                                    .selected(is_selected)
-                                    .truncate(),
-                            )
-                            .on_hover_text(format!(
-                                "{name}\n{collection}\n{}",
-                                if *open {
-                                    "Click to select"
-                                } else {
-                                    "Closed and saved — click to reopen"
-                                }
-                            ));
-                        if response.clicked() {
-                            if *open {
-                                select_id = Some(id.clone());
-                            } else {
-                                open_id = Some(id.clone());
-                            }
-                        }
-                        response.context_menu(|ui| {
-                            if *open {
-                                if ui.button("Close tab (keeps it in collection)").clicked() {
-                                    close_id = Some(id.clone());
-                                    ui.close_menu();
-                                }
-                            } else if ui.button("Open tab").clicked() {
-                                open_id = Some(id.clone());
-                                ui.close_menu();
-                            }
-                            ui.menu_button("Move to collection", |ui| {
-                                for target in &collection_names {
-                                    if ui.button(target).clicked() {
-                                        move_tab = Some((id.clone(), target.clone()));
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        });
-                        if *open
-                            && ui
-                                .small_button("×")
-                                .on_hover_text("Close tab; it stays saved in this collection")
-                                .clicked()
-                        {
-                            close_id = Some(id.clone());
-                        }
-                    });
-                }
-            }
-        });
-
-    if let Some(id) = select_id {
-        select_repeater_tab(app, id);
-    }
-    if let Some(id) = open_id {
-        reopen_repeater_tab(app, id);
-    }
-    if let Some(id) = close_id {
-        hide_repeater_tab(app, id);
-    }
-    if let Some((id, collection)) = move_tab {
-        if let Some(mut tab) = app.repeater_state.tabs.iter().find(|tab| tab.id == id).cloned() {
-            tab.collection = collection;
-            let _ = app.engine.repeater_update_tab(tab);
+    match app.engine.repeater_set_tab_open(&id, true) {
+        Ok(()) => {
             app.repeater_state.sync_from_engine(&app.engine);
+            app.repeater_state.select(&id);
         }
+        Err(error) => app.notify(error.to_string()),
     }
 }
+
 
 fn show_repeater_tab_strip(app: &mut VexorApp, ui: &mut egui::Ui) {
     let open_tabs: Vec<(String, String, String)> = app
@@ -771,7 +642,8 @@ fn show_repeater_tab_strip(app: &mut VexorApp, ui: &mut egui::Ui) {
 }
 
 pub fn show(app: &mut VexorApp, ctx: &Context) {
-    egui::SidePanel::left("repeater_sidebar")
+    app.repeater_state.poll_send();
+    let collection_action = egui::SidePanel::left("repeater_sidebar")
         .resizable(true)
         .default_width(240.0)
         .width_range(190.0..=380.0)
@@ -780,7 +652,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 .fill(ctx.style().visuals.window_fill)
                 .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
         )
-        .show(ctx, |ui| show_repeater_sidebar(app, ui));
+        .show(ctx, |ui| collections::sidebar(&mut app.repeater_state, ui)).inner;
 
     egui::CentralPanel::default().show(ctx, |ui| {
         show_repeater_tab_strip(app, ui);
@@ -796,14 +668,6 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             return;
         };
         let Some(tab_idx) = app.repeater_state.tabs.iter().position(|t| t.id == sel_id) else { return };
-        let mut collection_names: Vec<String> = app
-            .repeater_state
-            .tabs
-            .iter()
-            .map(|tab| normalize_collection(&tab.collection))
-            .collect();
-        collection_names.sort();
-        collection_names.dedup();
 
         let mut trigger_send = false;
         let mut save_tab = false;
@@ -813,12 +677,12 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         {
             let tab = &mut app.repeater_state.tabs[tab_idx];
             ui.horizontal_wrapped(|ui| {
-                let send_shortcut = !app.repeater_state.sending
-                    && ui.input(|i| {
-                        let primary = i.modifiers.command || i.modifiers.ctrl;
-                        primary && (i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter))
-                    });
-                let send_btn = ui.add_enabled_ui(!app.repeater_state.sending, |ui| {
+                let ready = app.repeater_state.pending_send.is_none();
+                let send_shortcut = ready && ui.input(|i| i.events.iter().any(|event| matches!(event,
+                    egui::Event::Key { key: Key::Space | Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.command || modifiers.ctrl
+                )));
+                let send_btn = ui.add_enabled_ui(ready, |ui| {
                     crate::icons::icon_button(
                         ui,
                         crate::icons::Icon::Send,
@@ -832,6 +696,13 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 if send_btn.clicked() || send_shortcut {
                     trigger_send = true;
                 }
+                ui.menu_button(if app.repeater_state.advance_after_send { "Then next ▾" } else { "Then stay ▾" }, |ui| {
+                    ui.weak("After a successful send");
+                    if ui.selectable_value(&mut app.repeater_state.advance_after_send, false, "Stay on this request").clicked()
+                        || ui.selectable_value(&mut app.repeater_state.advance_after_send, true, "Select next open request").clicked() {
+                        ui.close_menu();
+                    }
+                }).response.on_hover_text("Only the current request is sent. The next request needs another click.");
                 if ui
                     .small_button("Find")
                     .on_hover_text("Find in request and response · Ctrl/Cmd+F · Enter/F3 next · Shift+Enter/Shift+F3 previous")
@@ -859,7 +730,8 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     save_tab = true;
                 }
                 ui.menu_button("▾", |ui| {
-                    for name in &collection_names {
+                    for group in &app.repeater_state.collections {
+                        let name = &group.name;
                         if ui.selectable_label(name.as_str() == tab.collection.as_str(), name).clicked() {
                             tab.collection = name.clone();
                             save_tab = true;
@@ -949,14 +821,6 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     let len = tab.history.len();
                     let cur = app.repeater_state.history_cursor.unwrap_or(len - 1).min(len - 1);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(entry) = tab.history.get(cur) {
-                            if let Some(ms) = entry.elapsed_ms {
-                                pill(ui, &format!("{ms:.0} ms"), GREEN);
-                            }
-                            if let Some(err) = &entry.error {
-                                pill(ui, err, RED);
-                            }
-                        }
                         if ui.add_enabled(cur + 1 < len, egui::Button::new("▶")).clicked() {
                             app.repeater_state.history_cursor = Some(cur + 1);
                         }
@@ -977,42 +841,19 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             i.key_pressed(Key::F3)
                 .then_some(if i.modifiers.shift { -1 } else { 1 })
         });
-        let find_view = if let Some(tab_id) = app.repeater_state.selected_tab.clone() {
-            let request_text = request_search_text(
-                &app.repeater_state.tabs[tab_idx],
-                app.repeater_state.request_view,
-            );
-            let response_text = {
-                let tab = &app.repeater_state.tabs[tab_idx];
-                let entry = if tab.history.is_empty() {
-                    None
-                } else {
-                    let cur = app
-                        .repeater_state
-                        .history_cursor
-                        .unwrap_or(tab.history.len() - 1)
-                        .min(tab.history.len() - 1);
-                    tab.history.get(cur)
-                };
-                entry
-                    .and_then(|entry| entry.response.as_ref())
-                    .and_then(|resp| response_text_for_view(resp, app.repeater_state.resp_view))
+        let state = &mut app.repeater_state;
+        let find_view = if let Some(find) = state.find_states.get_mut(&sel_id).filter(|find| find.open) {
+            let tab = &state.tabs[tab_idx];
+            let request_text = match state.request_view {
+                RequestByteView::Raw => tab.request_raw.as_str(),
+                view => &WireView::get(&mut state.wire_view, tab, view).text,
             };
-            let state = app
-                .repeater_state
-                .find_states
-                .entry(tab_id.clone())
-                .or_default();
-            state.open.then(|| {
-                show_repeater_find_bar(
-                    ui,
-                    &tab_id,
-                    state,
-                    &request_text,
-                    response_text.as_deref(),
-                    find_nav,
-                )
-            })
+            let response_text = selected_entry(tab, state.history_cursor).and_then(|entry| {
+                cached_response_text(ctx, &entry.id, entry.response.as_ref()?, state.resp_view)
+            });
+            Some(show_repeater_find_bar(
+                ui, &sel_id, find, request_text, response_text.as_deref().map(String::as_str), find_nav,
+            ))
         } else {
             None
         };
@@ -1079,11 +920,14 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                     active_request,
                                     focus_request,
                                 );
+                                if r.changed() {
+                                    app.repeater_state.wire_view = None;
+                                }
                                 if r.lost_focus() {
                                     save_tab = true;
                                 }
                                 r.context_menu(|ui| {
-                                    if ui.button("Send Request          Ctrl+Space").clicked() {
+                                    if ui.add_enabled(app.repeater_state.pending_send.is_none(), egui::Button::new("Send Request          Ctrl+Space")).clicked() {
                                         trigger_send = true;
                                         ui.close_menu();
                                     }
@@ -1200,44 +1044,27 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             });
                     }
                     RequestByteView::Escaped | RequestByteView::Hex => {
-                        let (wire, normalize, update_cl, http2) = {
-                            let tab = &app.repeater_state.tabs[tab_idx];
-                            let wire = prepare(
-                                tab.request_raw.as_bytes(),
-                                tab.options.normalize_line_endings,
-                                tab.options.update_content_length,
-                            );
-                            (
-                                wire,
-                                tab.options.normalize_line_endings,
-                                tab.options.update_content_length,
-                                tab.options.http2,
-                            )
-                        };
-                        let text = match request_view {
-                            RequestByteView::Escaped => escaped_wire(&wire, 256 * 1024),
-                            RequestByteView::Hex => hexdump(&wire, 256 * 1024),
-                            RequestByteView::Raw => unreachable!(),
-                        };
+                        let tab = &app.repeater_state.tabs[tab_idx];
+                        let wire = WireView::get(&mut app.repeater_state.wire_view, tab, request_view);
+                        let http2 = tab.options.http2;
                         cols[0].horizontal_wrapped(|ui| {
                             if http2 {
                                 pill(ui, "HTTP/2 source view", PURPLE);
                                 pill(ui, "HPACK frames hidden", AMBER);
                             } else {
-                                pill(ui, &format!("{} wire bytes", wire.len()), AMBER);
+                                pill(ui, &format!("{} wire bytes", wire.byte_count), AMBER);
                             }
-                            if !http2 && !normalize {
+                            if !http2 && !wire.normalize {
                                 pill(ui, "line endings preserved", AMBER);
                             }
-                            if !update_cl {
+                            if !wire.update_cl {
                                 pill(ui, "Content-Length untouched", AMBER);
                             }
                             if ui.small_button("Copy view").clicked() {
-                                ui.ctx().copy_text(text.clone());
+                                ui.ctx().copy_text(wire.text.clone());
                             }
                         });
-                        let id_salt = (format!("repeater-wire-{}", app.repeater_state.tabs[tab_idx].id), request_view);
-                        readonly_code_view(&mut cols[0], &text, id_salt);
+                        readonly_code_view(&mut cols[0], &wire.text, (&tab.id, request_view));
                     }
                 }
 
@@ -1291,26 +1118,14 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             // Right: Response
             {
                 let tab = &app.repeater_state.tabs[tab_idx];
-                let entry = if tab.history.is_empty() {
-                    None
-                } else {
-                    let cur = app
-                        .repeater_state
-                        .history_cursor
-                        .unwrap_or(tab.history.len() - 1)
-                        .min(tab.history.len() - 1);
-                    tab.history.get(cur)
-                };
+                let entry = selected_entry(tab, app.repeater_state.history_cursor);
+                let response_id = entry.map_or(tab.id.as_str(), |e| &e.id);
                 if let Some(e) = entry {
-                    pill(
-                        &mut cols[1],
-                        e.protocol.as_str(),
-                        if e.protocol == vexor_core::http_raw::WireProtocol::Http2 {
-                            PURPLE
-                        } else {
-                            GREEN
-                        },
-                    );
+                    cols[1].horizontal_wrapped(|ui| {
+                        pill(ui, e.protocol.as_str(), if e.protocol == vexor_core::http_raw::WireProtocol::Http2 { PURPLE } else { GREEN });
+                        if let Some(ms) = e.elapsed_ms { pill(ui, &format!("Total {ms:.1} ms"), GREEN); }
+                        if let Some(ms) = e.ttfb_ms { pill(ui, &format!("TTFB {ms:.1} ms"), crate::theme::ACCENT_CYAN); }
+                    });
                     if let Some(err) = &e.error {
                         cols[1].label(RichText::new(format!("Request error: {err}")).color(RED));
                     }
@@ -1318,7 +1133,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 let action = if find_view.is_some() {
                     render_response_viewer_searched(
                         &mut cols[1],
-                        "repeater",
+                        response_id,
                         entry.and_then(|e| e.response.as_ref()),
                         &mut app.repeater_state.resp_view,
                         find_regex,
@@ -1328,7 +1143,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 } else {
                     render_response_viewer(
                         &mut cols[1],
-                        "repeater",
+                        response_id,
                         entry.and_then(|e| e.response.as_ref()),
                         &mut app.repeater_state.resp_view,
                     )
@@ -1344,18 +1159,29 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             let _ = app.engine.repeater_update_tab(tab);
         }
 
-        if trigger_send {
-            let tab = app.repeater_state.tabs[tab_idx].clone();
-            app.repeater_state.sending = true;
+        if trigger_send && app.repeater_state.pending_send.is_none() {
+            let tab = &app.repeater_state.tabs[tab_idx];
+            let (id, target, raw, options) = (tab.id.clone(), tab.target.clone(), tab.request_raw.clone(), tab.options.clone());
+            let (sent, done) = oneshot::channel();
+            app.repeater_state.pending_send = Some(PendingSend {
+                done,
+                advance_from: app.repeater_state.advance_after_send.then(|| id.clone()),
+            });
             app.repeater_state.history_cursor = None;
             let eng = app.engine.clone();
+            let ctx = ctx.clone();
             app.rt.spawn(async move {
-                eng.repeater_send(Some(&tab.id), tab.target, tab.request_raw, tab.options).await;
+                let result = eng.repeater_send(Some(&id), target, raw, options).await;
+                let _ = sent.send(result.error.is_none());
+                ctx.request_repaint();
             });
         }
 
         app.handle_inspector_action(inspector_act);
     });
+    if let Some(action) = collection_action {
+        action.apply(app);
+    }
 }
 
 #[cfg(test)]

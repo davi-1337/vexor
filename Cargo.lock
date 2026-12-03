@@ -978,6 +978,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "core_detect"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1282,6 +1288,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1fe0049ce51d0fb414d029e668dd72eb30bc2b739bf34296ed97bd33df544f3"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "encoding_rs"
+version = "0.8.44"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+dependencies = [
+ "cfg-if",
+ "core_detect",
+ "multiversion_no_op",
+ "rustversion",
+ "scopeguard",
+ "simdutf8",
 ]
 
 [[package]]
@@ -2514,6 +2534,12 @@ dependencies = [
  "num-traits",
  "pxfm",
 ]
+
+[[package]]
+name = "multiversion_no_op"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "naga"
@@ -4612,7 +4638,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vexor-core"
-version = "1.0.3-beta"
+version = "1.0.7-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4655,15 +4681,19 @@ dependencies = [
 
 [[package]]
 name = "vexor-gui"
-version = "1.0.3-beta"
+version = "1.0.7-beta.1"
 dependencies = [
  "anyhow",
+ "brotli",
  "chrono",
  "eframe",
  "egui",
  "egui_extras",
+ "encoding_rs",
+ "flate2",
  "httparse",
  "image",
+ "libc",
  "parking_lot",
  "regex",
  "serde",
@@ -4675,11 +4705,12 @@ dependencies = [
  "uuid",
  "vexor-core",
  "vexor-server",
+ "zstd",
 ]
 
 [[package]]
 name = "vexor-proxy"
-version = "1.0.3-beta"
+version = "1.0.7-beta.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4697,7 +4728,7 @@ dependencies = [
 
 [[package]]
 name = "vexor-server"
-version = "1.0.3-beta"
+version = "1.0.7-beta.1"
 dependencies = [
  "anyhow",
  "axum",

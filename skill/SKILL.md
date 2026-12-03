@@ -14,8 +14,8 @@ This skill is intentionally operational. Read the sections relevant to the task,
 Install the CLI, then install the version-matched skill snapshot embedded in the binary:
 
 ```bash
-# Current published pre-release (Cargo does not select pre-releases without a version):
-cargo install vexor-proxy --version 1.0.3-beta
+# Install this pre-release after publication (Cargo requires an explicit version):
+cargo install vexor-proxy --version 1.0.7-beta.1
 vexor skills install
 
 # Once a stable release exists:

@@ -128,26 +128,11 @@ pub fn highlight_http_with_search_active(
         if first_line {
             first_line = false;
             highlight_first_line(&mut job, line_no_nl, &c, dark, sz);
-            job.append(nl, 0.0, fmt(c.text, sz));
-        } else if let Some((k, v)) = line_no_nl.split_once(':') {
-            let kl = k.to_ascii_lowercase();
-            let is_sec = matches!(
-                kl.as_str(),
-                "cookie" | "set-cookie" | "authorization" | "x-api-key" | "origin" | "referer" | "x-csrf-token"
-            );
-            job.append(k, 0.0, fmt(if is_sec { c.header_sec } else { c.header_name }, sz));
-            job.append(":", 0.0, fmt(c.muted, sz));
-            if kl == "cookie" || kl == "set-cookie" {
-                highlight_kv_pairs(&mut job, v, ';', &c, sz);
-            } else {
-                job.append(v, 0.0, fmt(c.text, sz));
-            }
-            job.append(nl, 0.0, fmt(c.text, sz));
         } else {
-            job.append(segment, 0.0, fmt(c.text, sz));
+            highlight_header(&mut job, line_no_nl, &c, sz);
         }
+        job.append(nl, 0.0, fmt(c.text, sz));
     }
-
     if !body_buf.is_empty() {
         highlight_body(&mut job, &body_buf, &c, sz);
     }
@@ -171,6 +156,16 @@ fn overlay_search_matches(
         .take(500)
         .map(|m| (m.start(), m.end()))
         .collect();
+    overlay_ranges(job, &matches, dark, active_match);
+}
+
+/// Offsets are relative to this layout job, not to a soft-wrapped viewport.
+pub(crate) fn overlay_ranges(
+    job: &mut LayoutJob,
+    matches: &[(usize, usize)],
+    dark: bool,
+    active_match: Option<(usize, usize)>,
+) {
     if matches.is_empty() {
         return;
     }
@@ -195,7 +190,7 @@ fn overlay_search_matches(
     for sec in &job.sections {
         let mut cur = sec.byte_range.start;
         let end = sec.byte_range.end;
-        for &(ms, me) in &matches {
+        for &(ms, me) in matches {
             if me <= cur {
                 continue;
             }
@@ -226,22 +221,56 @@ fn overlay_search_matches(
     job.sections = new_sections;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HttpRow { Start, Header, Body, Json, Markup, Continuation }
+
+pub(crate) fn highlight_row(text: &str, kind: HttpRow, dark: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let c = SyntaxColors::for_theme(dark);
+    match kind {
+        HttpRow::Start => highlight_first_line(&mut job, text, &c, dark, 12.5),
+        HttpRow::Header => highlight_header(&mut job, text, &c, 12.5),
+        HttpRow::Body => highlight_body(&mut job, text, &c, 12.5),
+        HttpRow::Json => highlight_json(&mut job, text, &c, 12.5),
+        HttpRow::Markup => highlight_markup(&mut job, text, &c, 12.5),
+        HttpRow::Continuation => job.append(text, 0.0, fmt(c.text, 12.5)),
+    }
+    job
+}
+
+fn highlight_header(job: &mut LayoutJob, line: &str, c: &SyntaxColors, sz: f32) {
+    if let Some((k, v)) = line.split_once(':') {
+        let kl = k.to_ascii_lowercase();
+        let is_sec = matches!(kl.as_str(),
+            "cookie" | "set-cookie" | "authorization" | "x-api-key" | "origin" | "referer" | "x-csrf-token");
+        job.append(k, 0.0, fmt(if is_sec { c.header_sec } else { c.header_name }, sz));
+        job.append(":", 0.0, fmt(c.muted, sz));
+        if kl == "cookie" || kl == "set-cookie" {
+            highlight_kv_pairs(job, v, ';', c, sz);
+        } else {
+            job.append(v, 0.0, fmt(c.text, sz));
+        }
+    } else {
+        job.append(line, 0.0, fmt(c.text, sz));
+    }
+}
+
 fn highlight_first_line(job: &mut LayoutJob, line: &str, c: &SyntaxColors, dark: bool, sz: f32) {
     // Response line: HTTP/1.1 200 OK
     if line.starts_with("HTTP/") {
         let mut parts = line.splitn(3, ' ');
         let ver = parts.next().unwrap_or("");
-        let code_str = parts.next().unwrap_or("");
-        let reason = parts.next().unwrap_or("");
-        let code_num = code_str.parse::<u16>().ok();
+        let code_str = parts.next();
+        let reason = parts.next();
+        let code_num = code_str.and_then(|s| s.parse::<u16>().ok());
         let st_col = crate::theme::status_color_for(code_num, dark);
 
         job.append(ver, 0.0, fmt(c.version, sz));
-        if !code_str.is_empty() {
+        if let Some(code_str) = code_str {
             job.append(" ", 0.0, fmt(c.text, sz));
             job.append(code_str, 0.0, fmt(st_col, sz));
         }
-        if !reason.is_empty() {
+        if let Some(reason) = reason {
             job.append(" ", 0.0, fmt(c.text, sz));
             job.append(reason, 0.0, fmt(st_col, sz));
         }
@@ -251,13 +280,13 @@ fn highlight_first_line(job: &mut LayoutJob, line: &str, c: &SyntaxColors, dark:
     // Request line: METHOD /path?a=1&b=2 HTTP/1.1
     let mut parts = line.splitn(3, ' ');
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let ver = parts.next().unwrap_or("");
+    let path = parts.next();
+    let ver = parts.next();
 
     let mcol = crate::theme::method_color_for(method, dark);
     job.append(method, 0.0, fmt(mcol, sz));
 
-    if !path.is_empty() {
+    if let Some(path) = path {
         job.append(" ", 0.0, fmt(c.text, sz));
         if let Some((base, query)) = path.split_once('?') {
             job.append(base, 0.0, fmt(c.path, sz));
@@ -267,7 +296,7 @@ fn highlight_first_line(job: &mut LayoutJob, line: &str, c: &SyntaxColors, dark:
             job.append(path, 0.0, fmt(c.path, sz));
         }
     }
-    if !ver.is_empty() {
+    if let Some(ver) = ver {
         job.append(" ", 0.0, fmt(c.text, sz));
         job.append(ver, 0.0, fmt(c.version, sz));
     }

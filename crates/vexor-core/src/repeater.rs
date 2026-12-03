@@ -1,5 +1,8 @@
 //! Repeater state: tabs, request templates, and per-tab send history.
 
+use std::collections::BTreeMap;
+
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::http_raw::{SendOptions, Target, WireProtocol};
@@ -9,6 +12,35 @@ pub const DEFAULT_COLLECTION: &str = "Default";
 
 fn default_collection() -> String {
     DEFAULT_COLLECTION.to_string()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepeaterCollection {
+    pub name: String,
+    pub collapsed: bool,
+}
+
+pub(crate) enum CollectionChange<'a> {
+    Create(&'a str),
+    Rename(&'a str, &'a str),
+    Delete(&'a str),
+    SetCollapsed(&'a str, bool),
+}
+
+fn default_collections() -> BTreeMap<String, bool> {
+    BTreeMap::from([(default_collection(), false)])
+}
+
+fn register_tab_collection(collections: &mut BTreeMap<String, bool>, name: &mut String) {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        DEFAULT_COLLECTION.clone_into(name);
+    } else if trimmed.len() != name.len() {
+        *name = trimmed.to_owned();
+    }
+    if !collections.contains_key(name) {
+        collections.insert(name.clone(), false);
+    }
 }
 
 fn default_open() -> bool {
@@ -75,9 +107,18 @@ impl RepeaterTab {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RepeaterState {
     pub tabs: Vec<RepeaterTab>,
+    /// Name to collapsed flag, independent of tab membership.
+    #[serde(default = "default_collections")]
+    collections: BTreeMap<String, bool>,
+}
+
+impl Default for RepeaterState {
+    fn default() -> Self {
+        Self { tabs: Vec::new(), collections: default_collections() }
+    }
 }
 
 impl RepeaterState {
@@ -86,24 +127,106 @@ impl RepeaterState {
             self.tabs.push(RepeaterTab::blank(1));
         }
         for tab in &mut self.tabs {
-            let collection = tab.collection.trim();
-            if collection.is_empty() {
-                tab.collection = default_collection();
-            } else if collection.len() != tab.collection.len() {
-                tab.collection = collection.to_string();
-            }
+            register_tab_collection(&mut self.collections, &mut tab.collection);
         }
     }
 
     pub fn new_tab(&mut self, name: Option<String>) -> &RepeaterTab {
+        self.new_tab_in_collection(name, default_collection())
+    }
+
+    pub(crate) fn new_tab_in_collection(&mut self, name: Option<String>, mut collection: String) -> &RepeaterTab {
+        register_tab_collection(&mut self.collections, &mut collection);
         let idx = self.tabs.len() + 1;
         let mut tab = RepeaterTab::blank(idx);
+        tab.collection = collection;
         if let Some(n) = name {
             tab.name = n;
         }
         tab.history.reserve(8);
         self.tabs.push(tab);
         self.tabs.last().unwrap()
+    }
+
+    pub(crate) fn upsert_tab(&mut self, mut tab: RepeaterTab) {
+        register_tab_collection(&mut self.collections, &mut tab.collection);
+        if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == tab.id) {
+            *slot = tab;
+        } else {
+            self.tabs.push(tab);
+        }
+    }
+
+    pub(crate) fn has_collection(&self, name: &str) -> bool {
+        self.collections.contains_key(name)
+    }
+
+    pub(crate) fn collections(&self) -> Vec<RepeaterCollection> {
+        self.collections.iter().map(|(name, &collapsed)| RepeaterCollection {
+            name: name.clone(),
+            collapsed,
+        }).collect()
+    }
+
+    /// Commit membership and metadata together, undoing only those fields if storage fails.
+    pub(crate) fn change_collection(
+        &mut self,
+        change: CollectionChange<'_>,
+        save: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        let (old, new) = match change {
+            CollectionChange::Create(name) => (None, Some(name.trim())),
+            CollectionChange::Rename(old, new) => (Some(old.trim()), Some(new.trim())),
+            CollectionChange::Delete(name) => (Some(name.trim()), None),
+            CollectionChange::SetCollapsed(name, collapsed) => {
+                let name = name.trim();
+                let flag = self.collections.get_mut(name)
+                    .ok_or_else(|| anyhow!("collection '{name}' not found"))?;
+                let previous = std::mem::replace(flag, collapsed);
+                if let Err(error) = save(self) {
+                    *self.collections.get_mut(name).unwrap() = previous;
+                    return Err(error);
+                }
+                return Ok(());
+            }
+        };
+        if let Some(name) = new {
+            ensure!(!name.is_empty(), "collection name cannot be empty");
+            ensure!(!self.collections.contains_key(name), "collection '{name}' already exists");
+        }
+        let previous = if let Some(name) = old {
+            ensure!(name != DEFAULT_COLLECTION, "cannot rename or delete the Default collection");
+            Some(self.collections.remove_entry(name).ok_or_else(|| anyhow!("collection '{name}' not found"))?)
+        } else {
+            None
+        };
+        if let Some(name) = new {
+            let collapsed = previous.as_ref().is_some_and(|(_, flag)| *flag);
+            self.collections.insert(name.to_owned(), collapsed);
+        }
+        let mut moved = Vec::new();
+        if let Some(old) = old {
+            let destination = new.unwrap_or(DEFAULT_COLLECTION);
+            for (index, tab) in self.tabs.iter_mut().enumerate() {
+                if tab.collection == old {
+                    destination.clone_into(&mut tab.collection);
+                    moved.push(index);
+                }
+            }
+        }
+        if let Err(error) = save(self) {
+            if let Some(name) = new {
+                self.collections.remove(name);
+            }
+            if let Some((name, collapsed)) = previous {
+                for index in moved {
+                    self.tabs[index].collection.clone_from(&name);
+                }
+                self.collections.insert(name, collapsed);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn push_history(&mut self, tab_id: &str, entry: RepeaterEntry) {
@@ -166,5 +289,26 @@ mod tests {
         let decoded: RepeaterTab = serde_json::from_value(value).unwrap();
         assert!(decoded.open);
         assert_eq!(decoded.collection, DEFAULT_COLLECTION);
+    }
+
+    #[test]
+    fn repeater_collection_rejections_and_failed_saves_leave_state_unchanged() {
+        use CollectionChange::*;
+        let mut state = RepeaterState::default();
+        state.new_tab(None);
+        state.new_tab_in_collection(None, "Notes".into());
+        state.change_collection(SetCollapsed("Notes", true), |_| Ok(())).unwrap();
+        let before = serde_json::to_value(&state).unwrap();
+        for change in [
+            Create("  "), Create(" Notes "), Rename("Notes", " "), Rename("Notes", " Notes"),
+            Rename("Notes", "Default"), Rename("Default ", "New"), Delete(" Default"),
+            Rename("Missing", "New"), Delete("Missing"), SetCollapsed("Missing", false),
+        ] {
+            assert!(state.change_collection(change, |_| panic!("invalid edit reached storage")).is_err());
+        }
+        for change in [Create("New"), Rename("Notes", "New"), Delete("Notes"), SetCollapsed("Notes", false)] {
+            assert!(state.change_collection(change, |_| Err(anyhow!("write failed"))).is_err());
+            assert_eq!(serde_json::to_value(&state).unwrap(), before);
+        }
     }
 }

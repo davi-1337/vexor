@@ -4,10 +4,10 @@ This reference is for operators and maintainers. It covers installing Vexor, und
 
 ## Install the CLI
 
-Current published pre-release:
+For this pre-release, after publication:
 
 ```bash
-cargo install vexor-proxy --version 1.0.3-beta
+cargo install vexor-proxy --version 1.0.7-beta.1
 ```
 
 After a stable release is published, the version flag is optional:
@@ -63,7 +63,7 @@ GitHub Releases also contain platform archives with `vexor` and `vexor-gui`. Use
 The workspace version in the root `Cargo.toml` is the release version. Internal crates use the same version, for example:
 
 ```toml
-vexor-core = { version = "1.0.3-beta", path = "../vexor-core" }
+vexor-core = { version = "1.0.7-beta.1", path = "../vexor-core" }
 ```
 
 A release version must be valid semver. Pre-release identifiers such as `1.0.2-beta.2` and `1.0.3-beta` are supported. Never reuse a version already accepted by crates.io; publish a new version instead.

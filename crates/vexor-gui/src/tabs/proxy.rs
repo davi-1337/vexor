@@ -1,6 +1,8 @@
 //! Proxy tab: Intercept queue, HTTP History (VQL + TableBuilder), Site Map,
 //! and Match & Replace rules.
 
+use std::sync::Arc;
+
 use egui::{Color32, Context, RichText, ScrollArea, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
 use vexor_core::config::{MatchReplaceRule, Settings};
@@ -78,7 +80,8 @@ pub struct ProxyTabState {
     pub flows: Vec<FlowSummary>,
     pub total_flows: usize,
     pub selected_flow_id: Option<FlowId>,
-    pub selected_flow: Option<Flow>,
+    pub selected_flow: Option<Arc<Flow>>,
+    inspector_id: String,
     pub selected_ws: Vec<WsMessage>,
     detail_pane: DetailPane,
     req_view: BodyView,
@@ -131,6 +134,7 @@ impl ProxyTabState {
             total_flows: 0,
             selected_flow_id: None,
             selected_flow: None,
+            inspector_id: String::new(),
             selected_ws: Vec::new(),
             detail_pane: DetailPane::Split,
             req_view: BodyView::Pretty,
@@ -254,7 +258,8 @@ impl ProxyTabState {
             } else {
                 self.selected_ws.clear();
             }
-            self.selected_flow = Some(f);
+            self.inspector_id = uuid::Uuid::new_v4().to_string();
+            self.selected_flow = Some(Arc::new(f));
         }
     }
 
@@ -1687,6 +1692,9 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
         if let Some(resp) = &flow.response {
             ui.separator();
             mini_badge(ui, &resp.http_version, text_muted(ui));
+            if let Some(ms) = flow.duration_ms {
+                mini_badge(ui, &format!("Total {ms:.1} ms"), text_muted(ui));
+            }
             ui.label(RichText::new(format!("resp body {} B", resp.body.len())).small().color(TEXT_MUTED));
             if let Some(cl) = resp.header("content-length") {
                 mini_badge(ui, &format!("resp CL {cl}"), AMBER);
@@ -1711,12 +1719,12 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
             ui.columns(2, |cols| {
                 cols[0].set_min_height(pane_height);
                 cols[1].set_min_height(pane_height);
-                if let Some(a) = render_request_viewer(&mut cols[0], "hist", &flow.request, &mut app.proxy_state.req_view) {
+                if let Some(a) = render_request_viewer(&mut cols[0], &app.proxy_state.inspector_id, &flow.request, &mut app.proxy_state.req_view) {
                     act = Some(a);
                 }
                 if let Some(a) = render_response_viewer(
                     &mut cols[1],
-                    "hist",
+                    &app.proxy_state.inspector_id,
                     flow.response.as_ref(),
                     &mut app.proxy_state.resp_view,
                 ) {

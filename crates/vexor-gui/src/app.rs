@@ -898,12 +898,35 @@ impl VexorApp {
 
     fn pump_events(&mut self, ctx: &Context) {
         let mut dirty_flows = false;
+        let mut reload_selected = false;
         let mut repaint = false;
 
-        while let Ok(ev) = self.events_rx.try_recv() {
+        loop {
+            let ev = match self.events_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    dirty_flows = true;
+                    reload_selected = true;
+                    continue;
+                }
+                Err(_) => break,
+            };
             repaint = true;
             match ev {
-                Event::FlowNew { .. } | Event::FlowUpdated { .. } | Event::FlowsDeleted { .. } | Event::FlowsCleared => {
+                Event::FlowNew { flow } | Event::FlowUpdated { flow } => {
+                    dirty_flows = true;
+                    reload_selected |= self.proxy_state.selected_flow_id == Some(flow.id);
+                }
+                Event::FlowsDeleted { ids } => {
+                    dirty_flows = true;
+                    if self.proxy_state.selected_flow_id.is_some_and(|id| ids.contains(&id)) {
+                        self.proxy_state.selected_flow_id = None;
+                        self.proxy_state.selected_flow = None;
+                    }
+                }
+                Event::FlowsCleared => {
+                    self.proxy_state.selected_flow_id = None;
+                    self.proxy_state.selected_flow = None;
                     dirty_flows = true;
                 }
                 Event::InterceptQueued { .. } | Event::InterceptResolved { .. } => {
@@ -957,6 +980,7 @@ impl VexorApp {
                 Event::ProjectChanged { .. } => {
                     self.reload_project_state(ctx);
                     dirty_flows = false;
+                    reload_selected = false;
                 }
                 Event::Log { entry } => {
                     if entry.level == "error" {
@@ -966,6 +990,11 @@ impl VexorApp {
                         self.toast = Some(format!("[{}] {}", entry.source, entry.msg));
                     }
                 }
+            }
+        }
+        if reload_selected {
+            if let Some(id) = self.proxy_state.selected_flow_id {
+                self.proxy_state.reload_selected_flow(&self.engine, id);
             }
         }
 
@@ -988,9 +1017,6 @@ impl VexorApp {
             self.flows_dirty = false;
             self.last_flow_refresh = Instant::now();
             self.proxy_state.refresh_flows(&self.engine);
-            if let Some(id) = self.proxy_state.selected_flow_id {
-                self.proxy_state.reload_selected_flow(&self.engine, id);
-            }
             if self.tab == MainTab::Browsers && self.browsers_state.show_drawer {
                 self.browsers_state.refresh_drawer_flows(&self.engine);
             }

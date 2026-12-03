@@ -33,7 +33,11 @@
 
 ### Repeater, collections, and workspace tabs
 
-Raw byte-exact requests, persistent Repeater collections, Safe/Exact-wire modes, HTTP/2, and extension tabs in the desktop workspace.
+Create empty collections with **+ Collection**. Use the collection header to collapse it, **+** to add a request, or right-click to rename or delete it. Deleting a collection moves its requests, including closed tabs and their histories, to **Default**.
+
+**Send** sends only the current request. The menu beside it can select the next open request in the same collection after a successful send; it does not send that request. The response shows the total elapsed time and time to first byte (TTFB) for the selected history entry.
+
+In Repeater and HTTP History, scroll **Raw**, **Pretty**, or **Hex** to inspect the entire captured message. **Pretty** formats HTML; **Render** shows the static page in an isolated Chromium preview. Preview does not run page scripts, fetch external assets, or reuse login sessions. The viewer cannot recover bytes beyond the configured capture limit.
 
 ![Vexor Repeater workspace with collections and workspace tabs](docs/images/repeater.png)
 
@@ -49,7 +53,7 @@ A shared human + AI headless browser session with its own proxy port, project pr
 
 - **Rust** 1.80+
 - **mitmproxy** (`mitmdump` on `PATH` or `~/.local/bin/mitmdump`, e.g. `uv tool install mitmproxy` or `brew install mitmproxy`)
-- **Chrome / Chromium / Brave / Edge** (for managed headless browsers)
+- **Chrome / Chromium / Brave / Edge** (for managed browsers and offline HTML Render; not needed for Raw or Pretty)
 
 ---
 
@@ -129,10 +133,10 @@ skill/            Portable AI skill & VQL reference
 
 ## Installing via Cargo
 
-Current published pre-release:
+Install this pre-release once it is published:
 
 ```bash
-cargo install vexor-proxy --version 1.0.3-beta
+cargo install vexor-proxy --version 1.0.7-beta.1
 ```
 
 After a stable release is published, the version flag is optional:

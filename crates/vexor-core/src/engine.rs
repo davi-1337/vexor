@@ -33,7 +33,7 @@ use crate::intruder::{
 };
 use crate::mitm::{serialize_request_edit, serialize_response_edit, BridgeIn, MitmHandle};
 use crate::model::{now, sort_flow_summaries, Finding, Flow, FlowId, FlowSort, FlowSource, FlowSummary, LogEntry, Severity, WsMessage};
-use crate::repeater::{make_entry, RepeaterEntry, RepeaterState, RepeaterTab};
+use crate::repeater::{make_entry, CollectionChange, RepeaterCollection, RepeaterEntry, RepeaterState, RepeaterTab};
 use crate::sitemap::{build_sitemap, SiteMapNode};
 use crate::store::Store;
 
@@ -176,9 +176,13 @@ impl VexorEngine {
 
         {
             *self.paths.write() = new_paths.clone();
-            *self.store.write() = new_store;
+            {
+                // Keep a metadata write from crossing the project boundary.
+                let mut repeater = self.repeater.lock();
+                *self.store.write() = new_store;
+                *repeater = new_repeater;
+            }
             *self.settings.lock() = new_settings.clone();
-            *self.repeater.lock() = new_repeater;
             *self.intruder_jobs.lock() = new_intruder;
             *self.summaries.lock() = summaries;
             *self.uid_to_id.lock() = uid_to_id;
@@ -868,10 +872,75 @@ impl VexorEngine {
         self.repeater.lock().tabs.clone()
     }
 
-    fn save_repeater(&self) {
-        let state = self.repeater.lock().clone();
-        let _ = self.store().kv_set_json("repeater", &state);
+    pub fn repeater_collections(&self) -> Vec<RepeaterCollection> {
+        self.repeater.lock().collections()
+    }
+
+    pub fn repeater_create_collection(&self, name: &str) -> Result<()> {
+        self.change_repeater_collection(CollectionChange::Create(name))
+    }
+
+    pub fn repeater_rename_collection(&self, old: &str, new: &str) -> Result<()> {
+        self.change_repeater_collection(CollectionChange::Rename(old, new))
+    }
+
+    pub fn repeater_delete_collection(&self, name: &str) -> Result<()> {
+        self.change_repeater_collection(CollectionChange::Delete(name))
+    }
+
+    pub fn repeater_set_collection_collapsed(&self, name: &str, collapsed: bool) -> Result<()> {
+        self.change_repeater_collection(CollectionChange::SetCollapsed(name, collapsed))
+    }
+
+    pub fn repeater_move_tab(&self, tab_id: &str, collection: &str) -> Result<()> {
+        let mut state = self.repeater.lock();
+        let name = collection.trim();
+        if !state.has_collection(name) {
+            return Err(anyhow!("collection '{name}' not found"));
+        }
+        self.set_repeater_tab_field(&mut state, tab_id, |tab| &mut tab.collection, name)
+    }
+
+    pub fn repeater_set_tab_open(&self, tab_id: &str, open: bool) -> Result<()> {
+        self.set_repeater_tab_field(&mut self.repeater.lock(), tab_id, |tab| &mut tab.open, open)
+    }
+
+    fn set_repeater_tab_field<T, V>(
+        &self,
+        state: &mut RepeaterState,
+        tab_id: &str,
+        field: fn(&mut RepeaterTab) -> &mut T,
+        value: V,
+    ) -> Result<()>
+    where
+        T: PartialEq<V> + From<V>,
+    {
+        let index = state.tabs.iter().position(|tab| tab.id == tab_id)
+            .ok_or_else(|| anyhow!("tab '{tab_id}' not found"))?;
+        let slot = field(&mut state.tabs[index]);
+        if *slot == value {
+            return Ok(());
+        }
+        let previous = std::mem::replace(slot, value.into());
+        if let Err(error) = self.save_repeater_locked(state) {
+            *field(&mut state.tabs[index]) = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn change_repeater_collection(&self, change: CollectionChange<'_>) -> Result<()> {
+        self.repeater.lock().change_collection(change, |state| self.save_repeater_locked(state))
+    }
+
+    fn save_repeater_locked(&self, state: &RepeaterState) -> Result<()> {
+        self.store.read().kv_set_json("repeater", state)?;
         self.emit(Event::RepeaterChanged);
+        Ok(())
+    }
+
+    fn save_repeater(&self) {
+        let _ = self.save_repeater_locked(&self.repeater.lock());
     }
 
     pub fn repeater_new_tab(&self, name: Option<String>) -> RepeaterTab {
@@ -879,24 +948,9 @@ impl VexorEngine {
     }
 
     pub fn repeater_new_tab_in_collection(&self, name: Option<String>, collection: String) -> RepeaterTab {
-        let collection = collection.trim();
-        let collection = if collection.is_empty() {
-            crate::repeater::DEFAULT_COLLECTION.to_string()
-        } else {
-            collection.to_string()
-        };
-        let mut st = self.repeater.lock();
-        let idx = st.tabs.len() + 1;
-        let mut tab = RepeaterTab::blank(idx);
-        if let Some(name) = name {
-            tab.name = name;
-        }
-        tab.collection = collection;
-        tab.open = true;
-        tab.history.reserve(8);
-        st.tabs.push(tab.clone());
-        drop(st);
-        self.save_repeater();
+        let mut state = self.repeater.lock();
+        let tab = state.new_tab_in_collection(name, collection).clone();
+        let _ = self.save_repeater_locked(&state);
         tab
     }
 
@@ -917,30 +971,25 @@ impl VexorEngine {
             options: options.unwrap_or_default(),
             history: Vec::new(),
         };
-        self.repeater.lock().tabs.push(tab.clone());
-        self.save_repeater();
+        let mut state = self.repeater.lock();
+        state.tabs.push(tab.clone());
+        let _ = self.save_repeater_locked(&state);
         tab
     }
 
     pub fn repeater_from_flow(&self, flow_id: FlowId) -> Result<RepeaterTab> {
         let flow = self.store().get_flow(flow_id)?.ok_or_else(|| anyhow!("flow {flow_id} not found"))?;
         let tab = RepeaterTab::from_flow(&flow);
-        self.repeater.lock().tabs.push(tab.clone());
-        self.save_repeater();
+        let mut state = self.repeater.lock();
+        state.tabs.push(tab.clone());
+        self.save_repeater_locked(&state)?;
         Ok(tab)
     }
 
     pub fn repeater_update_tab(&self, tab: RepeaterTab) -> Result<()> {
-        {
-            let mut st = self.repeater.lock();
-            if let Some(slot) = st.tabs.iter_mut().find(|t| t.id == tab.id) {
-                *slot = tab;
-            } else {
-                st.tabs.push(tab);
-            }
-        }
-        self.save_repeater();
-        Ok(())
+        let mut state = self.repeater.lock();
+        state.upsert_tab(tab);
+        self.save_repeater_locked(&state)
     }
 
     pub fn repeater_close_tab(&self, tab_id: &str) {
@@ -1505,6 +1554,99 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn repeater_collections_migrate_legacy_json_and_persist_empty_collapsed_groups() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_owned()), "collections");
+        paths.ensure().unwrap();
+        let mut a = RepeaterTab::blank(1);
+        a.collection = "  Notes  ".into();
+        a.open = false;
+        let mut b = RepeaterTab::blank(2);
+        b.collection = " \t".into();
+        let mut c = RepeaterTab::blank(3);
+        c.collection = "Notes".into();
+        let store = Store::open(&paths.db()).unwrap();
+        store.kv_set_json("repeater", &json!({ "tabs": [a, b, c] })).unwrap();
+        drop(store);
+
+        let engine = VexorEngine::open(paths.clone()).unwrap();
+        let flags = |engine: &VexorEngine| engine.repeater_collections().into_iter()
+            .map(|c| (c.name, c.collapsed)).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(flags(&engine), [("Default".into(), false), ("Notes".into(), false)].into());
+        assert_eq!(engine.repeater_tabs().iter().map(|t| t.collection.as_str()).collect::<Vec<_>>(),
+                   ["Notes", "Default", "Notes"]);
+        engine.repeater_create_collection(" Archive ").unwrap();
+        engine.repeater_set_collection_collapsed("Archive", true).unwrap();
+        engine.repeater_set_collection_collapsed("Default", true).unwrap();
+        drop(engine);
+
+        let engine = VexorEngine::open(paths).unwrap();
+        assert_eq!(flags(&engine), [("Default".into(), true), ("Notes".into(), false), ("Archive".into(), true)].into());
+        let tabs = engine.repeater_tabs();
+        assert_eq!(tabs.iter().map(|t| (&t.id, t.open)).collect::<Vec<_>>(),
+                   [(&a.id, false), (&b.id, true), (&c.id, true)]);
+        assert!(tabs.iter().all(|t| t.collection != "Archive"));
+    }
+
+    #[test]
+    fn repeater_collections_rename_delete_preserve_open_and_closed_tab_histories() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(Some(temp.path().to_owned()), "collections");
+        let engine = VexorEngine::open(paths.clone()).unwrap();
+        let mut closed = engine.repeater_new_tab_in_collection(None, "  Work ".into());
+        assert_eq!(closed.collection, "Work");
+        closed.history.push(RepeaterEntry {
+            id: "stored-entry".into(), ts: 1.0, flow_id: Some(7),
+            target: closed.target.clone(), request_raw: closed.request_raw.clone(),
+            protocol: crate::http_raw::WireProtocol::Http1,
+            response: Some(crate::model::HttpResponse { status: 200, body: vec![0, 255], ..Default::default() }),
+            elapsed_ms: Some(12.0), ttfb_ms: Some(5.0), error: None,
+        });
+        let closed_id = closed.id.clone();
+        let saved_history = json!(closed.history);
+        engine.repeater_update_tab(closed).unwrap();
+        engine.repeater_set_tab_open(&closed_id, false).unwrap();
+        let mut open = engine.repeater_tabs().remove(0);
+        open.collection = " Inbox  ".into();
+        engine.repeater_update_tab(open).unwrap();
+        assert!(engine.repeater_collections().iter().any(|c| c.name == "Inbox"));
+        assert_eq!(engine.repeater_tabs()[0].collection, "Inbox");
+        assert!(engine.repeater_move_tab(&closed_id, "Missing").is_err());
+        assert!(engine.repeater_set_tab_open("missing-id", false).is_err());
+        engine.repeater_move_tab(&closed_id, " Inbox ").unwrap();
+
+        let mut expected = engine.repeater_tabs();
+        assert_eq!(expected[1].collection, "Inbox");
+        assert!(!expected[1].open);
+        assert_eq!(json!(expected[1].history), saved_history);
+        engine.repeater_set_collection_collapsed("Inbox", true).unwrap();
+        let mut events = engine.subscribe_events();
+        engine.repeater_rename_collection(" Inbox", " Review ").unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::RepeaterChanged)));
+        for tab in &mut expected {
+            tab.collection = "Review".into();
+        }
+        assert_eq!(json!(engine.repeater_tabs()), json!(expected));
+        assert!(engine.repeater_collections().iter().any(|c| c.name == "Review" && c.collapsed));
+        assert!(!engine.repeater_collections().iter().any(|c| c.name == "Inbox"));
+        engine.repeater_delete_collection("Review").unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::RepeaterChanged)));
+        drop(engine);
+
+        let reopened = VexorEngine::open(paths).unwrap();
+        for tab in &mut expected {
+            tab.collection = "Default".into();
+        }
+        assert_eq!(json!(reopened.repeater_tabs()), json!(expected));
+        assert!(!reopened.repeater_collections().iter().any(|c| c.name == "Review"));
+        assert!(reopened.repeater_collections().iter().any(|c| c.name == "Work"));
+        assert!(!reopened.repeater_collections().iter().any(|c| c.name == "Missing"));
+        reopened.repeater_set_tab_open(&closed_id, true).unwrap();
+        expected[1].open = true;
+        assert_eq!(json!(reopened.repeater_tabs()), json!(expected));
+    }
 
     #[tokio::test]
     async fn engine_sends_smuggling_payload_verbatim_and_target_parses_two_requests() {

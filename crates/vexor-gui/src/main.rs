@@ -3,6 +3,7 @@
 mod app;
 mod autorepeater;
 mod fonts;
+mod html_preview;
 mod icons;
 mod palette;
 mod request_actions;

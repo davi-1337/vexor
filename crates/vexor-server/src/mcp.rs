@@ -174,6 +174,46 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
         "vexor_repeater_create" => Ok(txt(c.post("/api/v1/repeater/tabs", &a).await?)),
         "vexor_http_send" => Ok(txt(c.post("/api/v1/http/send", &a).await?)),
         "vexor_logs_list" => Ok(txt(c.get("/api/v1/logs").await?)),
+        "vexor_extensions_list" => Ok(txt(c.get("/api/v1/extensions").await?)),
+        "vexor_extensions_reload" => Ok(txt(c.post("/api/v1/extensions/reload", &json!({})).await?)),
+        "vexor_extension_get" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            Ok(txt(c.get(&format!("/api/v1/extensions/{id}")).await?))
+        }
+        "vexor_extension_validate" => Ok(txt(c.post("/api/v1/extensions/validate", &a).await?)),
+        "vexor_extension_save" => {
+            let id = a.get("manifest").and_then(|m| m.get("id")).and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing manifest.id"))?;
+            Ok(txt(c.put(&format!("/api/v1/extensions/{id}"), &a).await?))
+        }
+        "vexor_extension_duplicate" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            let new_id = a.get("new_id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing new_id"))?;
+            let document = c.get(&format!("/api/v1/extensions/{id}")).await?;
+            let document = document.get("document").cloned().ok_or_else(|| anyhow::anyhow!("missing extension document"))?;
+            let mut manifest = document.get("manifest").cloned().ok_or_else(|| anyhow::anyhow!("missing extension manifest"))?;
+            manifest["id"] = json!(new_id);
+            if let Some(name) = a.get("name").and_then(|v| v.as_str()) {
+                manifest["name"] = json!(name);
+            }
+            let body = json!({ "manifest": manifest, "source": document.get("source") });
+            Ok(txt(c.put(&format!("/api/v1/extensions/{new_id}"), &body).await?))
+        }
+        "vexor_extension_delete" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing extension id"))?;
+            Ok(txt(c.delete(&format!("/api/v1/extensions/{id}")).await?))
+        }
+        "vexor_extension_run" => Ok(txt(c.post("/api/v1/extensions/start", &a).await?)),
+        "vexor_extension_status" => {
+            if let Some(id) = a.get("id").and_then(|v| v.as_str()) {
+                Ok(txt(c.get(&format!("/api/v1/extensions/jobs/{id}")).await?))
+            } else {
+                Ok(txt(c.get("/api/v1/extensions/jobs").await?))
+            }
+        }
+        "vexor_extension_cancel" => {
+            let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing job id"))?;
+            Ok(txt(c.post(&format!("/api/v1/extensions/jobs/{id}/cancel"), &json!({})).await?))
+        }
         "vexor_intruder_start" => Ok(txt(c.post("/api/v1/intruder/start", &a).await?)),
         "vexor_intruder_status" => {
             if let Some(id) = a.get("id").and_then(|v| v.as_str()) {
@@ -403,6 +443,70 @@ fn tool_defs() -> Vec<Value> {
             "required": ["target", "raw_request"]
         })),
         tool("vexor_logs_list", "Read Vexor application logs, including browser, proxy, and request-processing diagnostics.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extensions_list", "List installed JavaScript extensions, manifests, configuration schemas and loader errors.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extensions_reload", "Reload JavaScript extensions from ./extensions and the active project extensions directory.", json!({ "type": "object", "properties": {} })),
+        tool("vexor_extension_get", "Get the complete editable manifest and JavaScript source for an installed extension.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_extension_validate", "Validate a manifest and JavaScript source contract without saving or sending requests.", json!({
+            "type": "object",
+            "properties": {
+                "manifest": { "type": "object" },
+                "source": { "type": "string" }
+            },
+            "required": ["manifest", "source"]
+        })),
+        tool("vexor_extension_save", "Create or replace a local extension override after validating its manifest and JavaScript. Built-ins remain available when the override is deleted.", json!({
+            "type": "object",
+            "properties": {
+                "manifest": { "type": "object", "description": "Complete manifest including id, name, version, description, entry, default_config and config_schema" },
+                "source": { "type": "string", "description": "Complete JavaScript source implementing VexorExtension.start and onResult" }
+            },
+            "required": ["manifest", "source"]
+        })),
+        tool("vexor_extension_duplicate", "Copy an installed extension, including custom overrides, to a new editable extension id.", json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "new_id": { "type": "string" },
+                "name": { "type": "string" }
+            },
+            "required": ["id", "new_id"]
+        })),
+        tool("vexor_extension_delete", "Delete a local extension override by id without recursive directory deletion; embedded defaults are restored if present.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
+        tool("vexor_extension_run", "Start an active JavaScript extension job. The extension sends real requests through Vexor; use only on an authorized target. Returns a job id for polling logs, exchanges and finding_ids.", json!({
+            "type": "object",
+            "properties": {
+                "extension_id": { "type": "string", "description": "Manifest id, e.g. request-smuggler or race-condition" },
+                "target": {
+                    "type": "object",
+                    "properties": {
+                        "host": { "type": "string" },
+                        "port": { "type": "integer" },
+                        "tls": { "type": "boolean" }
+                    },
+                    "required": ["host", "port", "tls"]
+                },
+                "raw_request": { "type": "string", "description": "Complete HTTP/1.1 request, including authentication and any extension placeholders." },
+                "config": { "type": "object", "description": "Optional configuration overlaid on the extension manifest defaults." }
+            },
+            "required": ["extension_id", "target", "raw_request"]
+        })),
+        tool("vexor_extension_status", "List extension jobs or inspect one job's state, progress, logs, raw exchanges and persisted finding ids.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } }
+        })),
+        tool("vexor_extension_cancel", "Cancel a running extension job and close its in-flight network operations.", json!({
+            "type": "object",
+            "properties": { "id": { "type": "string" } },
+            "required": ["id"]
+        })),
         tool("vexor_intruder_start", "Start a parameterized Intruder batch request job using §payload§ markers.", json!({
             "type": "object",
             "properties": {

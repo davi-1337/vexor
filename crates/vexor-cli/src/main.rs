@@ -115,6 +115,11 @@ enum Cmd {
         #[arg(long)]
         http2: bool,
     },
+    /// Run and inspect JavaScript extensions
+    Extension {
+        #[command(subcommand)]
+        action: ExtensionCmd,
+    },
     /// List AI/operator security reports
     Findings {
         #[arg(long)]
@@ -191,6 +196,40 @@ enum BrowserCmd {
 }
 
 #[derive(Subcommand)]
+enum ExtensionCmd {
+    List,
+    Reload,
+    Show { id: String },
+    Validate { manifest: PathBuf, source: PathBuf },
+    Save { manifest: PathBuf, source: PathBuf },
+    Duplicate {
+        id: String,
+        new_id: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Delete { id: String },
+    Run {
+        extension_id: String,
+        /// Target URL/host; inferred from --from-flow when omitted
+        target: Option<String>,
+        /// Raw request file, or '-' for stdin
+        file: Option<String>,
+        /// Build the request and target from a captured flow
+        #[arg(long)]
+        from_flow: Option<i64>,
+        /// Inline JSON object, or @path/to/config.json
+        #[arg(long)]
+        config: Option<String>,
+        /// Poll and stream logs until the job finishes
+        #[arg(long)]
+        wait: bool,
+    },
+    Status { id: Option<String> },
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
 enum ScopeCmd {
     Show,
     Add { pattern: String },
@@ -262,6 +301,56 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn extension_document_input(manifest: PathBuf, source: PathBuf) -> Result<serde_json::Value> {
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(manifest)?)?;
+    if !manifest.is_object() {
+        anyhow::bail!("extension manifest must be a JSON object");
+    }
+    Ok(json!({ "manifest": manifest, "source": std::fs::read_to_string(source)? }))
+}
+
+async fn extension_request_input(
+    client: &VexorClient,
+    target: Option<String>,
+    file: Option<String>,
+    from_flow: Option<i64>,
+) -> Result<(Target, String)> {
+    if from_flow.is_some() && file.is_some() {
+        anyhow::bail!("use either a request file or --from-flow, not both");
+    }
+    if let Some(flow_id) = from_flow {
+        let value = client.get(&format!("/api/v1/flows/{flow_id}")).await?;
+        let request = value
+            .get("flow")
+            .and_then(|flow| flow.get("request"))
+            .ok_or_else(|| anyhow::anyhow!("flow {flow_id} has no request"))?;
+        let target = match target {
+            Some(target) => Target::parse(&target)?,
+            None => Target::new(
+                request.get("host").and_then(|value| value.as_str()).unwrap_or(""),
+                request.get("port").and_then(|value| value.as_u64()).unwrap_or(443) as u16,
+                request.get("scheme").and_then(|value| value.as_str()) == Some("https"),
+            ),
+        };
+        let raw = value
+            .get("req_raw")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| anyhow::anyhow!("flow {flow_id} has no raw request"))?
+            .to_string();
+        return Ok((target, raw));
+    }
+    let target = Target::parse(&target.ok_or_else(|| anyhow::anyhow!("missing target"))?)?;
+    let file = file.ok_or_else(|| anyhow::anyhow!("missing raw request file, '-' or --from-flow"))?;
+    let raw = if file == "-" {
+        let mut buffer = String::new();
+        std::io::stdin().read_to_string(&mut buffer)?;
+        buffer
+    } else {
+        std::fs::read_to_string(file)?
+    };
+    Ok((target, raw))
 }
 
 async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
@@ -406,6 +495,88 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 .await?;
             println!("{}", res.get("resp_raw").and_then(|x| x.as_str()).unwrap_or("(no response)"));
         }
+        Cmd::Extension { action } => match action {
+            ExtensionCmd::List => println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/extensions").await?)?),
+            ExtensionCmd::Reload => println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/reload", &json!({})).await?)?),
+            ExtensionCmd::Show { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.get(&format!("/api/v1/extensions/{id}")).await?)?);
+            }
+            ExtensionCmd::Validate { manifest, source } => {
+                let document = extension_document_input(manifest, source)?;
+                println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/extensions/validate", &document).await?)?);
+            }
+            ExtensionCmd::Save { manifest, source } => {
+                let document = extension_document_input(manifest, source)?;
+                let id = document
+                    .get("manifest")
+                    .and_then(|manifest| manifest.get("id"))
+                    .and_then(|id| id.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing manifest.id"))?;
+                println!("{}", serde_json::to_string_pretty(&c.put(&format!("/api/v1/extensions/{id}"), &document).await?)?);
+            }
+            ExtensionCmd::Duplicate { id, new_id, name } => {
+                let response = c.get(&format!("/api/v1/extensions/{id}")).await?;
+                let document = response.get("document").cloned().ok_or_else(|| anyhow::anyhow!("missing extension document"))?;
+                let mut manifest = document.get("manifest").cloned().ok_or_else(|| anyhow::anyhow!("missing extension manifest"))?;
+                manifest["id"] = json!(new_id);
+                if let Some(name) = name {
+                    manifest["name"] = json!(name);
+                }
+                let document = json!({ "manifest": manifest, "source": document.get("source") });
+                println!("{}", serde_json::to_string_pretty(&c.put(&format!("/api/v1/extensions/{new_id}"), &document).await?)?);
+            }
+            ExtensionCmd::Delete { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.delete(&format!("/api/v1/extensions/{id}")).await?)?);
+            }
+            ExtensionCmd::Status { id } => {
+                let path = id.map(|id| format!("/api/v1/extensions/jobs/{id}")).unwrap_or_else(|| "/api/v1/extensions/jobs".into());
+                println!("{}", serde_json::to_string_pretty(&c.get(&path).await?)?);
+            }
+            ExtensionCmd::Cancel { id } => {
+                println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/extensions/jobs/{id}/cancel"), &json!({})).await?)?);
+            }
+            ExtensionCmd::Run { extension_id, target, file, from_flow, config, wait } => {
+                let (target, raw_request) = extension_request_input(c, target, file, from_flow).await?;
+                let config = match config {
+                    Some(value) if value.starts_with('@') => std::fs::read_to_string(&value[1..])?,
+                    Some(value) => value,
+                    None => "{}".into(),
+                };
+                let config: serde_json::Value = serde_json::from_str(&config)?;
+                if !config.is_object() {
+                    anyhow::bail!("extension config must be a JSON object");
+                }
+                let mut response = c
+                    .post(
+                        "/api/v1/extensions/start",
+                        &json!({ "extension_id": extension_id, "target": target, "raw_request": raw_request, "config": config }),
+                    )
+                    .await?;
+                if wait {
+                    let id = response
+                        .get("job")
+                        .and_then(|job| job.get("id"))
+                        .and_then(|id| id.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("missing extension job id"))?
+                        .to_string();
+                    let mut logs_seen = 0usize;
+                    loop {
+                        response = c.get(&format!("/api/v1/extensions/jobs/{id}")).await?;
+                        let job = response.get("job").cloned().unwrap_or_else(|| json!({}));
+                        let logs = job.get("logs").and_then(|logs| logs.as_array()).cloned().unwrap_or_default();
+                        for log in logs.iter().skip(logs_seen) {
+                            eprintln!("[{}] {}", log.get("level").and_then(|v| v.as_str()).unwrap_or("info"), log.get("message").and_then(|v| v.as_str()).unwrap_or(""));
+                        }
+                        logs_seen = logs.len();
+                        if job.get("state").and_then(|state| state.as_str()) != Some("running") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&response)?);
+            }
+        },
         Cmd::Findings { clear } => {
             if clear {
                 c.post("/api/v1/findings/clear", &json!({})).await?;

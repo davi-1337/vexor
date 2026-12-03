@@ -20,6 +20,9 @@ use crate::browser::{
 use crate::comparer::{diff_lines, DiffSummary};
 use crate::config::{sanitize_project_name, MatchReplaceRule, Paths, ProjectInfo, Scope, Settings};
 use crate::events::{Event, Frame, ProxyStatus};
+use crate::extension::{
+    ExtensionDocument, ExtensionInfo, ExtensionJobSnapshot, ExtensionManager, ExtensionRunRequest, ExtensionSaveRequest,
+};
 use crate::filter::Filter;
 use crate::http_raw::{parse_request, send as raw_send, SendOptions, Target};
 use crate::intercept::{InterceptAction, InterceptItem, InterceptQueue, InterceptResolution};
@@ -39,6 +42,7 @@ pub struct VexorEngine {
     settings: Mutex<Settings>,
     mitm: Arc<MitmHandle>,
     pub browsers: Arc<BrowserManager>,
+    pub extensions: Arc<ExtensionManager>,
     pub intercept: Arc<InterceptQueue>,
     repeater: Mutex<RepeaterState>,
     intruder_jobs: Arc<Mutex<HashMap<String, IntruderJob>>>,
@@ -73,6 +77,7 @@ impl VexorEngine {
         })?;
 
         let browsers = Arc::new(BrowserManager::new(events_tx.clone(), frames_tx.clone()));
+        let extensions = ExtensionManager::new(&paths);
 
         Ok(Arc::new(Self {
             paths: RwLock::new(paths),
@@ -80,6 +85,7 @@ impl VexorEngine {
             settings: Mutex::new(settings),
             mitm: Arc::new(MitmHandle::empty()),
             browsers,
+            extensions,
             intercept: Arc::new(InterceptQueue::new()),
             repeater: Mutex::new(repeater),
             intruder_jobs: Arc::new(Mutex::new(intruder_map)),
@@ -161,10 +167,11 @@ impl VexorEngine {
             summaries.push(f.summary(in_scope));
         })?;
 
-        // Cancel any running Intruder jobs from previous project.
+        // Cancel active jobs before replacing the project store.
         for j in self.intruder_jobs.lock().values() {
             j.cancel.store(true, Ordering::Relaxed);
         }
+        self.extensions.reset(&new_paths).await;
 
         {
             *self.paths.write() = new_paths.clone();
@@ -343,6 +350,7 @@ impl VexorEngine {
     }
 
     pub async fn shutdown(&self) {
+        self.extensions.shutdown().await;
         self.browsers.stop_all().await;
         self.stop_proxy().await;
     }
@@ -1047,6 +1055,62 @@ impl VexorEngine {
             .lock()
             .get(id)
             .map(|j| (j.status.clone(), j.results.clone()))
+    }
+
+    // --------------------------------------------------------- JavaScript Extensions
+    pub fn extension_list(&self) -> Vec<ExtensionInfo> {
+        self.extensions.list()
+    }
+
+    pub fn extension_load_errors(&self) -> Vec<String> {
+        self.extensions.load_errors()
+    }
+
+    pub fn extension_document(&self, id: &str) -> Option<ExtensionDocument> {
+        self.extensions.document(id)
+    }
+
+    pub fn extension_validate(&self, request: ExtensionSaveRequest) -> Result<()> {
+        ExtensionManager::validate_document(&request)
+    }
+
+    pub fn extension_save(&self, request: ExtensionSaveRequest) -> Result<ExtensionDocument> {
+        let document = self.extensions.save(&self.paths(), request)?;
+        self.emit(Event::ExtensionsChanged);
+        Ok(document)
+    }
+
+    pub fn extension_delete(&self, id: &str) -> Result<bool> {
+        let deleted = self.extensions.delete(&self.paths(), id)?;
+        if deleted {
+            self.emit(Event::ExtensionsChanged);
+        }
+        Ok(deleted)
+    }
+
+    pub fn extension_jobs(&self) -> Vec<ExtensionJobSnapshot> {
+        self.extensions.jobs()
+    }
+
+    pub fn extension_job(&self, id: &str) -> Option<ExtensionJobSnapshot> {
+        self.extensions.job(id)
+    }
+
+    pub fn extension_start(self: &Arc<Self>, request: ExtensionRunRequest) -> Result<ExtensionJobSnapshot> {
+        let snapshot = self.extensions.start(self.clone(), request)?;
+        self.log("info", "extensions", format!("started extension job {}", snapshot.id));
+        Ok(snapshot)
+    }
+
+    pub fn extension_cancel(&self, id: &str) -> bool {
+        let cancelled = self.extensions.cancel(id);
+        self.emit(Event::ExtensionsChanged);
+        cancelled
+    }
+
+    pub fn extension_reload(&self) {
+        self.extensions.reload(&self.paths());
+        self.emit(Event::ExtensionsChanged);
     }
 
     // --------------------------------------------------------- Browsers

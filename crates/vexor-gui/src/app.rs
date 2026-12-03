@@ -15,6 +15,7 @@ use vexor_core::VexorEngine;
 use crate::icons::{draw_logo, icon_nav_tab, inline_icon, Icon};
 use crate::tabs::{
     browsers::BrowsersTabState,
+    extensions::ExtensionsTabState,
     intruder::IntruderTabState,
     proxy::{ProxySubTab, ProxyTabState},
     repeater::RepeaterTabState,
@@ -28,6 +29,7 @@ pub enum MainTab {
     Proxy,
     Repeater,
     Intruder,
+    Extensions,
     Browsers,
     Decoder,
     Comparer,
@@ -56,6 +58,7 @@ pub struct VexorApp {
     pub proxy_state: ProxyTabState,
     pub repeater_state: RepeaterTabState,
     pub intruder_state: IntruderTabState,
+    pub extensions_state: ExtensionsTabState,
     pub browsers_state: BrowsersTabState,
     pub tools: ToolsState,
     pub theme_settings: ThemeSettings,
@@ -128,6 +131,7 @@ impl VexorApp {
         proxy_state.refresh_flows(&engine);
         let repeater_state = RepeaterTabState::new(&engine);
         let intruder_state = IntruderTabState::default();
+        let extensions_state = ExtensionsTabState::new(&engine);
         let browsers_state = BrowsersTabState::new(&engine);
         let tools = ToolsState::new(&engine);
         let theme_settings = ThemeSettings::load(&engine.paths().home);
@@ -142,6 +146,7 @@ impl VexorApp {
             proxy_state,
             repeater_state,
             intruder_state,
+            extensions_state,
             browsers_state,
             tools,
             theme_settings,
@@ -239,6 +244,7 @@ impl VexorApp {
         self.repeater_state = RepeaterTabState::new(&self.engine);
         self.intruder_state = IntruderTabState::default();
         self.intruder_state.refresh(&self.engine);
+        self.extensions_state = ExtensionsTabState::new(&self.engine);
         self.browsers_state = BrowsersTabState::new(&self.engine);
         self.tools = ToolsState::new(&self.engine);
         self.browser_textures.clear();
@@ -301,6 +307,8 @@ impl VexorApp {
                     Some(MainTab::Comparer)
                 } else if i.key_pressed(egui::Key::Num8) {
                     Some(MainTab::Settings)
+                } else if i.key_pressed(egui::Key::Num9) {
+                    Some(MainTab::Extensions)
                 } else {
                     None
                 }
@@ -429,6 +437,11 @@ impl VexorApp {
                 }
                 Event::RepeaterChanged => {
                     self.repeater_state.sync_from_engine(&self.engine);
+                }
+                Event::ExtensionsChanged => {
+                    if self.tab == MainTab::Extensions {
+                        self.extensions_state.refresh(&self.engine);
+                    }
                 }
                 Event::Intruder { .. } => {
                     self.intruder_state.refresh(&self.engine);
@@ -640,6 +653,8 @@ impl eframe::App for VexorApp {
                     let r_badge = (repeater_cnt > 0).then(|| repeater_cnt.to_string());
                     let b_badge = (browsers_cnt > 0).then(|| browsers_cnt.to_string());
                     let f_badge = (findings_cnt > 0).then(|| findings_cnt.to_string());
+                    let extension_running = self.extensions_state.jobs.iter().filter(|job| job.finished_at.is_none()).count();
+                    let x_badge = (extension_running > 0).then(|| extension_running.to_string());
 
                     if icon_nav_tab(ui, self.tab == MainTab::Proxy, Icon::Proxy, "Proxy", p_badge.as_deref().map(|s| (s, AMBER)), "HTTP history, Intercept, Site Map · Ctrl/Cmd+1") {
                         self.tab = MainTab::Proxy;
@@ -649,6 +664,10 @@ impl eframe::App for VexorApp {
                     }
                     if icon_nav_tab(ui, self.tab == MainTab::Intruder, Icon::Intruder, "Intruder", None, "Parameterized batch testing · Ctrl/Cmd+3") {
                         self.tab = MainTab::Intruder;
+                    }
+                    if icon_nav_tab(ui, self.tab == MainTab::Extensions, Icon::Sparkles, "Extensions", x_badge.as_deref().map(|s| (s, ACCENT_CYAN)), "Sandboxed JavaScript and active scanners · Ctrl/Cmd+9") {
+                        self.tab = MainTab::Extensions;
+                        self.extensions_state.refresh(&self.engine);
                     }
                     if icon_nav_tab(ui, self.tab == MainTab::Browsers, Icon::Browsers, "Browsers", b_badge.as_deref().map(|s| (s, ACCENT_CYAN)), "Shared human + AI browsers · Ctrl/Cmd+4") {
                         self.tab = MainTab::Browsers;
@@ -756,6 +775,7 @@ impl eframe::App for VexorApp {
             MainTab::Proxy => crate::tabs::proxy::show(self, ctx),
             MainTab::Repeater => crate::tabs::repeater::show(self, ctx),
             MainTab::Intruder => crate::tabs::intruder::show(self, ctx),
+            MainTab::Extensions => crate::tabs::extensions::show(self, ctx),
             MainTab::Browsers => crate::tabs::browsers::show(self, ctx),
             MainTab::Decoder => crate::tabs::tools::show_decoder(self, ctx),
             MainTab::Comparer => crate::tabs::tools::show_comparer(self, ctx),

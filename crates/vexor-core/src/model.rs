@@ -262,6 +262,7 @@ pub enum FlowSource {
     Repeater,
     Intruder,
     Logger,
+    Extension,
 }
 
 impl FlowSource {
@@ -271,6 +272,7 @@ impl FlowSource {
             FlowSource::Repeater => "repeater",
             FlowSource::Intruder => "intruder",
             FlowSource::Logger => "logger",
+            FlowSource::Extension => "extension",
         }
     }
     pub fn parse(s: &str) -> Self {
@@ -278,6 +280,7 @@ impl FlowSource {
             "repeater" => FlowSource::Repeater,
             "intruder" => FlowSource::Intruder,
             "logger" => FlowSource::Logger,
+            "extension" => FlowSource::Extension,
             _ => FlowSource::Proxy,
         }
     }

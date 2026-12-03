@@ -32,6 +32,7 @@ pub enum Event {
     Browsers { browsers: Vec<BrowserInfo> },
     BrowserDialog { browser: String, tab: String, kind: String, message: String, url: String },
     RepeaterChanged,
+    ExtensionsChanged,
     Intruder { job: JobStatus },
     SettingsChanged,
     ProjectChanged { project: String },

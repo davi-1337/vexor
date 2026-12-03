@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use vexor_core::browser::{LaunchBrowserOptions, MouseKind};
 use vexor_core::codec::Transform;
 use vexor_core::config::{MatchReplaceRule, Scope, Settings};
+use vexor_core::extension::{ExtensionRunRequest, ExtensionSaveRequest};
 use vexor_core::http_raw::{SendOptions, Target};
 use vexor_core::intercept::{InterceptAction, InterceptResolution};
 use vexor_core::intruder::IntruderConfig;
@@ -133,6 +134,14 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/intruder/start", post(start_intruder))
         .route("/api/v1/intruder/jobs/:id", get(get_intruder_job))
         .route("/api/v1/intruder/jobs/:id/cancel", post(cancel_intruder_job))
+        .route("/api/v1/extensions", get(list_extensions))
+        .route("/api/v1/extensions/reload", post(reload_extensions))
+        .route("/api/v1/extensions/validate", post(validate_extension))
+        .route("/api/v1/extensions/start", post(start_extension))
+        .route("/api/v1/extensions/:id", get(get_extension_document).put(save_extension).delete(delete_extension))
+        .route("/api/v1/extensions/jobs", get(list_extension_jobs))
+        .route("/api/v1/extensions/jobs/:id", get(get_extension_job))
+        .route("/api/v1/extensions/jobs/:id/cancel", post(cancel_extension_job))
         .route("/api/v1/browsers", get(list_browsers))
         .route("/api/v1/browsers/detected", get(list_detected_browsers))
         .route("/api/v1/browsers/launch", post(launch_browser))
@@ -575,6 +584,76 @@ async fn get_intruder_job(State(s): State<AppState>, Path(id): Path<String>) -> 
 
 async fn cancel_intruder_job(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     Ok(Json(json!({ "cancelled": s.engine.intruder_cancel(&id) })))
+}
+
+async fn list_extensions(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({
+        "extensions": s.engine.extension_list(),
+        "errors": s.engine.extension_load_errors(),
+    })))
+}
+
+async fn reload_extensions(State(s): State<AppState>) -> ApiResult<Value> {
+    s.engine.extension_reload();
+    Ok(Json(json!({
+        "extensions": s.engine.extension_list(),
+        "errors": s.engine.extension_load_errors(),
+    })))
+}
+
+async fn get_extension_document(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let document = s
+        .engine
+        .extension_document(&id)
+        .ok_or_else(|| ApiError(anyhow::anyhow!("extension {id} not found"), StatusCode::NOT_FOUND))?;
+    Ok(Json(json!({ "document": document })))
+}
+
+async fn validate_extension(State(s): State<AppState>, Json(request): Json<ExtensionSaveRequest>) -> ApiResult<Value> {
+    s.engine.extension_validate(request)?;
+    Ok(Json(json!({ "valid": true })))
+}
+
+async fn save_extension(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<ExtensionSaveRequest>,
+) -> ApiResult<Value> {
+    if request.manifest.id != id {
+        return Err(ApiError(anyhow::anyhow!("manifest id must match the URL id"), StatusCode::BAD_REQUEST));
+    }
+    let document = s.engine.extension_save(request)?;
+    Ok(Json(json!({ "document": document })))
+}
+
+async fn delete_extension(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let deleted = s.engine.extension_delete(&id)?;
+    Ok(Json(json!({
+        "deleted": deleted,
+        "extensions": s.engine.extension_list(),
+        "errors": s.engine.extension_load_errors(),
+    })))
+}
+
+async fn start_extension(State(s): State<AppState>, Json(request): Json<ExtensionRunRequest>) -> ApiResult<Value> {
+    let job = s.engine.extension_start(request)?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn list_extension_jobs(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(Json(json!({ "jobs": s.engine.extension_jobs() })))
+}
+
+async fn get_extension_job(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let job = s
+        .engine
+        .extension_job(&id)
+        .ok_or_else(|| ApiError(anyhow::anyhow!("extension job {id} not found"), StatusCode::NOT_FOUND))?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn cancel_extension_job(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    Ok(Json(json!({ "cancelled": s.engine.extension_cancel(&id) })))
 }
 
 async fn list_browsers(State(s): State<AppState>) -> ApiResult<Value> {

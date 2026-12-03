@@ -1,0 +1,35 @@
+{
+  "id": "request-smuggler",
+  "name": "Request Smuggler",
+  "version": "1.0.0",
+  "author": "Vexor",
+  "description": "Active HTTP/1.1 desynchronization probes with CL.TE, TE.CL and TE.TE permutations, controls, timeout differentials and repeated confirmation.",
+  "entry": "extension.js",
+  "default_config": {
+    "techniques": ["CL.TE", "TE.CL", "TE.TE"],
+    "permutations": ["vanilla", "space1", "nameprefix1", "valueprefix1", "vertwrap", "tabwrap", "connection"],
+    "timeout_ms": 4000,
+    "confirmations": 2,
+    "convert_get_to_post": true,
+    "stop_on_finding": true
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "techniques": {
+        "type": "array",
+        "title": "Techniques",
+        "items": {"type": "string", "enum": ["CL.TE", "TE.CL", "TE.TE"]}
+      },
+      "permutations": {
+        "type": "array",
+        "title": "TE obfuscation permutations",
+        "items": {"type": "string", "enum": ["vanilla", "underjoin1", "spacejoin1", "space1", "nameprefix1", "nameprefix2", "valueprefix1", "nospace1", "linewrapped1", "doublewrapped", "gareth1", "badsetupCR", "badsetupLF", "vertwrap", "tabwrap", "multiCase", "UPPERCASE", "0dwrap", "0dspam", "connection", "spjunk", "backslash", "0dsuffix", "tabsuffix"]}
+      },
+      "timeout_ms": {"type": "integer", "title": "Probe timeout (ms)", "minimum": 500, "maximum": 30000},
+      "confirmations": {"type": "integer", "title": "Confirmation rounds", "minimum": 1, "maximum": 5},
+      "convert_get_to_post": {"type": "boolean", "title": "Convert GET to POST"},
+      "stop_on_finding": {"type": "boolean", "title": "Stop after first confirmed finding"}
+    }
+  }
+}

@@ -6,6 +6,10 @@ pub mod comparer;
 pub mod config;
 pub mod engine;
 pub mod events;
+pub mod extension;
+mod extension_runtime;
+#[cfg(test)]
+mod extension_tests;
 pub mod filter;
 pub mod http_raw;
 pub mod intercept;

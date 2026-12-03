@@ -587,6 +587,72 @@ pub async fn send(target: &Target, raw: &[u8], opts: &SendOptions) -> Result<Raw
     })
 }
 
+/// Sends requests on independent connections and releases their final byte through a barrier.
+/// All but the last byte is written and flushed first so connection and TLS latency do not
+/// determine which request reaches the application first.
+pub async fn send_race(target: &Target, raws: &[String], opts: &SendOptions) -> Vec<(usize, Result<RawExchange>)> {
+    if raws.is_empty() {
+        return Vec::new();
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(raws.len()));
+    let timeout = Duration::from_millis(opts.timeout_ms.max(100));
+    let tasks = raws.iter().enumerate().map(|(index, raw)| {
+        let target = target.clone();
+        let barrier = barrier.clone();
+        let bytes = prepare(raw.as_bytes(), opts.normalize_line_endings, opts.update_content_length);
+        let is_head = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"HEAD");
+        async move {
+            let result = tokio::time::timeout(timeout, async {
+                if bytes.is_empty() {
+                    bail!("empty request");
+                }
+                let tcp = TcpStream::connect((target.host.as_str(), target.port))
+                    .await
+                    .with_context(|| format!("connect {}:{}", target.host, target.port))?;
+                tcp.set_nodelay(true).ok();
+                let mut io: Box<dyn Io> = if target.tls {
+                    let sni = opts.sni.clone().unwrap_or_else(|| target.host.clone());
+                    let name = rustls::pki_types::ServerName::try_from(sni.clone())
+                        .map_err(|_| anyhow!("invalid SNI {sni}"))?;
+                    let stream = tokio_rustls::TlsConnector::from(tls_config(false))
+                        .connect(name, tcp)
+                        .await
+                        .context("TLS handshake")?;
+                    Box::new(stream)
+                } else {
+                    Box::new(tcp)
+                };
+                let (prefix, final_byte) = bytes.split_at(bytes.len() - 1);
+                io.write_all(prefix).await?;
+                io.flush().await?;
+                barrier.wait().await;
+                let start = Instant::now();
+                io.write_all(final_byte).await?;
+                io.flush().await?;
+                let (response, ttfb) = read_response(&mut io, is_head, opts.max_response_bytes, start).await?;
+                Ok(RawExchange {
+                    target: target.clone(),
+                    protocol: WireProtocol::Http1,
+                    request_bytes: bytes,
+                    response,
+                    elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    ttfb_ms: ttfb,
+                })
+            })
+            .await
+            .map_err(|_| anyhow!("timed out after {} ms", timeout.as_millis()))
+            .and_then(|result| result);
+            (index, result)
+        }
+    });
+    // Each task returns its own error rather than cancelling the other racers.
+    futures_util::future::join_all(tasks)
+        .await
+        .into_iter()
+        .map(|(index, result)| (index, result))
+        .collect()
+}
+
 async fn read_response(io: &mut Box<dyn Io>, is_head: bool, max: usize, start: Instant) -> Result<(HttpResponse, f64)> {
     let mut buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut tmp = vec![0u8; 32 * 1024];

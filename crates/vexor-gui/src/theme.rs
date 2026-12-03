@@ -273,6 +273,7 @@ pub fn source_color(source: &str, is_browser: bool, dark: bool) -> Color32 {
         "repeater" => if dark { Color32::from_rgb(192, 132, 252) } else { Color32::from_rgb(126, 34, 206) },
         "intruder" => if dark { Color32::from_rgb(251, 146, 60) } else { Color32::from_rgb(194, 65, 12) },
         "logger" => if dark { Color32::from_rgb(129, 140, 248) } else { Color32::from_rgb(67, 56, 202) },
+        "extension" => if dark { Color32::from_rgb(244, 114, 182) } else { Color32::from_rgb(190, 24, 93) },
         _ => TEXT_MUTED,
     }
 }

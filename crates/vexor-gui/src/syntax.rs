@@ -91,6 +91,16 @@ pub fn highlight_http_with_search(
     wrap_width: f32,
     search: Option<&regex::Regex>,
 ) -> LayoutJob {
+    highlight_http_with_search_active(text, dark, wrap_width, search, None)
+}
+
+pub fn highlight_http_with_search_active(
+    text: &str,
+    dark: bool,
+    wrap_width: f32,
+    search: Option<&regex::Regex>,
+    active_match: Option<(usize, usize)>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let c = SyntaxColors::for_theme(dark);
@@ -143,13 +153,18 @@ pub fn highlight_http_with_search(
     }
 
     if let Some(rx) = search {
-        overlay_search_matches(&mut job, rx, dark);
+        overlay_search_matches(&mut job, rx, dark, active_match);
     }
 
     job
 }
 
-fn overlay_search_matches(job: &mut LayoutJob, rx: &regex::Regex, dark: bool) {
+fn overlay_search_matches(
+    job: &mut LayoutJob,
+    rx: &regex::Regex,
+    dark: bool,
+    active_match: Option<(usize, usize)>,
+) {
     let matches: Vec<(usize, usize)> = rx
         .find_iter(&job.text)
         .filter(|m| m.start() < m.end())
@@ -164,6 +179,11 @@ fn overlay_search_matches(job: &mut LayoutJob, rx: &regex::Regex, dark: bool) {
         Color32::from_rgb(180, 110, 12)
     } else {
         Color32::from_rgb(254, 240, 138)
+    };
+    let active_bg = if dark {
+        Color32::from_rgb(234, 88, 12)
+    } else {
+        Color32::from_rgb(251, 146, 60)
     };
     let hl_fg = if dark {
         Color32::from_rgb(255, 255, 255)
@@ -191,7 +211,8 @@ fn overlay_search_matches(job: &mut LayoutJob, rx: &regex::Regex, dark: bool) {
             }
             let mut msec = sec.clone();
             msec.byte_range = os..oe;
-            msec.format.background = hl_bg;
+            let is_active = active_match == Some((ms, me));
+            msec.format.background = if is_active { active_bg } else { hl_bg };
             msec.format.color = hl_fg;
             new_sections.push(msec);
             cur = oe;

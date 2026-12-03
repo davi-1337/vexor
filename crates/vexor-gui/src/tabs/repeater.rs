@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use egui::{Context, RichText, ScrollArea, TextEdit};
+use egui::{Context, Key, RichText, ScrollArea, TextEdit};
+use regex::Regex;
 use vexor_core::codec::hexdump;
 use vexor_core::http_raw::prepare;
 use vexor_core::repeater::{RepeaterTab, DEFAULT_COLLECTION};
@@ -10,7 +11,29 @@ use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
 use crate::theme::{pill, AMBER, GREEN, PURPLE, RED, TEXT_MUTED};
-use crate::widgets::{http_code_editor, readonly_code_view, render_response_viewer, BodyView};
+use crate::widgets::{
+    http_code_editor_searched, readonly_code_view, render_response_viewer,
+    render_response_viewer_searched, response_text_for_view, BodyView,
+};
+
+#[derive(Default)]
+struct RepeaterFindState {
+    open: bool,
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    active: usize,
+    focus_query: bool,
+    focus_pane: bool,
+}
+
+struct RepeaterFindView {
+    regex: Option<Regex>,
+    request_active: Option<(usize, usize)>,
+    response_active: Option<(usize, usize)>,
+    focus_request: bool,
+    focus_response: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RequestByteView {
@@ -47,6 +70,7 @@ pub struct RepeaterTabState {
     sni_buf: String,
     tab_filter: String,
     dragging_tab_id: Option<String>,
+    find_states: BTreeMap<String, RepeaterFindState>,
 }
 
 impl RepeaterTabState {
@@ -63,11 +87,15 @@ impl RepeaterTabState {
             sni_buf: String::new(),
             tab_filter: String::new(),
             dragging_tab_id: None,
+            find_states: BTreeMap::new(),
         }
     }
 
     pub fn sync_from_engine(&mut self, engine: &VexorEngine) {
         self.tabs = engine.repeater_tabs();
+        let live_tabs: Vec<&str> = self.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        self.find_states
+            .retain(|id, _| live_tabs.iter().any(|live| *live == id));
         let selected_open = self
             .selected_tab
             .as_deref()
@@ -109,6 +137,263 @@ impl RepeaterTabState {
         self.history_cursor = None;
         self.request_view = RequestByteView::Raw;
         self.refresh_sni(id);
+    }
+
+    /// Open/focus the find bar for the selected Repeater tab.
+    pub fn open_find(&mut self) -> bool {
+        let Some(id) = self.selected_tab.clone() else {
+            return false;
+        };
+        let state = self.find_states.entry(id).or_default();
+        state.open = true;
+        state.focus_query = true;
+        // Raw is the canonical editable view and supports live match highlighting.
+        self.request_view = RequestByteView::Raw;
+        if !matches!(self.resp_view, BodyView::Raw | BodyView::Pretty) {
+            self.resp_view = BodyView::Raw;
+        }
+        true
+    }
+
+    /// Close the find bar for the selected tab. Returns true when one was open.
+    pub fn close_find(&mut self) -> bool {
+        let Some(id) = self.selected_tab.as_ref() else {
+            return false;
+        };
+        let Some(state) = self.find_states.get_mut(id) else {
+            return false;
+        };
+        let was_open = state.open;
+        state.open = false;
+        state.focus_query = false;
+        state.focus_pane = false;
+        was_open
+    }
+}
+
+const MAX_FIND_MATCHES: usize = 500;
+
+fn wrapped_find_index(current: usize, total: usize, delta: i32) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let current = current.min(total - 1) as i32;
+    (current + delta).rem_euclid(total as i32) as usize
+}
+
+fn collect_matches(regex: &Regex, text: &str) -> Vec<(usize, usize)> {
+    regex
+        .find_iter(text)
+        .filter(|m| m.start() < m.end())
+        .take(MAX_FIND_MATCHES)
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+fn request_search_text(tab: &RepeaterTab, view: RequestByteView) -> String {
+    match view {
+        RequestByteView::Raw => tab.request_raw.clone(),
+        RequestByteView::Escaped => {
+            let wire = prepare(
+                tab.request_raw.as_bytes(),
+                tab.options.normalize_line_endings,
+                tab.options.update_content_length,
+            );
+            escaped_wire(&wire, 256 * 1024)
+        }
+        RequestByteView::Hex => {
+            let wire = prepare(
+                tab.request_raw.as_bytes(),
+                tab.options.normalize_line_endings,
+                tab.options.update_content_length,
+            );
+            hexdump(&wire, 256 * 1024)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_repeater_find_bar(
+    ui: &mut egui::Ui,
+    tab_id: &str,
+    state: &mut RepeaterFindState,
+    request_text: &str,
+    response_text: Option<&str>,
+    nav: Option<i32>,
+) -> RepeaterFindView {
+    let query_id = ui.make_persistent_id(("repeater_find_query", tab_id));
+    if state.focus_query {
+        ui.memory_mut(|memory| memory.request_focus(query_id));
+        state.focus_query = false;
+    }
+
+    let compile = |state: &RepeaterFindState| {
+        if state.query.trim().is_empty() {
+            Ok(None)
+        } else {
+            vexor_core::patterns::compile_pattern(&state.query, state.regex, !state.case_sensitive)
+                .map(Some)
+        }
+    };
+
+    let mut compiled = compile(state);
+    let mut request_matches = compiled
+        .as_ref()
+        .ok()
+        .and_then(|regex| regex.as_ref())
+        .map(|regex| collect_matches(regex, request_text))
+        .unwrap_or_default();
+    let mut response_matches = response_text
+        .and_then(|text| {
+            compiled
+                .as_ref()
+                .ok()
+                .and_then(|regex| regex.as_ref())
+                .map(|regex| collect_matches(regex, text))
+        })
+        .unwrap_or_default();
+
+    let mut query_changed = false;
+    let mut action_nav = nav;
+    let mut close = false;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Find").small().strong().color(TEXT_MUTED));
+        let query_resp = ui.add(
+            TextEdit::singleline(&mut state.query)
+                .id(query_id)
+                .hint_text("Search request and response...")
+                .desired_width(260.0)
+                .font(egui::TextStyle::Monospace),
+        );
+        if query_resp.changed() {
+            query_changed = true;
+        }
+        if ui
+            .toggle_value(&mut state.case_sensitive, "Aa")
+            .on_hover_text("Case-sensitive search")
+            .changed()
+        {
+            query_changed = true;
+        }
+        if ui
+            .toggle_value(&mut state.regex, ".*")
+            .on_hover_text("Regular expression search")
+            .changed()
+        {
+            query_changed = true;
+        }
+
+        let total = request_matches.len() + response_matches.len();
+        if state.query.trim().is_empty() {
+            ui.label(RichText::new("Type to search").small().color(TEXT_MUTED));
+        } else {
+            match &compiled {
+                Ok(Some(_)) if total == 0 => {
+                    ui.label(RichText::new("No matches").small().color(TEXT_MUTED));
+                }
+                Ok(Some(_)) => {
+                    let active = state.active.min(total - 1) + 1;
+                    ui.label(
+                        RichText::new(format!("{active}/{total}"))
+                            .small()
+                            .monospace()
+                            .color(AMBER),
+                    )
+                    .on_hover_text(format!(
+                        "Request: {} · Response: {} (Raw/Pretty views)",
+                        request_matches.len(),
+                        response_matches.len()
+                    ));
+                }
+                Err(_) => {
+                    ui.label(RichText::new("invalid regex").small().color(RED));
+                }
+                Ok(None) => {}
+            }
+        }
+
+        if ui.add_enabled(total > 0, egui::Button::new("◀")).on_hover_text("Previous match (Shift+Enter / Shift+F3)").clicked() {
+            action_nav = Some(-1);
+        }
+        if ui.add_enabled(total > 0, egui::Button::new("▶")).on_hover_text("Next match (Enter / F3)").clicked() {
+            action_nav = Some(1);
+        }
+        if ui.small_button("×").on_hover_text("Close find (Esc)").clicked() {
+            close = true;
+        }
+
+        let (enter, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift));
+        if enter && (query_resp.has_focus() || query_resp.lost_focus()) {
+            action_nav = Some(if shift { -1 } else { 1 });
+        }
+    });
+
+    if close {
+        state.open = false;
+        state.focus_query = false;
+        state.focus_pane = false;
+        return RepeaterFindView {
+            regex: None,
+            request_active: None,
+            response_active: None,
+            focus_request: false,
+            focus_response: false,
+        };
+    }
+
+    if query_changed {
+        state.active = 0;
+        compiled = compile(state);
+        request_matches = compiled
+            .as_ref()
+            .ok()
+            .and_then(|regex| regex.as_ref())
+            .map(|regex| collect_matches(regex, request_text))
+            .unwrap_or_default();
+        response_matches = response_text
+            .and_then(|text| {
+                compiled
+                    .as_ref()
+                    .ok()
+                    .and_then(|regex| regex.as_ref())
+                    .map(|regex| collect_matches(regex, text))
+            })
+            .unwrap_or_default();
+    }
+
+    let total = request_matches.len() + response_matches.len();
+    if let Some(delta) = action_nav {
+        if total > 0 {
+            state.active = wrapped_find_index(state.active, total, delta);
+            state.focus_pane = true;
+        }
+    }
+    if total == 0 {
+        state.active = 0;
+    } else if state.active >= total {
+        state.active = 0;
+    }
+
+    let (request_active, response_active) = if state.active < request_matches.len() {
+        (request_matches.get(state.active).copied(), None)
+    } else {
+        (
+            None,
+            response_matches
+                .get(state.active.saturating_sub(request_matches.len()))
+                .copied(),
+        )
+    };
+    let focus = state.focus_pane && (request_active.is_some() || response_active.is_some());
+    state.focus_pane = false;
+
+    RepeaterFindView {
+        regex: compiled.ok().flatten(),
+        request_active,
+        response_active,
+        focus_request: focus && request_active.is_some(),
+        focus_response: focus && response_active.is_some(),
     }
 }
 
@@ -522,6 +807,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
         let mut trigger_send = false;
         let mut save_tab = false;
+        let mut open_find = false;
 
         // Target + Send controls
         {
@@ -545,6 +831,13 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 .inner;
                 if send_btn.clicked() || send_shortcut {
                     trigger_send = true;
+                }
+                if ui
+                    .small_button("Find")
+                    .on_hover_text("Find in request and response · Ctrl/Cmd+F · Enter/F3 next · Shift+Enter/Shift+F3 previous")
+                    .clicked()
+                {
+                    open_find = true;
                 }
 
                 ui.separator();
@@ -675,11 +968,64 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 }
             });
         }
+
+        if open_find {
+            app.repeater_state.open_find();
+        }
+
+        let find_nav = ctx.input(|i| {
+            i.key_pressed(Key::F3)
+                .then_some(if i.modifiers.shift { -1 } else { 1 })
+        });
+        let find_view = if let Some(tab_id) = app.repeater_state.selected_tab.clone() {
+            let request_text = request_search_text(
+                &app.repeater_state.tabs[tab_idx],
+                app.repeater_state.request_view,
+            );
+            let response_text = {
+                let tab = &app.repeater_state.tabs[tab_idx];
+                let entry = if tab.history.is_empty() {
+                    None
+                } else {
+                    let cur = app
+                        .repeater_state
+                        .history_cursor
+                        .unwrap_or(tab.history.len() - 1)
+                        .min(tab.history.len() - 1);
+                    tab.history.get(cur)
+                };
+                entry
+                    .and_then(|entry| entry.response.as_ref())
+                    .and_then(|resp| response_text_for_view(resp, app.repeater_state.resp_view))
+            };
+            let state = app
+                .repeater_state
+                .find_states
+                .entry(tab_id.clone())
+                .or_default();
+            state.open.then(|| {
+                show_repeater_find_bar(
+                    ui,
+                    &tab_id,
+                    state,
+                    &request_text,
+                    response_text.as_deref(),
+                    find_nav,
+                )
+            })
+        } else {
+            None
+        };
         ui.separator();
 
         // Split Pane: Request Editor | Response Viewer
         let mut inspector_act = None;
         let pane_height = ui.available_height();
+        let find_regex = find_view.as_ref().and_then(|view| view.regex.as_ref());
+        let active_request = find_view.as_ref().and_then(|view| view.request_active);
+        let active_response = find_view.as_ref().and_then(|view| view.response_active);
+        let focus_request = find_view.as_ref().is_some_and(|view| view.focus_request);
+        let focus_response = find_view.as_ref().is_some_and(|view| view.focus_response);
         ui.columns(2, |cols| {
             cols[0].set_min_height(pane_height);
             cols[1].set_min_height(pane_height);
@@ -720,7 +1066,19 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                             .id_salt("repeater_req_scroll")
                             .auto_shrink([false, false])
                             .show(&mut cols[0], |ui| {
-                                let r = http_code_editor(ui, &mut tab.request_raw, 34);
+                                let editor_id = ui.make_persistent_id((
+                                    "repeater_req_editor",
+                                    tab.id.clone(),
+                                ));
+                                let r = http_code_editor_searched(
+                                    ui,
+                                    &mut tab.request_raw,
+                                    34,
+                                    editor_id,
+                                    find_regex,
+                                    active_request,
+                                    focus_request,
+                                );
                                 if r.lost_focus() {
                                     save_tab = true;
                                 }
@@ -957,12 +1315,25 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         cols[1].label(RichText::new(format!("Request error: {err}")).color(RED));
                     }
                 }
-                if let Some(a) = render_response_viewer(
-                    &mut cols[1],
-                    "repeater",
-                    entry.and_then(|e| e.response.as_ref()),
-                    &mut app.repeater_state.resp_view,
-                ) {
+                let action = if find_view.is_some() {
+                    render_response_viewer_searched(
+                        &mut cols[1],
+                        "repeater",
+                        entry.and_then(|e| e.response.as_ref()),
+                        &mut app.repeater_state.resp_view,
+                        find_regex,
+                        active_response,
+                        focus_response,
+                    )
+                } else {
+                    render_response_viewer(
+                        &mut cols[1],
+                        "repeater",
+                        entry.and_then(|e| e.response.as_ref()),
+                        &mut app.repeater_state.resp_view,
+                    )
+                };
+                if let Some(a) = action {
                     inspector_act = Some(a);
                 }
             }
@@ -985,4 +1356,74 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
         app.handle_inspector_action(inspector_act);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_matches_are_case_insensitive_by_default_and_capped() {
+        let regex = vexor_core::patterns::compile_pattern("foo", false, true).unwrap();
+        assert_eq!(collect_matches(&regex, "FOO foo Foo"), vec![(0, 3), (4, 7), (8, 11)]);
+
+        let regex = Regex::new("x").unwrap();
+        let text = "x".repeat(MAX_FIND_MATCHES + 25);
+        assert_eq!(collect_matches(&regex, &text).len(), MAX_FIND_MATCHES);
+    }
+
+    #[test]
+    fn find_navigation_wraps_in_both_directions() {
+        assert_eq!(wrapped_find_index(0, 3, 1), 1);
+        assert_eq!(wrapped_find_index(2, 3, 1), 0);
+        assert_eq!(wrapped_find_index(0, 3, -1), 2);
+        assert_eq!(wrapped_find_index(99, 3, 0), 2);
+        assert_eq!(wrapped_find_index(4, 0, 1), 0);
+    }
+
+    #[test]
+    fn find_bar_renders_and_maps_request_then_response_matches() {
+        let ctx = egui::Context::default();
+        let mut state = RepeaterFindState {
+            open: true,
+            query: "token".into(),
+            ..Default::default()
+        };
+        let request_text = "GET /token HTTP/1.1\nHost: example.com\n\n";
+        let response_text = "HTTP/1.1 200 OK\n\nBearer token\n";
+        let request_start = request_text.find("token").unwrap();
+        let response_start = response_text.find("token").unwrap();
+        let run = |ctx: &egui::Context, state: &mut RepeaterFindState, nav: Option<i32>| {
+            let mut view = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    view = Some(show_repeater_find_bar(
+                        ui,
+                        "test-tab",
+                        state,
+                        request_text,
+                        Some(response_text),
+                        nav,
+                    ));
+                });
+            });
+            view.expect("find bar should render")
+        };
+
+        let first = run(&ctx, &mut state, None);
+        assert!(first.regex.is_some());
+        assert_eq!(
+            first.request_active,
+            Some((request_start, request_start + "token".len()))
+        );
+        assert_eq!(first.response_active, None);
+
+        let second = run(&ctx, &mut state, Some(1));
+        assert_eq!(second.request_active, None);
+        assert_eq!(
+            second.response_active,
+            Some((response_start, response_start + "token".len()))
+        );
+        assert!(second.focus_response);
+    }
 }

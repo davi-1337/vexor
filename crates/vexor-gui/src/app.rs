@@ -738,6 +738,8 @@ impl VexorApp {
         if escape {
             if self.shortcuts_open {
                 self.shortcuts_open = false;
+            } else if self.tab == MainTab::Repeater && self.repeater_state.close_find() {
+                // Find closed; keep the Repeater tab and request focused.
             } else if self.toast.is_some() {
                 self.toast = None;
             } else if self.tab == MainTab::Proxy && !wants_text && self.proxy_state.selected_flow_id.is_some() {
@@ -796,7 +798,7 @@ impl VexorApp {
 
             let (focus_filter, send_repeater, send_intruder, toggle_intercept, open_patterns, copy_url, refresh, new_repeater, focus_address) = ctx.input(|i| {
                 (
-                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::F) && (i.modifiers.command || i.modifiers.ctrl) && !i.modifiers.shift,
                     i.key_pressed(egui::Key::R) && !shift,
                     i.key_pressed(egui::Key::I) && !shift,
                     i.key_pressed(egui::Key::I) && shift,
@@ -809,9 +811,13 @@ impl VexorApp {
             });
 
             if focus_filter {
-                self.tab = MainTab::Proxy;
-                self.proxy_state.subtab = ProxySubTab::History;
-                self.focus_filter = true;
+                if self.tab == MainTab::Repeater {
+                    self.repeater_state.open_find();
+                } else {
+                    self.tab = MainTab::Proxy;
+                    self.proxy_state.subtab = ProxySubTab::History;
+                    self.focus_filter = true;
+                }
             }
             if open_patterns {
                 self.tab = MainTab::Proxy;
@@ -1539,7 +1545,8 @@ impl eframe::App for VexorApp {
                     &[
                         ("Ctrl/Cmd + K", "Open Command Palette (tabs, actions, themes, projects)"),
                         ("Ctrl/Cmd + 1…9", "Switch workspace tabs (follows your custom tab order)"),
-                        ("Ctrl/Cmd + F", "Focus VQL / HTTP history filter"),
+                        ("Ctrl/Cmd + F", "Find in Repeater (request + response); otherwise focus VQL / HTTP history"),
+                        ("F3 / Shift+F3", "Next / previous match while Repeater find is open"),
                         ("Ctrl/Cmd + Shift + I", "Toggle Intercept ON / OFF"),
                         ("Ctrl/Cmd + Shift + R", "Refresh history and findings"),
                         ("Ctrl/Cmd + / - / 0", "Zoom UI in / out / reset to 100%"),

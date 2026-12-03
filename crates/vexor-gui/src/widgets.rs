@@ -1,12 +1,13 @@
 //! Reusable syntax-highlighted, line-numbered Request & Response inspector widgets
 //! and live syntax-highlighted HTTP editor for Repeater / Intercept.
 
-use egui::{Color32, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui};
+use egui::text::{CCursor, CCursorRange};
+use egui::{Color32, Id, RichText, Rounding, ScrollArea, Stroke, TextEdit, Ui};
 use vexor_core::codec::{hexdump, parse_query, pretty_json};
 use vexor_core::model::{HttpRequest, HttpResponse};
 
 use crate::icons::{inline_icon, Icon};
-use crate::syntax::{highlight_http, highlight_http_with_search, SyntaxColors};
+use crate::syntax::{highlight_http, highlight_http_with_search_active, SyntaxColors};
 use crate::theme::{is_dark, method_color_for, mini_badge, pill, status_color_for, text_muted, AMBER, RED};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -80,21 +81,82 @@ pub fn readonly_code_view(ui: &mut Ui, text: &str, id_salt: impl std::hash::Hash
         });
 }
 
-/// Editable multiline HTTP code editor with live Burp/Caido syntax highlighting.
-pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Response {
+fn apply_search_selection(ui: &Ui, id: Id, text: &str, active: Option<(usize, usize)>) {
+    let Some((start, end)) = active else {
+        return;
+    };
+    let start = start.min(text.len());
+    let end = end.min(text.len()).max(start);
+    let start_char = text[..start].chars().count();
+    let end_char = text[..end].chars().count();
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(start_char), CCursor::new(end_char))));
+    state.store(ui.ctx(), id);
+    ui.memory_mut(|memory| memory.request_focus(id));
+}
+
+fn http_code_editor_impl(
+    ui: &mut Ui,
+    text: &mut String,
+    rows: usize,
+    editor_id: Option<Id>,
+    search: Option<&regex::Regex>,
+    active: Option<(usize, usize)>,
+    focus_active: bool,
+) -> egui::Response {
     let dark = is_dark(ui);
     let desired_width = code_content_width(ui, text).max(finite_available_width(ui));
+    if focus_active {
+        if let Some(id) = editor_id {
+            apply_search_selection(ui, id, text, active);
+        }
+    }
     let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
-        let job = highlight_http(string, dark, wrap_width);
+        let job = if search.is_some() || active.is_some() {
+            highlight_http_with_search_active(string, dark, wrap_width, search, active)
+        } else {
+            highlight_http(string, dark, wrap_width)
+        };
         ui.fonts(|f| f.layout_job(job))
     };
-    ui.add(
-        TextEdit::multiline(text)
-            .font(egui::TextStyle::Monospace)
-            .code_editor()
-            .desired_width(desired_width)
-            .desired_rows(rows)
-            .layouter(&mut layouter),
+    let mut editor = TextEdit::multiline(text)
+        .font(egui::TextStyle::Monospace)
+        .code_editor()
+        .desired_width(desired_width)
+        .desired_rows(rows)
+        .layouter(&mut layouter);
+    if let Some(id) = editor_id {
+        editor = editor.id(id);
+    }
+    ui.add(editor)
+}
+
+/// Editable multiline HTTP code editor with live Burp/Caido syntax highlighting.
+pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Response {
+    http_code_editor_impl(ui, text, rows, None, None, None, false)
+}
+
+/// Editable HTTP code editor with search highlighting and optional selection/focus
+/// of the active match.
+pub fn http_code_editor_searched(
+    ui: &mut Ui,
+    text: &mut String,
+    rows: usize,
+    editor_id: Id,
+    search: Option<&regex::Regex>,
+    active: Option<(usize, usize)>,
+    focus_active: bool,
+) -> egui::Response {
+    http_code_editor_impl(
+        ui,
+        text,
+        rows,
+        Some(editor_id),
+        search,
+        active,
+        focus_active,
     )
 }
 
@@ -154,6 +216,9 @@ fn highlighted_http_pane(
     min_width: f32,
     min_height: f32,
     search: Option<&regex::Regex>,
+    active: Option<(usize, usize)>,
+    focus_active: bool,
+    editor_id: Id,
 ) -> egui::Response {
     let dark = is_dark(ui);
     let mut display = if raw_text.len() > 256 * 1024 {
@@ -163,6 +228,9 @@ fn highlighted_http_pane(
     } else {
         raw_text.to_string()
     };
+    if focus_active {
+        apply_search_selection(ui, editor_id, &display, active);
+    }
 
     let line_count = display.lines().count().max(1);
     let code_width = code_content_width(ui, &display).max(min_width - 64.0);
@@ -198,11 +266,18 @@ fn highlighted_http_pane(
                     .inner_margin(egui::Margin::symmetric(8.0, 6.0))
                     .show(ui, |ui| {
                         let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
-                            let job = highlight_http_with_search(string, dark, wrap_width, search);
+                            let job = highlight_http_with_search_active(
+                                string,
+                                dark,
+                                wrap_width,
+                                search,
+                                active,
+                            );
                             ui.fonts(|f| f.layout_job(job))
                         };
                         ui.add(
                             TextEdit::multiline(&mut display)
+                                .id(editor_id)
                                 .font(egui::TextStyle::Monospace)
                                 .frame(false)
                                 .desired_width(code_width)
@@ -325,7 +400,17 @@ pub fn render_request_viewer(
             match *view {
             BodyView::Raw | BodyView::Pretty => {
                 if let Some(s) = &req_text_for_view {
-                    let resp = highlighted_http_pane(ui, s, pane_width, pane_height, req_search.as_ref());
+                    let req_editor_id = ui.make_persistent_id(("req_editor", id_salt));
+                    let resp = highlighted_http_pane(
+                        ui,
+                        s,
+                        pane_width,
+                        pane_height,
+                        req_search.as_ref(),
+                        None,
+                        false,
+                        req_editor_id,
+                    );
                     let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
                     let body_str = String::from_utf8_lossy(&req.decoded_body()).to_string();
                     resp.context_menu(|ui| {
@@ -428,11 +513,69 @@ pub fn render_request_viewer(
     act
 }
 
+pub fn response_text_for_view(resp: &HttpResponse, view: BodyView) -> Option<String> {
+    match view {
+        BodyView::Raw => Some(String::from_utf8_lossy(&resp.to_raw_decoded()).to_string()),
+        BodyView::Pretty => {
+            let decoded = resp.decoded_body();
+            let pretty_body =
+                pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
+            let mut text = format!("{} {} {}\n", resp.http_version, resp.status, resp.reason);
+            for (k, v) in &resp.headers {
+                text.push_str(&format!("{k}: {v}\n"));
+            }
+            if !pretty_body.is_empty() {
+                text.push('\n');
+                text.push_str(&pretty_body);
+            }
+            Some(text)
+        }
+        BodyView::Headers | BodyView::Params | BodyView::Hex => None,
+    }
+}
+
 pub fn render_response_viewer(
     ui: &mut Ui,
     id_salt: &str,
     resp: Option<&HttpResponse>,
     view: &mut BodyView,
+) -> Option<InspectorAction> {
+    render_response_viewer_impl(ui, id_salt, resp, view, None, None, false, true)
+}
+
+/// Response viewer driven by the Repeater-wide find bar. The inline find bar is
+/// suppressed so request and response share one search query.
+pub fn render_response_viewer_searched(
+    ui: &mut Ui,
+    id_salt: &str,
+    resp: Option<&HttpResponse>,
+    view: &mut BodyView,
+    search: Option<&regex::Regex>,
+    active: Option<(usize, usize)>,
+    focus_active: bool,
+) -> Option<InspectorAction> {
+    render_response_viewer_impl(
+        ui,
+        id_salt,
+        resp,
+        view,
+        search,
+        active,
+        focus_active,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_response_viewer_impl(
+    ui: &mut Ui,
+    id_salt: &str,
+    resp: Option<&HttpResponse>,
+    view: &mut BodyView,
+    external_search: Option<&regex::Regex>,
+    active: Option<(usize, usize)>,
+    focus_active: bool,
+    show_inline_find: bool,
 ) -> Option<InspectorAction> {
     let mut act = None;
     let dark = is_dark(ui);
@@ -487,26 +630,21 @@ pub fn render_response_viewer(
         return None;
     };
 
-    let resp_text_for_view = match *view {
-        BodyView::Raw => Some(String::from_utf8_lossy(&r.to_raw_decoded()).to_string()),
-        BodyView::Pretty => {
-            let decoded = r.decoded_body();
-            let pretty_body = pretty_json(&decoded).unwrap_or_else(|| String::from_utf8_lossy(&decoded).to_string());
-            let mut text = format!("{} {} {}\n", r.http_version, r.status, r.reason);
-            for (k, v) in &r.headers {
-                text.push_str(&format!("{k}: {v}\n"));
-            }
-            if !pretty_body.is_empty() {
-                text.push('\n');
-                text.push_str(&pretty_body);
-            }
-            Some(text)
-        }
-        _ => None,
+    let resp_text_for_view = response_text_for_view(r, *view);
+    let inline_search = if show_inline_find {
+        resp_text_for_view
+            .as_deref()
+            .and_then(|t| inline_find_bar(ui, &format!("resp_{id_salt}"), t))
+    } else {
+        None
     };
-    let resp_search = resp_text_for_view
-        .as_deref()
-        .and_then(|t| inline_find_bar(ui, &format!("resp_{id_salt}"), t));
+    let resp_search = if show_inline_find {
+        inline_search.as_ref()
+    } else {
+        external_search
+    };
+    let active = if show_inline_find { None } else { active };
+    let focus_active = !show_inline_find && focus_active;
 
     let pane_width = finite_available_width(ui);
     let pane_height = finite_available_height(ui);
@@ -518,7 +656,17 @@ pub fn render_response_viewer(
             match *view {
             BodyView::Raw | BodyView::Pretty => {
                 if let Some(s) = &resp_text_for_view {
-                    let resp = highlighted_http_pane(ui, s, pane_width, pane_height, resp_search.as_ref());
+                    let resp_editor_id = ui.make_persistent_id(("resp_editor", id_salt));
+                    let resp = highlighted_http_pane(
+                        ui,
+                        s,
+                        pane_width,
+                        pane_height,
+                        resp_search,
+                        active,
+                        focus_active,
+                        resp_editor_id,
+                    );
                     let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
                     let body_str = String::from_utf8_lossy(&r.decoded_body()).to_string();
                     resp.context_menu(|ui| {

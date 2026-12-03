@@ -2,6 +2,7 @@
 
 mod app;
 mod icons;
+mod request_actions;
 mod syntax;
 mod tabs;
 mod theme;

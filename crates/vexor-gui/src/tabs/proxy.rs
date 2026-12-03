@@ -692,7 +692,18 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut click_select: Option<FlowId> = None;
         let mut to_repeater: Option<FlowId> = None;
         let mut to_intruder: Option<FlowId> = None;
+        let mut to_comparer_l: Option<FlowId> = None;
+        let mut to_comparer_r: Option<FlowId> = None;
+        let mut to_decoder: Option<FlowId> = None;
+        let mut copy_curl: Option<FlowId> = None;
+        let mut copy_python: Option<FlowId> = None;
+        let mut copy_fetch: Option<FlowId> = None;
+        let mut copy_raw_req: Option<FlowId> = None;
+        let mut copy_raw_resp: Option<FlowId> = None;
         let mut add_scope_host: Option<String> = None;
+        let mut exclude_scope_host: Option<String> = None;
+        let mut filter_host: Option<String> = None;
+        let mut exclude_host_vql: Option<String> = None;
         let mut filter_browser: Option<String> = None;
         let mut delete_id: Option<FlowId> = None;
         let mut set_color: Option<(FlowId, Option<String>)> = None;
@@ -895,54 +906,115 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                         if r.clicked() {
                             click_select = Some(f.id);
                         }
-                        r.context_menu(|ui| {
-                            if ui.button("Send to Repeater    Ctrl+R").clicked() {
-                                to_repeater = Some(f.id);
-                                ui.close_menu();
-                            }
-                            if ui.button("Send to Intruder    Ctrl+I").clicked() {
-                                to_intruder = Some(f.id);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button(format!("Add {} to Scope", f.host)).clicked() {
-                                add_scope_host = Some(f.host.clone());
-                                ui.close_menu();
-                            }
-                            if let Some(b) = &f.browser {
-                                if ui.button(format!("Filter by browser:{b}")).clicked() {
-                                    filter_browser = Some(b.clone());
-                                    ui.close_menu();
-                                }
-                            }
-                            if ui.button("Copy URL").clicked() {
-                                ui.output_mut(|o| o.copied_text = f.url.clone());
-                                ui.close_menu();
-                            }
-                            ui.menu_button("Highlight", |ui| {
-                                for c in ["red", "orange", "yellow", "green", "blue", "purple"] {
-                                    if ui.button(c).clicked() {
-                                        set_color = Some((f.id, Some(c.to_string())));
-                                        ui.close_menu();
-                                    }
-                                }
-                                if ui.button("Clear highlight").clicked() {
-                                    set_color = Some((f.id, None));
-                                    ui.close_menu();
-                                }
-                            });
-                            ui.separator();
-                            if ui.button(RichText::new("Delete").color(RED)).clicked() {
-                                delete_id = Some(f.id);
-                                ui.close_menu();
-                            }
-                        });
+                        if r.double_clicked() {
+                            to_repeater = Some(f.id);
+                        }
                     });
 
                     let row_response = row.response();
                     if row_response.clicked() {
                         click_select = Some(f.id);
                     }
+                    if row_response.double_clicked() {
+                        to_repeater = Some(f.id);
+                    }
+                    row_response.context_menu(|ui| {
+                        ui.label(RichText::new(format!("#{} {} {}", f.id, f.method, f.host)).small().strong().color(text_muted(ui)));
+                        ui.separator();
+                        if ui.button("Send to Repeater        Ctrl+R").clicked() {
+                            to_repeater = Some(f.id);
+                            ui.close_menu();
+                        }
+                        if ui.button("Send to Intruder        Ctrl+I").clicked() {
+                            to_intruder = Some(f.id);
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Send to…", |ui| {
+                            if ui.button("Comparer (Left)").clicked() {
+                                to_comparer_l = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Comparer (Right)").clicked() {
+                                to_comparer_r = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Decoder (Body)").clicked() {
+                                to_decoder = Some(f.id);
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        ui.menu_button("Copy as…", |ui| {
+                            if ui.button("Copy URL").clicked() {
+                                ui.output_mut(|o| o.copied_text = f.url.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy as cURL").clicked() {
+                                copy_curl = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy as Python requests").clicked() {
+                                copy_python = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy as JS fetch()").clicked() {
+                                copy_fetch = Some(f.id);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Copy Raw Request").clicked() {
+                                copy_raw_req = Some(f.id);
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy Raw Response").clicked() {
+                                copy_raw_resp = Some(f.id);
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button("Filter & Scope", |ui| {
+                            if ui.button(format!("Filter host:{}", f.host)).clicked() {
+                                filter_host = Some(f.host.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("Hide -host:{}", f.host)).clicked() {
+                                exclude_host_vql = Some(f.host.clone());
+                                ui.close_menu();
+                            }
+                            if let Some(b) = &f.browser {
+                                if ui.button(format!("Filter browser:{b}")).clicked() {
+                                    filter_browser = Some(b.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(format!("Add {} to Scope", f.host)).clicked() {
+                                add_scope_host = Some(f.host.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button(format!("Exclude {} from Scope", f.host)).clicked() {
+                                exclude_scope_host = Some(f.host.clone());
+                                ui.close_menu();
+                            }
+                        });
+                        ui.menu_button("Highlight", |ui| {
+                            for c in ["red", "orange", "yellow", "green", "blue", "purple"] {
+                                if ui.button(c).clicked() {
+                                    set_color = Some((f.id, Some(c.to_string())));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Clear highlight").clicked() {
+                                set_color = Some((f.id, None));
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        if ui.button(RichText::new("Delete flow").color(RED)).clicked() {
+                            delete_id = Some(f.id);
+                            ui.close_menu();
+                        }
+                    });
                     row_response.on_hover_text(format!(
                         "#{} {} {}\nStatus: {}\nHTTP: {} · {} · {} B request · {} B response\nMIME: {} · {} ms",
                         f.id,
@@ -979,11 +1051,82 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         if let Some(id) = to_intruder {
             app.send_flow_to_intruder(id);
         }
+        if let Some(id) = to_comparer_l {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                app.handle_inspector_action(Some(crate::widgets::InspectorAction::SendToComparerLeft(
+                    String::from_utf8_lossy(&fl.request.to_raw()).to_string(),
+                )));
+            }
+        }
+        if let Some(id) = to_comparer_r {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                let text = fl
+                    .response
+                    .as_ref()
+                    .map(|r| String::from_utf8_lossy(&r.to_raw_decoded()).to_string())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&fl.request.to_raw()).to_string());
+                app.handle_inspector_action(Some(crate::widgets::InspectorAction::SendToComparerRight(text)));
+            }
+        }
+        if let Some(id) = to_decoder {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                app.handle_inspector_action(Some(crate::widgets::InspectorAction::SendToDecoder(
+                    String::from_utf8_lossy(&fl.request.decoded_body()).to_string(),
+                )));
+            }
+        }
+        if let Some(id) = copy_curl {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                ctx.copy_text(to_curl(&fl.request));
+                app.toast = Some(format!("Copied flow #{id} as cURL."));
+            }
+        }
+        if let Some(id) = copy_python {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                ctx.copy_text(crate::request_actions::to_python_requests(&fl.request));
+                app.toast = Some(format!("Copied flow #{id} as Python requests."));
+            }
+        }
+        if let Some(id) = copy_fetch {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                ctx.copy_text(crate::request_actions::to_js_fetch(&fl.request));
+                app.toast = Some(format!("Copied flow #{id} as JS fetch()."));
+            }
+        }
+        if let Some(id) = copy_raw_req {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                ctx.copy_text(String::from_utf8_lossy(&fl.request.to_raw()).to_string());
+                app.toast = Some(format!("Copied raw request #{id}."));
+            }
+        }
+        if let Some(id) = copy_raw_resp {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                if let Some(r) = &fl.response {
+                    ctx.copy_text(String::from_utf8_lossy(&r.to_raw_decoded()).to_string());
+                    app.toast = Some(format!("Copied raw response #{id}."));
+                }
+            }
+        }
+        if let Some(host) = filter_host {
+            add_history_filter(app, &format!("host:{host}"));
+        }
+        if let Some(host) = exclude_host_vql {
+            add_history_filter(app, &format!("-host:{host}"));
+        }
         if let Some(host) = add_scope_host {
             let mut sc = app.engine.settings().scope;
             if !sc.include.contains(&host) {
-                sc.include.push(host);
+                sc.include.push(host.clone());
                 let _ = app.engine.set_scope(sc);
+                app.toast = Some(format!("Added {host} to Scope."));
+            }
+        }
+        if let Some(host) = exclude_scope_host {
+            let mut sc = app.engine.settings().scope;
+            if !sc.exclude.contains(&host) {
+                sc.exclude.push(host.clone());
+                let _ = app.engine.set_scope(sc);
+                app.toast = Some(format!("Excluded {host} from Scope."));
             }
         }
         if let Some(b) = filter_browser {

@@ -154,7 +154,7 @@ fn highlighted_http_pane(
     min_width: f32,
     min_height: f32,
     search: Option<&regex::Regex>,
-) {
+) -> egui::Response {
     let dark = is_dark(ui);
     let mut display = if raw_text.len() > 256 * 1024 {
         let mut s = raw_text[..256 * 1024].to_string();
@@ -209,10 +209,13 @@ fn highlighted_http_pane(
                                 .desired_rows(line_count)
                                 .interactive(true)
                                 .layouter(&mut layouter),
-                        );
-                    });
-            });
-        });
+                        )
+                    })
+                    .inner
+            })
+            .inner
+        })
+        .inner
 }
 
 fn plain_code_pane(ui: &mut Ui, text: &mut String, min_width: f32, min_height: f32) {
@@ -322,7 +325,44 @@ pub fn render_request_viewer(
             match *view {
             BodyView::Raw | BodyView::Pretty => {
                 if let Some(s) = &req_text_for_view {
-                    highlighted_http_pane(ui, s, pane_width, pane_height, req_search.as_ref());
+                    let resp = highlighted_http_pane(ui, s, pane_width, pane_height, req_search.as_ref());
+                    let raw_str = String::from_utf8_lossy(&req.to_raw()).to_string();
+                    let body_str = String::from_utf8_lossy(&req.decoded_body()).to_string();
+                    resp.context_menu(|ui| {
+                        if ui.button("Copy Raw Request").clicked() {
+                            ui.ctx().copy_text(raw_str.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy Body").clicked() {
+                            ui.ctx().copy_text(body_str.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy as cURL").clicked() {
+                            ui.ctx().copy_text(vexor_server::to_curl(req));
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy as Python requests").clicked() {
+                            ui.ctx().copy_text(crate::request_actions::to_python_requests(req));
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy as JS fetch()").clicked() {
+                            ui.ctx().copy_text(crate::request_actions::to_js_fetch(req));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Send Body to Decoder").clicked() {
+                            act = Some(InspectorAction::SendToDecoder(body_str.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Send to Comparer (Left)").clicked() {
+                            act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Send to Comparer (Right)").clicked() {
+                            act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
+                            ui.close_menu();
+                        }
+                    });
                 }
             }
             BodyView::Headers => {
@@ -478,7 +518,32 @@ pub fn render_response_viewer(
             match *view {
             BodyView::Raw | BodyView::Pretty => {
                 if let Some(s) = &resp_text_for_view {
-                    highlighted_http_pane(ui, s, pane_width, pane_height, resp_search.as_ref());
+                    let resp = highlighted_http_pane(ui, s, pane_width, pane_height, resp_search.as_ref());
+                    let raw_str = String::from_utf8_lossy(&r.to_raw_decoded()).to_string();
+                    let body_str = String::from_utf8_lossy(&r.decoded_body()).to_string();
+                    resp.context_menu(|ui| {
+                        if ui.button("Copy Raw Response").clicked() {
+                            ui.ctx().copy_text(raw_str.clone());
+                            ui.close_menu();
+                        }
+                        if ui.button("Copy Body").clicked() {
+                            ui.ctx().copy_text(body_str.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Send Body to Decoder").clicked() {
+                            act = Some(InspectorAction::SendToDecoder(body_str.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Send to Comparer (Left)").clicked() {
+                            act = Some(InspectorAction::SendToComparerLeft(raw_str.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Send to Comparer (Right)").clicked() {
+                            act = Some(InspectorAction::SendToComparerRight(raw_str.clone()));
+                            ui.close_menu();
+                        }
+                    });
                 }
             }
             BodyView::Headers | BodyView::Params => {

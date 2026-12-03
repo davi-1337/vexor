@@ -33,100 +33,82 @@ pub enum Icon {
     Replace,
 }
 
-/// Paints the custom Vexor geometric prism-shield "V" logo.
+/// Paints a clean, minimalist geometric "V" Vexor logo mark.
 pub fn draw_logo(ui: &mut Ui, size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let p = ui.painter();
 
-    // Rich warm amber -> coral rounded emblem background
-    let bg_dark = Color32::from_rgb(20, 22, 31);
-    let accent_top = Color32::from_rgb(255, 149, 46);
-    let accent_bot = Color32::from_rgb(225, 72, 24);
-    let highlight = Color32::from_rgb(255, 214, 138);
+    let accent = crate::theme::accent(ui);
+    let radius = Rounding::same(size * 0.26);
 
-    p.rect_filled(rect, Rounding::same(size * 0.24), bg_dark);
-    p.rect_stroke(rect, Rounding::same(size * 0.24), Stroke::new(1.2_f32, accent_top));
+    // Clean solid accent squircle with subtle top sheen
+    p.rect_filled(rect, radius, accent);
+    let sheen = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + rect.height() * 0.45));
+    p.rect_filled(sheen, radius, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
 
+    // Crisp minimalist geometric white "V" mark
     let c = rect.center();
-    let r = size * 0.36;
+    let w = size * 0.26;
+    let h = size * 0.23;
+    let stroke_w = (size * 0.13).max(2.2);
+    let left = pos2(c.x - w, c.y - h);
+    let tip = pos2(c.x, c.y + h + size * 0.04);
+    let right = pos2(c.x + w, c.y - h);
 
-    // Outer geometric V-prism (left wing + right wing + subtle top glow)
-    let left_top = pos2(c.x - r * 0.92, c.y - r * 0.72);
-    let left_inner = pos2(c.x - r * 0.36, c.y - r * 0.72);
-    let right_top = pos2(c.x + r * 0.92, c.y - r * 0.72);
-    let right_inner = pos2(c.x + r * 0.36, c.y - r * 0.72);
-    let tip = pos2(c.x, c.y + r * 0.95);
-    let inner_tip = pos2(c.x, c.y + r * 0.12);
-
-    // Left facet (bright amber-orange)
-    p.add(egui::Shape::convex_polygon(
-        vec![left_top, left_inner, inner_tip, tip],
-        accent_top,
-        Stroke::NONE,
-    ));
-    // Right facet (deep coral-orange)
-    p.add(egui::Shape::convex_polygon(
-        vec![right_inner, right_top, tip, inner_tip],
-        accent_bot,
-        Stroke::NONE,
-    ));
-    // Small glowing center diamond (intercept prism)
-    let d = r * 0.24;
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(c.x, c.y - r * 0.78),
-            pos2(c.x + d, c.y - r * 0.48),
-            pos2(c.x, c.y - r * 0.18),
-            pos2(c.x - d, c.y - r * 0.48),
-        ],
-        highlight,
-        Stroke::NONE,
-    ));
+    let v_stroke = Stroke::new(stroke_w, Color32::WHITE);
+    p.line_segment([left, tip], v_stroke);
+    p.line_segment([tip, right], v_stroke);
+    // Clean rounded joints
+    let cap_r = stroke_w * 0.5;
+    p.circle_filled(left, cap_r, Color32::WHITE);
+    p.circle_filled(tip, cap_r, Color32::WHITE);
+    p.circle_filled(right, cap_r, Color32::WHITE);
 
     resp
 }
 
-/// Generates a 64x64 RGBA window icon matching the Vexor logo for macOS/Linux/Windows.
+/// Generates a crisp 64x64 RGBA window icon matching the minimalist Vexor logo.
 pub fn window_icon() -> egui::IconData {
     let w = 64usize;
     let h = 64usize;
     let mut rgba = vec![0u8; w * h * 4];
+
+    let dist_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 { ((wx * vx + wy * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let cx = ax + t * vx;
+        let cy = ay + t * vy;
+        (px - cx).hypot(py - cy)
+    };
 
     for y in 0..h {
         for x in 0..w {
             let fx = (x as f32 + 0.5) / w as f32;
             let fy = (y as f32 + 0.5) / h as f32;
 
-            // Rounded square SDF
-            let dx = (fx - 0.5).abs() - 0.34;
-            let dy = (fy - 0.5).abs() - 0.34;
-            let dist = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - 0.14;
+            // Rounded squircle SDF
+            let dx = (fx - 0.5).abs() - 0.30;
+            let dy = (fy - 0.5).abs() - 0.30;
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 0.18;
             if dist > 0.0 {
                 continue;
             }
 
-            let mut col = [20u8, 22u8, 31u8, 255u8];
+            // Smooth warm orange vertical gradient
+            let r = (245.0 - fy * 22.0) as u8;
+            let g = (118.0 - fy * 34.0) as u8;
+            let b = (34.0 - fy * 12.0) as u8;
+            let mut col = [r, g, b, 255u8];
 
-            // Border glow
-            if dist > -0.032 {
-                col = [245, 130, 32, 255];
-            } else {
-                // V shape check
-                let vx = fx - 0.5;
-                let vy = fy - 0.24;
-                if vy >= 0.0 && vy <= 0.58 {
-                    let outer_x = 0.33 * (1.0 - vy / 0.58);
-                    let inner_x = 0.14 * (1.0 - (vy / 0.36).min(1.0));
-                    let ax = vx.abs();
-                    if ax <= outer_x && ax >= inner_x {
-                        col = if vx < 0.0 { [255, 149, 46, 255] } else { [225, 72, 24, 255] };
-                    }
-                }
-                // Center diamond
-                let ddist = (fx - 0.5).abs() + (fy - 0.33).abs();
-                if ddist < 0.085 {
-                    col = [255, 214, 138, 255];
-                }
+            // Crisp minimalist white V stroke
+            let d1 = dist_seg(fx, fy, 0.25, 0.29, 0.50, 0.74);
+            let d2 = dist_seg(fx, fy, 0.50, 0.74, 0.75, 0.29);
+            if d1.min(d2) < 0.068 {
+                col = [255, 255, 255, 255];
             }
 
             let idx = (y * w + x) * 4;

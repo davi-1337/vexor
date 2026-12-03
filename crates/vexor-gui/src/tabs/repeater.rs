@@ -525,6 +525,11 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 app.repeater_state.request_view = request_view;
                 cols[0].separator();
 
+                let mut to_comp_l = false;
+                let mut to_comp_r = false;
+                let mut duplicate_tab = false;
+                let mut toast_msg: Option<String> = None;
+
                 match request_view {
                     RequestByteView::Raw => {
                         let tab = &mut app.repeater_state.tabs[tab_idx];
@@ -536,6 +541,117 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                 if r.lost_focus() {
                                     save_tab = true;
                                 }
+                                r.context_menu(|ui| {
+                                    if ui.button("▶ Send Request          Ctrl+Space").clicked() {
+                                        trigger_send = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    ui.menu_button("Transform Request", |ui| {
+                                        if ui.button("Change Request Method (GET <-> POST)").clicked() {
+                                            if let Some(next) = crate::request_actions::toggle_get_post(&tab.request_raw, &tab.target) {
+                                                tab.request_raw = next;
+                                                save_tab = true;
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Convert Body (Form <-> JSON)").clicked() {
+                                            if let Some(next) = crate::request_actions::toggle_body_form_json(&tab.request_raw, &tab.target) {
+                                                tab.request_raw = next;
+                                                save_tab = true;
+                                            } else {
+                                                toast_msg = Some("Body could not be converted between Form and JSON.".into());
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Beautify JSON Body").clicked() {
+                                            if let Some(next) = crate::request_actions::beautify_request_json(&tab.request_raw, &tab.target) {
+                                                tab.request_raw = next;
+                                                save_tab = true;
+                                            } else {
+                                                toast_msg = Some("Request body is not valid JSON.".into());
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Strip Cookie Header").clicked() {
+                                            if let Some(next) = crate::request_actions::strip_headers(&tab.request_raw, &tab.target, &["cookie"]) {
+                                                tab.request_raw = next;
+                                                save_tab = true;
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Strip Cache Headers").clicked() {
+                                            if let Some(next) = crate::request_actions::strip_headers(
+                                                &tab.request_raw,
+                                                &tab.target,
+                                                &["if-none-match", "if-modified-since", "cache-control"],
+                                            ) {
+                                                tab.request_raw = next;
+                                                save_tab = true;
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    ui.menu_button("Copy as…", |ui| {
+                                        if ui.button("Copy Raw Request").clicked() {
+                                            ui.ctx().copy_text(tab.request_raw.clone());
+                                            toast_msg = Some("Copied raw request.".into());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy Target URL").clicked() {
+                                            let url = vexor_core::http_raw::parse_request(tab.request_raw.as_bytes(), &tab.target)
+                                                .map(|req| req.url())
+                                                .unwrap_or_else(|_| tab.target.url_base());
+                                            ui.ctx().copy_text(url);
+                                            toast_msg = Some("Copied URL.".into());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy as cURL").clicked() {
+                                            if let Ok(req) = vexor_core::http_raw::parse_request(tab.request_raw.as_bytes(), &tab.target) {
+                                                ui.ctx().copy_text(vexor_server::to_curl(&req));
+                                                toast_msg = Some("Copied as cURL.".into());
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy as Python requests").clicked() {
+                                            if let Ok(req) = vexor_core::http_raw::parse_request(tab.request_raw.as_bytes(), &tab.target) {
+                                                ui.ctx().copy_text(crate::request_actions::to_python_requests(&req));
+                                                toast_msg = Some("Copied as Python requests.".into());
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Copy as JS fetch()").clicked() {
+                                            if let Ok(req) = vexor_core::http_raw::parse_request(tab.request_raw.as_bytes(), &tab.target) {
+                                                ui.ctx().copy_text(crate::request_actions::to_js_fetch(&req));
+                                                toast_msg = Some("Copied as JS fetch().".into());
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    ui.separator();
+                                    if ui.button("Send to Intruder").clicked() {
+                                        to_intruder = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Send to Decoder").clicked() {
+                                        to_decoder = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Send to Comparer (Left)").clicked() {
+                                        to_comp_l = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Send to Comparer (Right)").clicked() {
+                                        to_comp_r = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Duplicate Tab").clicked() {
+                                        duplicate_tab = true;
+                                        ui.close_menu();
+                                    }
+                                });
                             });
                     }
                     RequestByteView::Escaped | RequestByteView::Hex => {
@@ -590,6 +706,34 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     inspector_act = Some(crate::widgets::InspectorAction::SendToDecoder(
                         app.repeater_state.tabs[tab_idx].request_raw.clone(),
                     ));
+                }
+                if to_comp_l {
+                    inspector_act = Some(crate::widgets::InspectorAction::SendToComparerLeft(
+                        app.repeater_state.tabs[tab_idx].request_raw.clone(),
+                    ));
+                }
+                if to_comp_r {
+                    inspector_act = Some(crate::widgets::InspectorAction::SendToComparerRight(
+                        app.repeater_state.tabs[tab_idx].request_raw.clone(),
+                    ));
+                }
+                if duplicate_tab {
+                    let src = app.repeater_state.tabs[tab_idx].clone();
+                    let mut new_tab = app.engine.repeater_create_custom_tab(
+                        format!("{} (copy)", src.name),
+                        src.target,
+                        src.request_raw,
+                        Some(src.options),
+                    );
+                    if new_tab.collection != src.collection {
+                        new_tab.collection = src.collection;
+                        let _ = app.engine.repeater_update_tab(new_tab.clone());
+                    }
+                    app.repeater_state.sync_from_engine(&app.engine);
+                    app.repeater_state.select(&new_tab.id);
+                }
+                if let Some(msg) = toast_msg {
+                    app.toast = Some(msg);
                 }
             }
 

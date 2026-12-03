@@ -14,6 +14,13 @@ on:
         default: true
         type: boolean
 
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crate-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -21,31 +28,65 @@ jobs:
   publish:
     name: Publish vexor-core, vexor-server, and vexor-proxy to crates.io
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check crate packaging prerequisites
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # vexor-core embeds ../../../extensions assets. Cargo cannot include files
+          # outside a crate's directory in its package tarball, so publishing now
+          # would produce a crate that cannot be built by consumers.
+          if grep -RIlq 'include_str!("../../../extensions/' crates/vexor-core/src; then
+            echo "::warning title=crates.io publish skipped::vexor-core references workspace-level extensions/ assets that are excluded from its cargo package. The binary GitHub Release is unaffected; move those assets into the crate before publishing."
+            echo "publishable=false" >> "${GITHUB_OUTPUT}"
+            {
+              echo "### crates.io publication skipped"
+              echo
+              echo "\`vexor-core\` embeds \`../../../extensions/*\` via \`include_str!\`."
+              echo "Those files are outside the crate directory and are omitted from the published tarball,"
+              echo "which makes \`cargo package\` verification fail for consumers."
+              echo
+              echo "No invalid crate was published. Binary releases continue independently."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          echo "publishable=true" >> "${GITHUB_OUTPUT}"
+
       - name: Install Rust toolchain
+        if: steps.preflight.outputs.publishable == 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo dependencies
+        if: steps.preflight.outputs.publishable == 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests before publishing
-        run: cargo test --workspace --exclude vexor-gui
+        if: steps.preflight.outputs.publishable == 'true'
+        run: cargo test --locked --workspace --exclude vexor-gui
 
       - name: Verify or publish crates in dependency order
+        if: steps.preflight.outputs.publishable == 'true'
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          DRY_RUN="${{ inputs.dry_run }}"
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            DRY_RUN="false"
+          set -euo pipefail
+
+          DRY_RUN="false"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            DRY_RUN="${{ inputs.dry_run }}"
           fi
 
           if [ "${DRY_RUN}" = "true" ] || [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
             if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
-              echo "::notice::CARGO_REGISTRY_TOKEN secret is not set; running dry-run verification instead of publishing to crates.io."
+              echo "::notice::CARGO_REGISTRY_TOKEN is not set; running dry-run verification instead of publishing."
             fi
             cargo package -p vexor-core --allow-dirty
             cargo publish -p vexor-core --dry-run
@@ -54,16 +95,26 @@ jobs:
 
           publish_if_needed() {
             local crate="$1"
+            local log
+            log="$(mktemp)"
+
             echo "Publishing ${crate}..."
-            if cargo publish -p "${crate}" --locked; then
+            if cargo publish -p "${crate}" --locked 2>&1 | tee "${log}"; then
               echo "Published ${crate}."
-            else
-              echo "Skipping ${crate} (already published or publish error — check logs above)."
+              return 0
             fi
+
+            if grep -Eqi 'already exists|already uploaded|crate version .* is already' "${log}"; then
+              echo "::notice::${crate} already exists on crates.io; skipping."
+              return 0
+            fi
+
+            echo "::error::Failed to publish ${crate}."
+            return 1
           }
 
           publish_if_needed vexor-core
-          sleep 20
+          sleep 30
           publish_if_needed vexor-server
-          sleep 20
+          sleep 30
           publish_if_needed vexor-proxy

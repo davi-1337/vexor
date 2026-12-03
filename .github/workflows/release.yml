@@ -9,40 +9,140 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag / version (e.g. v1.0.0-beta.1)"
+        description: "Release tag / version (e.g. v1.0.0-beta.1); must match Cargo.toml"
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag from workspace version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not read [workspace.package].version from Cargo.toml."
+            exit 1
+          fi
+
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unsupported workspace version: ${VERSION}"
+            exit 1
+          fi
+
+          case "${EVENT_NAME}:${REF_TYPE}" in
+            workflow_dispatch:*)
+              TAG="${INPUT_TAG}"
+              ;;
+            push:tag)
+              TAG="${REF_NAME}"
+              ;;
+            push:branch)
+              TAG="v${VERSION}"
+              ;;
+            *)
+              echo "::error::Unsupported release event: ${EVENT_NAME}/${REF_TYPE}"
+              exit 1
+              ;;
+          esac
+
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: ${TAG}"
+            exit 1
+          fi
+
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::Release tag ${TAG} does not match workspace version ${VERSION} (expected v${VERSION})."
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Release ${TAG}"
+            echo
+            echo "- Workspace version: \`${VERSION}\`"
+            echo "- Trigger: \`${EVENT_NAME}\` on \`${REF_NAME}\`"
+            echo "- Prerelease: \`${PRERELEASE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  validate:
+    name: Test release source
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace --exclude vexor-gui
+
   build:
     name: Build (${{ matrix.target }})
+    needs:
+      - prepare
+      - validate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
             bin_ext: ""
           - os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
             bin_ext: ""
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
             bin_ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
             bin_ext: ".exe"
+
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
 
     steps:
       - name: Checkout repository
@@ -71,34 +171,32 @@ jobs:
             pkg-config
 
       - name: Build release binaries (vexor + vexor-gui)
-        run: cargo build --release --target ${{ matrix.target }} -p vexor-proxy -p vexor-gui
+        run: cargo build --locked --release --target ${{ matrix.target }} -p vexor-proxy -p vexor-gui
 
       - name: Package release archive (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then TAG="${{ inputs.tag }}"; fi
-          STAGE="vexor-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}"
+          set -euo pipefail
+          STAGE="vexor-${RELEASE_TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE}" dist
           cp "target/${{ matrix.target }}/release/vexor" "${STAGE}/"
           cp "target/${{ matrix.target }}/release/vexor-gui" "${STAGE}/"
-          cp README.md "${STAGE}/" 2>/dev/null || true
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          mkdir -p dist
-          mv "${STAGE}.tar.gz" dist/
+          [ -f README.md ] && cp README.md "${STAGE}/" || true
+          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "$env:GITHUB_REF_NAME" }
-          $stage = "vexor-$tag-${{ matrix.target }}"
+          $stage = "vexor-$env:RELEASE_TAG-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\${{ matrix.target }}\release\vexor.exe" "$stage\"
           Copy-Item "target\${{ matrix.target }}\release\vexor-gui.exe" "$stage\"
           if (Test-Path README.md) { Copy-Item README.md "$stage\" }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          if (Test-Path LICENSE) { Copy-Item LICENSE "$stage\" }
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\$stage.zip"
 
       - name: Upload build artifacts
@@ -106,23 +204,24 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 7
 
   publish-release:
     name: Create / Update GitHub Release
-    needs: build
+    needs:
+      - prepare
+      - build
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
-      - name: Resolve release metadata
-        id: meta
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then TAG="${{ inputs.tag }}"; fi
-          PRERELEASE="false"
-          if echo "${TAG}" | grep -Eiq '(alpha|beta|rc)'; then
-            PRERELEASE="true"
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -132,16 +231,83 @@ jobs:
 
       - name: Generate SHA256SUMS
         run: |
+          set -euo pipefail
           cd artifacts
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .release
+
+          git fetch --force --tags origin
+
+          COMMIT_MESSAGE="$(git log -1 --pretty=%B)"
+          printf '%s\n' "${COMMIT_MESSAGE}" > .release/commit-message.txt
+
+          if [ -f RELEASE_NOTES.md ]; then
+            cp RELEASE_NOTES.md .release/authored-notes.md
+          else
+            awk '
+              BEGIN { emit = 0 }
+              /^##[[:space:]]+(Changelog|Release Notes|What.s Changed)/ { emit = 1 }
+              /^Release[ -][Nn]otes:/ { emit = 1 }
+              emit { print }
+            ' .release/commit-message.txt > .release/authored-notes.md
+          fi
+
+          NOTES=".release/release-notes.md"
+          if [ -s .release/authored-notes.md ]; then
+            cat .release/authored-notes.md > "${NOTES}"
+            printf '\n## Commits\n\n' >> "${NOTES}"
+          else
+            printf '## What\x27s Changed\n\n' > "${NOTES}"
+          fi
+
+          PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [ -n "${PREVIOUS_TAG}" ]; then
+            RANGE="${PREVIOUS_TAG}..${GITHUB_SHA}"
+          else
+            RANGE="${GITHUB_SHA}"
+          fi
+
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          COMMITS="$(git log "${RANGE}" --max-count=50 --no-merges --pretty=format:"- %s ([\`%h\`](${REPO_URL}/commit/%H))" | grep -Ev '^- (ci|chore)\(release\)' || true)"
+
+          if [ -n "${COMMITS}" ]; then
+            printf '%s\n' "${COMMITS}" >> "${NOTES}"
+          else
+            printf '_No commit list available._\n' >> "${NOTES}"
+          fi
+
+          if [ -n "${PREVIOUS_TAG}" ]; then
+            printf '\n**Full Changelog**: [%s...%s](%s/compare/%s...%s)\n' \
+              "${PREVIOUS_TAG}" "${GITHUB_SHA}" "${REPO_URL}" "${PREVIOUS_TAG}" "${GITHUB_SHA}" >> "${NOTES}"
+          fi
+
+          echo "--- release notes ---"
+          cat "${NOTES}"
+
+      - name: Create or move release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag --force "${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}" --force
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          name: Vexor ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          name: Vexor ${{ env.RELEASE_TAG }}
+          body_path: .release/release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: false
+          overwrite_files: true
+          fail_on_unmatched_files: true
           files: artifacts/*

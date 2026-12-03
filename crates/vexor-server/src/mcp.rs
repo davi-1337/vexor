@@ -239,6 +239,7 @@ async fn dispatch_tool(c: &VexorClient, name: &str, a: Value) -> Result<Vec<Valu
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
             Ok(txt(c.post(&format!("/api/v1/browsers/{id}/stop"), &json!({})).await?))
         }
+        "vexor_browser_stop_all" => Ok(txt(c.post("/api/v1/browsers/kill-all", &json!({})).await?)),
         "vexor_browser_change_data_dir" => {
             let id = a.get("id").and_then(|v| v.as_str()).ok_or_else(|| anyhow::anyhow!("missing browser id"))?;
             Ok(txt(c.post(&format!("/api/v1/browsers/{id}/data_dir"), &a).await?))
@@ -576,6 +577,10 @@ fn tool_defs() -> Vec<Value> {
             "type": "object",
             "properties": { "id": { "type": "string" } },
             "required": ["id"]
+        })),
+        tool("vexor_browser_stop_all", "Stop every managed browser and release all dedicated proxy ports.", json!({
+            "type": "object",
+            "properties": {}
         })),
         tool("vexor_browser_change_data_dir", "Relaunch a managed browser with a different Chrome user-data-dir while preserving proxy routing.", json!({
             "type": "object",

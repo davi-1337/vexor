@@ -179,6 +179,7 @@ enum BrowserCmd {
         url: Option<String>,
     },
     Stop { id: String },
+    KillAll,
     DataDir { id: String, path: PathBuf },
     Nav { id: String, url: String },
     Snapshot { id: String },
@@ -594,6 +595,9 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
             }
             BrowserCmd::Stop { id } => {
                 println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/stop"), &json!({})).await?)?);
+            }
+            BrowserCmd::KillAll => {
+                println!("{}", serde_json::to_string_pretty(&c.post("/api/v1/browsers/kill-all", &json!({})).await?)?);
             }
             BrowserCmd::DataDir { id, path } => {
                 println!("{}", serde_json::to_string_pretty(&c.post(&format!("/api/v1/browsers/{id}/data_dir"), &json!({ "data_dir": path })).await?)?);

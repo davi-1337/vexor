@@ -135,20 +135,25 @@ impl BrowserEntry {
     }
 }
 
+static NEXT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct BrowserManager {
     browsers: Arc<Mutex<HashMap<String, BrowserEntry>>>,
     port_map: Arc<Mutex<HashMap<u16, String>>>,
     next_id: AtomicU64,
+    instance_tag: String,
     frame_tx: broadcast::Sender<Frame>,
     event_tx: broadcast::Sender<Event>,
 }
 
 impl BrowserManager {
     pub fn new(event_tx: broadcast::Sender<Event>, frame_tx: broadcast::Sender<Frame>) -> Self {
+        let manager_id = NEXT_MANAGER_ID.fetch_add(1, Ordering::SeqCst);
         Self {
             browsers: Arc::new(Mutex::new(HashMap::new())),
             port_map: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
+            instance_tag: format!("{}-{manager_id}", std::process::id()),
             frame_tx,
             event_tx,
         }
@@ -195,7 +200,7 @@ impl BrowserManager {
         default_width: u32,
         default_height: u32,
         opts: LaunchBrowserOptions,
-        on_ports_changed: impl FnOnce(Vec<u16>),
+        on_ports_changed: impl Fn(Vec<u16>),
     ) -> Result<BrowserInfo> {
         let idx = self.next_id.fetch_add(1, Ordering::SeqCst);
         let id = format!("b{idx}");
@@ -223,14 +228,14 @@ impl BrowserManager {
         default_width: u32,
         default_height: u32,
         opts: LaunchBrowserOptions,
-        on_ports_changed: impl FnOnce(Vec<u16>),
+        on_ports_changed: impl Fn(Vec<u16>),
     ) -> Result<BrowserInfo> {
         let chosen_exe = opts.executable.as_deref().or(fallback_executable);
         let exe = find_browser(chosen_exe).ok_or_else(|| {
             anyhow!("No compatible Chromium/Chrome/Brave/Edge browser found; install Chrome/Chromium or set browser_executable in Settings")
         })?;
 
-        let data_dir = resolve_profile_dir(default_browsers_dir, &id, opts.data_dir);
+        let data_dir = resolve_profile_dir(default_browsers_dir, &id, opts.data_dir, &self.instance_tag);
         std::fs::create_dir_all(&data_dir)
             .with_context(|| format!("create browser data_dir {}", data_dir.display()))?;
 
@@ -240,7 +245,9 @@ impl BrowserManager {
         // only user-visible surface, so an external desktop window can never be opened.
         let headless = true;
         let name = opts.name.unwrap_or_else(|| format!("Browser {id}"));
-        let cdp_port = reserve_ephemeral_port()?;
+        let mut excluded_ports = self.proxy_ports();
+        excluded_ports.push(proxy_port);
+        let cdp_port = reserve_ephemeral_port_excluding(&excluded_ports)?;
 
         // Register port -> browser ID immediately and wait for mitmdump to bind it.
         self.port_map.lock().insert(proxy_port, id.clone());
@@ -256,6 +263,7 @@ impl BrowserManager {
 
         let mut cmd = Command::new(&exe);
         cmd.arg("--headless=new")
+            .arg("--remote-debugging-address=127.0.0.1")
             .arg(format!("--remote-debugging-port={cdp_port}"))
             .arg(format!("--user-data-dir={}", data_dir.display()))
             .arg(format!("--proxy-server=http://127.0.0.1:{proxy_port}"))
@@ -284,32 +292,52 @@ impl BrowserManager {
             Ok(c) => c,
             Err(e) => {
                 self.port_map.lock().remove(&proxy_port);
+                on_ports_changed(self.proxy_ports());
                 return Err(e).with_context(|| format!("failed to launch browser {}", exe.display()));
             }
         };
 
-        let ws_url = match wait_for_cdp_ws(cdp_port).await {
+        let ws_url = match wait_for_cdp_ws(cdp_port, &mut child).await {
             Ok(u) => u,
             Err(e) => {
                 self.port_map.lock().remove(&proxy_port);
+                on_ports_changed(self.proxy_ports());
                 let _ = child.kill().await;
                 return Err(e);
             }
         };
 
-        let cdp = Cdp::connect(&ws_url).await?;
+        let cdp = match Cdp::connect(&ws_url).await {
+            Ok(cdp) => cdp,
+            Err(error) => {
+                self.port_map.lock().remove(&proxy_port);
+                on_ports_changed(self.proxy_ports());
+                let _ = child.kill().await;
+                return Err(error);
+            }
+        };
         let mut rx = cdp.subscribe();
 
-        cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None)
+        let setup = async {
+            cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None).await?;
+            cdp.call(
+                "Target.setAutoAttach",
+                json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
+                None,
+            )
             .await?;
-        cdp.call(
-            "Target.setAutoAttach",
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }),
-            None,
-        )
-        .await?;
-
-        let targets_val = cdp.call("Target.getTargets", json!({}), None).await?;
+            cdp.call("Target.getTargets", json!({}), None).await
+        }
+        .await;
+        let targets_val = match setup {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.port_map.lock().remove(&proxy_port);
+                on_ports_changed(self.proxy_ports());
+                let _ = child.kill().await;
+                return Err(error);
+            }
+        };
         let mut tabs = HashMap::new();
         let mut active_tab = None;
         if let Some(list) = targets_val.get("targetInfos").and_then(|v| v.as_array()) {
@@ -599,7 +627,7 @@ impl BrowserManager {
         Ok(())
     }
 
-    pub async fn stop(&self, id: &str, on_ports_changed: impl FnOnce(Vec<u16>)) -> Result<()> {
+    pub async fn stop(&self, id: &str, on_ports_changed: impl Fn(Vec<u16>)) -> Result<()> {
         let entry = self.browsers.lock().remove(id);
         let Some(entry) = entry else {
             bail!("browser {id} not found");
@@ -632,7 +660,7 @@ impl BrowserManager {
         new_data_dir: PathBuf,
         default_browsers_dir: &Path,
         fallback_executable: Option<&str>,
-        on_ports_changed: impl FnOnce(Vec<u16>),
+        on_ports_changed: impl Fn(Vec<u16>),
     ) -> Result<BrowserInfo> {
         let prev = {
             let map = self.browsers.lock();
@@ -1058,17 +1086,18 @@ impl BrowserManager {
 }
 
 /// Resolves a profile directory:
-/// - `None` -> `<project>/browsers/<id>`
+/// - `None` -> `<project>/browsers/<id>-<engine instance>` (never reused by a new engine)
 /// - Relative single name (e.g. `"admin"`) -> `<project>/browsers/admin`
 /// - Absolute or multi-segment path -> used directly
-fn resolve_profile_dir(default_browsers_dir: &Path, id: &str, requested: Option<PathBuf>) -> PathBuf {
+fn resolve_profile_dir(default_browsers_dir: &Path, id: &str, requested: Option<PathBuf>, instance_tag: &str) -> PathBuf {
+    let automatic = || default_browsers_dir.join(format!("{id}-{instance_tag}"));
     match requested {
-        None => default_browsers_dir.join(id),
+        None => automatic(),
         Some(p) => {
             let s = p.to_string_lossy();
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                default_browsers_dir.join(id)
+                automatic()
             } else if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
                 p
             } else {
@@ -1192,8 +1221,18 @@ pub fn find_browser(configured: Option<&str>) -> Option<PathBuf> {
 }
 
 fn reserve_ephemeral_port() -> Result<u16> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
-    Ok(l.local_addr()?.port())
+    reserve_ephemeral_port_excluding(&[])
+}
+
+fn reserve_ephemeral_port_excluding(excluded: &[u16]) -> Result<u16> {
+    for _ in 0..32 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if !excluded.contains(&port) {
+            return Ok(port);
+        }
+    }
+    bail!("could not allocate a distinct random TCP port")
 }
 
 async fn wait_for_port_ready(port: u16, max_wait: Duration) {
@@ -1206,7 +1245,7 @@ async fn wait_for_port_ready(port: u16, max_wait: Duration) {
     }
 }
 
-async fn wait_for_cdp_ws(port: u16) -> Result<String> {
+async fn wait_for_cdp_ws(port: u16, child: &mut Child) -> Result<String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let target = Target::new("127.0.0.1", port, false);
     let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
@@ -1219,6 +1258,9 @@ async fn wait_for_cdp_ws(port: u16) -> Result<String> {
         max_response_bytes: 1024 * 1024,
     };
     loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("Chrome exited before opening its DevTools endpoint ({status}); the profile may be in use by another browser or Chrome failed to start");
+        }
         if let Ok(ex) = raw_http_send(&target, req.as_bytes(), &opts).await {
             if let Ok(v) = serde_json::from_slice::<Value>(&ex.response.body) {
                 if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(|s| s.as_str()) {
@@ -1254,4 +1296,100 @@ fn virtual_key_code(key: &str) -> Option<i32> {
         "Delete" => 46,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager() -> BrowserManager {
+        let (event_tx, _) = broadcast::channel(16);
+        let (frame_tx, _) = broadcast::channel(16);
+        BrowserManager::new(event_tx, frame_tx)
+    }
+
+    #[test]
+    fn automatic_profile_uses_instance_namespace() {
+        let root = Path::new("/tmp/vexor-profiles");
+        assert_eq!(
+            resolve_profile_dir(root, "b1", None, "123-4"),
+            root.join("b1-123-4")
+        );
+        assert_eq!(
+            resolve_profile_dir(root, "b1", Some(PathBuf::from("admin")), "123-4"),
+            root.join("admin")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_launch_reports_exit_and_releases_proxy_port() {
+        let manager = test_manager();
+        let root = tempfile::tempdir().unwrap();
+        let fake_chrome = root.path().join("not-chrome.sh");
+        std::fs::write(&fake_chrome, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake_chrome).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_chrome, permissions).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<Vec<u16>>::new()));
+        let calls_for_callback = calls.clone();
+        let error = manager
+            .launch(
+                root.path(),
+                Some(fake_chrome.to_str().unwrap()),
+                800,
+                600,
+                LaunchBrowserOptions::default(),
+                move |ports| calls_for_callback.lock().push(ports),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exited before opening"));
+        assert_eq!(calls.lock().last().cloned(), Some(Vec::new()));
+        assert!(manager.proxy_ports().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn launches_two_isolated_profiles_and_kills_all() {
+        if find_browser(None).is_none() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let first = test_manager();
+        let second = test_manager();
+        let first_info = first
+            .launch(
+                root.path(),
+                None,
+                800,
+                600,
+                LaunchBrowserOptions::default(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        let second_result = second
+            .launch(
+                root.path(),
+                None,
+                800,
+                600,
+                LaunchBrowserOptions::default(),
+                |_| {},
+            )
+            .await;
+        first.stop_all().await;
+        second.stop_all().await;
+        let second_info = second_result.unwrap();
+
+        assert_ne!(first_info.data_dir, second_info.data_dir);
+        assert_ne!(first_info.cdp_port, second_info.cdp_port);
+        assert_ne!(first_info.proxy_port, first_info.cdp_port);
+        assert_ne!(second_info.proxy_port, second_info.cdp_port);
+        assert!(first.list().is_empty());
+        assert!(second.list().is_empty());
+        assert!(first.proxy_ports().is_empty());
+        assert!(second.proxy_ports().is_empty());
+    }
 }

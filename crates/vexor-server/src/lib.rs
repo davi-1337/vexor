@@ -145,6 +145,7 @@ pub async fn start_api_server(engine: Arc<VexorEngine>, bind: Option<&str>) -> R
         .route("/api/v1/browsers", get(list_browsers))
         .route("/api/v1/browsers/detected", get(list_detected_browsers))
         .route("/api/v1/browsers/launch", post(launch_browser))
+        .route("/api/v1/browsers/kill-all", post(kill_all_browsers))
         .route("/api/v1/browsers/:id/stop", post(stop_browser))
         .route("/api/v1/browsers/:id/data_dir", post(change_browser_data_dir))
         .route("/api/v1/browsers/:id/navigate", post(browser_navigate))
@@ -678,6 +679,11 @@ async fn launch_browser(State(s): State<AppState>, Json(opts): Json<LaunchBrowse
 async fn stop_browser(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     s.engine.stop_browser(&id).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn kill_all_browsers(State(s): State<AppState>) -> ApiResult<Value> {
+    s.engine.stop_all_browsers().await;
+    Ok(Json(json!({ "ok": true, "browsers": [] })))
 }
 
 #[derive(Deserialize)]

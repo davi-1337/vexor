@@ -159,6 +159,20 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     .color(TEXT_MUTED),
             );
             ui.separator();
+            if ui
+                .add_enabled(
+                    !app.browsers_state.browsers.is_empty(),
+                    egui::Button::new(RichText::new("Kill All").color(RED)),
+                )
+                .on_hover_text("Stop every managed browser and release all dedicated proxy ports")
+                .clicked()
+            {
+                let eng = app.engine.clone();
+                app.rt.spawn(async move {
+                    eng.stop_all_browsers().await;
+                });
+            }
+            ui.add_space(6.0);
 
             // Active browsers list
             for b in &app.browsers_state.browsers.clone() {

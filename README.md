@@ -25,7 +25,7 @@
   - **Themes**: Light theme by default, dark theme, and a persisted custom palette editor.
 - **AI-First Integration**:
   - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`; exposes projects, browser control, Logger sends, Repeater tabs, findings CRUD, extension operations/jobs, and extension-only logging.
-  - **Agent Skill**: Ready-to-use skill in [`skill/SKILL.md`](skill/SKILL.md) and [`.agents/skills/vexor/SKILL.md`](.agents/skills/vexor/SKILL.md).
+  - **Agent Skill**: Version-matched operator skill with deep references for browsers, extensions, VQL, MCP, CLI/REST, releases and troubleshooting. Install it from the binary with `vexor skills install`; source copies live in [`skill/SKILL.md`](skill/SKILL.md) and [`.agents/skills/vexor/SKILL.md`](.agents/skills/vexor/SKILL.md).
 
 ---
 
@@ -116,6 +116,14 @@ skill/            Portable AI skill & VQL reference
 ```bash
 cargo install vexor-proxy
 ```
+
+Install the version-matched AI skill into the current project:
+
+```bash
+vexor skills install
+```
+
+Use `vexor skills install --global` for `~/.agents/skills`, or `vexor skills install --target /path/to/skills` for an agent-specific skills root. Re-run with `--force` after upgrading the CLI. The installer is self-contained and never reads API tokens.
 
 ## Releasing a New Version
 

@@ -98,7 +98,7 @@ Commands fall into three groups:
 | Group | Commands | Needs live engine? |
 |---|---|---|
 | Process control | `gui`, `serve`, `mcp` | No (they start one) |
-| Local utility | `ca`, `decode` | No |
+| Local utility | `ca`, `decode`, `skills` | No |
 | Live client | `status`, `project`, `logs`, `http`, `flows`, `flow`, `sitemap`, `intercept`, `repeater`, `findings`, `browser`, `scope` | Yes (`api.json`) |
 
 ### Command tree
@@ -144,6 +144,7 @@ vexor [--project NAME] <command>
   scope clear
   decode <TRANSFORM> <INPUT>
   ca
+  skills install [--global | --target <SKILLS_DIR>] [--force]
 ```
 
 There is no CLI `project delete`, no CLI findings create/update/delete, no CLI Intruder, and no CLI Match & Replace. Use MCP or REST for those.
@@ -169,6 +170,25 @@ vexor project switch other-project
 ```
 
 `list` prints `{active, home, projects_root, projects}`. `switch` changes the shared engine and has the same destructive side effects as `vexor_project_switch`: all browsers stop, pending intercepts forward, Intruder jobs cancel, and project state reloads. There is no `project delete` in the CLI; use MCP `vexor_project_delete` or `DELETE /api/v1/projects/{name}` after explicit confirmation.
+
+#### `vexor skills install`
+
+Installs the version-matched Vexor Agent Skill embedded in the CLI. This is a local utility and does not read `api.json` or start the engine.
+
+```bash
+vexor skills install
+vexor skills install --global
+vexor skills install --target /path/to/skills
+vexor skills install --force
+```
+
+- Default target: `./.agents/skills/vexor`.
+- `--global`: `~/.agents/skills/vexor`.
+- `--target DIR`: creates `DIR/vexor`; mutually exclusive with `--global`.
+- Existing installations are refused unless `--force`.
+- The snapshot contains `SKILL.md` plus all references. Re-run with `--force` after upgrading the CLI.
+
+See [skills-installation.md](skills-installation.md) for agent discovery and troubleshooting.
 
 #### `vexor logs`
 

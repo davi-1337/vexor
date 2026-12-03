@@ -9,6 +9,22 @@ Vexor is an AI-first intercepting HTTP/WebSocket proxy and a manager for Chromiu
 
 This skill is intentionally operational. Read the sections relevant to the task, then use the linked references for exact tool schemas, workflows, troubleshooting, VQL, and CLI/REST details.
 
+## Install or update this skill
+
+Install the CLI, then install the version-matched skill snapshot embedded in the binary:
+
+```bash
+cargo install vexor-proxy
+vexor skills install
+```
+
+- Project install (default): `./.agents/skills/vexor/`
+- User-wide install: `vexor skills install --global`, under `~/.agents/skills/vexor/`
+- Custom skills root: `vexor skills install --target /path/to/skills`, creating `/path/to/skills/vexor/`
+- Update after a CLI upgrade: `vexor skills install --force`
+
+The installer is self-contained, does not start Vexor, and never reads or writes API tokens. It bundles this `SKILL.md` plus every reference file. Details and troubleshooting: [references/skills-installation.md](references/skills-installation.md).
+
 ## Mandatory rules
 
 These rules override convenient alternatives.
@@ -162,6 +178,8 @@ Detailed arguments, return shapes, and gotchas: [references/mcp-tools.md](refere
 ## Extensions and active scanners
 
 Vexor ships sandboxed JavaScript extensions. They are active: they send real requests through the engine and can change application state. Use them only inside authorized scope and with isolated test accounts/data. Ordinary captured traffic remains passive-only; these scanners run only when explicitly started.
+
+Full manifest schema, hooks, Suite Tabs, context menus, Store workflows, debugging, and trust model: [references/extensions.md](references/extensions.md).
 
 ### Extension Logging is separate from HTTP History
 
@@ -607,6 +625,8 @@ Use `vexor_intruder_start` only for authorized, bounded parameter testing. Provi
 
 ## Project and browser profile model
 
+Profile resolution, concurrent `data_dir` isolation, `runtime_dir`, proxy attribution, and launch-failure diagnostics are covered in depth in [references/browser-profiles.md](references/browser-profiles.md).
+
 - The active project is authoritative for flows, findings, Repeater, scope, and profiles.
 - A project name is a folder under `~/.vexor/projects/<name>/`.
 - `data_dir` relative values resolve inside the active project's `browsers/` directory.
@@ -673,6 +693,10 @@ Use the right playbook rather than improvising:
 - Experimental HTTP/2 and smuggling limits: [references/http2.md](references/http2.md)
 - HTTP/1.1 smuggling and parser differentials: [references/smuggling.md](references/smuggling.md)
 - VQL fields and operators: [references/vql.md](references/vql.md)
+- Browser profiles, isolation, and attribution: [references/browser-profiles.md](references/browser-profiles.md)
+- Extension manifests, hooks, Store, and debugging: [references/extensions.md](references/extensions.md)
+- Install/release/crates.io operations: [references/release-and-installation.md](references/release-and-installation.md)
+- Skill installation and updates: [references/skills-installation.md](references/skills-installation.md)
 - Live diagnostics: [references/troubleshooting.md](references/troubleshooting.md)
 - REST/CLI: [references/cli-and-api.md](references/cli-and-api.md)
 

@@ -16,6 +16,8 @@ use vexor_core::VexorEngine;
 use vexor_server::client::{urlencoded, VexorClient};
 use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 
+mod skills;
+
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]
 struct Cli {
@@ -142,6 +144,11 @@ enum Cmd {
     },
     /// Print the mitmproxy CA certificate path
     Ca,
+    /// Install AI agent skills bundled with Vexor
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,6 +273,22 @@ enum ScopeCmd {
     Clear,
 }
 
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// Install or update the bundled Vexor Agent Skill
+    Install {
+        /// Install under ~/.agents/skills instead of the current project
+        #[arg(long, conflicts_with = "target")]
+        global: bool,
+        /// Skills root; creates <SKILLS_DIR>/vexor
+        #[arg(long, value_name = "SKILLS_DIR")]
+        target: Option<PathBuf>,
+        /// Replace an existing vexor skill directory
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -274,6 +297,13 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    // Skill installation is local-only and must not create or modify Vexor
+    // engine state, so handle it before resolving the active project.
+    if let Cmd::Skills { action } = &cli.cmd {
+        return run_skills(action);
+    }
+
     let paths = Paths::resolve(None, cli.project.as_deref());
 
     match cli.cmd {
@@ -318,6 +348,7 @@ async fn main() -> Result<()> {
         Cmd::Ca => {
             println!("{}", paths.ca_cert().display());
         }
+        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Decode { transform, input } => {
             let t = Transform::parse(&transform)
                 .ok_or_else(|| anyhow::anyhow!("unknown transform; try: smart, url_decode, base64_decode, jwt_decode, sha256"))?;
@@ -327,6 +358,30 @@ async fn main() -> Result<()> {
         other => {
             let client = VexorClient::from_api_file(&paths.api_file())?;
             run_remote(&client, other).await?;
+        }
+    }
+    Ok(())
+}
+
+fn run_skills(action: &SkillsCmd) -> Result<()> {
+    match action {
+        SkillsCmd::Install {
+            global,
+            target,
+            force,
+        } => {
+            let report = skills::install(skills::InstallOptions {
+                target: target.clone(),
+                global: *global,
+                force: *force,
+            })?;
+            println!("Installed Vexor skill at {}", report.target.display());
+            println!(
+                "Installed {} files (SKILL.md + {} references).",
+                report.files,
+                report.files.saturating_sub(1)
+            );
+            println!("Restart or reload your agent session if it does not rescan skill directories automatically.");
         }
     }
     Ok(())
@@ -384,6 +439,7 @@ async fn extension_request_input(
 
 async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
     match cmd {
+        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Status => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/status").await?)?);
         }

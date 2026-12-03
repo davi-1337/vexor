@@ -98,7 +98,7 @@ Commands fall into three groups:
 | Group | Commands | Needs live engine? |
 |---|---|---|
 | Process control | `gui`, `serve`, `mcp` | No (they start one) |
-| Local utility | `ca`, `decode` | No |
+| Local utility | `ca`, `decode`, `skills` | No |
 | Live client | `status`, `project`, `logs`, `http`, `flows`, `flow`, `sitemap`, `intercept`, `repeater`, `findings`, `browser`, `scope` | Yes (`api.json`) |
 
 ### Command tree
@@ -144,6 +144,7 @@ vexor [--project NAME] <command>
   scope clear
   decode <TRANSFORM> <INPUT>
   ca
+  skills install [--global | --target <SKILLS_DIR>] [--force]
 ```
 
 There is no CLI `project delete`, no CLI findings create/update/delete, no CLI Intruder, and no CLI Match & Replace. Use MCP or REST for those.
@@ -169,6 +170,25 @@ vexor project switch other-project
 ```
 
 `list` prints `{active, home, projects_root, projects}`. `switch` changes the shared engine and has the same destructive side effects as `vexor_project_switch`: all browsers stop, pending intercepts forward, Intruder jobs cancel, and project state reloads. There is no `project delete` in the CLI; use MCP `vexor_project_delete` or `DELETE /api/v1/projects/{name}` after explicit confirmation.
+
+#### `vexor skills install`
+
+Installs the version-matched Vexor Agent Skill embedded in the CLI. This is a local utility and does not read `api.json` or start the engine.
+
+```bash
+vexor skills install
+vexor skills install --global
+vexor skills install --target /path/to/skills
+vexor skills install --force
+```
+
+- Default target: `./.agents/skills/vexor`.
+- `--global`: `~/.agents/skills/vexor`.
+- `--target DIR`: creates `DIR/vexor`; mutually exclusive with `--global`.
+- Existing installations are refused unless `--force`.
+- The snapshot contains `SKILL.md` plus all references. Re-run with `--force` after upgrading the CLI.
+
+See [skills-installation.md](skills-installation.md) for agent discovery and troubleshooting.
 
 #### `vexor logs`
 
@@ -384,6 +404,55 @@ The CLI is a convenience subset, not a full REST client. Missing relative to RES
 
 Use MCP where a tool exists; otherwise call REST directly.
 
+## Extensions and Extension Logging
+
+Extensions are active scanners. They are not ordinary passive traffic and their requests are excluded from HTTP History.
+
+```bash
+# Catalog, manifests, AI operations and editable source
+vexor extension list
+vexor extension show request-smuggler
+vexor extension operations request-smuggler
+vexor extension operations authorization-matrix
+
+# Run a declared operation; --config accepts inline JSON or @file.json
+vexor extension run request-smuggler https://target.example request.http \
+  --operation differential --wait
+vexor extension run request-smuggler --from-flow 42 --operation full \
+  --config '{"timeout_ms":4000,"confirmations":2}' --wait
+vexor extension run authorization-matrix https://api.example request.http \
+  --operation horizontal --config @roles.json --wait
+
+# Separate extension-only evidence
+vexor extension logs --limit 100
+vexor extension logs --job-id <job-id>
+vexor extension logs --clear
+
+# Job control and local customization
+vexor extension status
+vexor extension status <job-id>
+vexor extension cancel <job-id>
+vexor extension validate manifest.json extension.js
+vexor extension save manifest.json extension.js
+vexor extension duplicate request-smuggler my-smuggler --name "My Smuggler"
+vexor extension delete my-smuggler
+```
+
+The `authorization-matrix` `roles.json` shape is documented in [mcp-tools.md](mcp-tools.md#authorization-matrix). Credentials must be real authorized test identities and must never appear in chat, logs, findings, or commits.
+
+REST equivalents:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/v1/extensions` | Catalog, manifests, operations and loader errors |
+| `POST /api/v1/extensions/start` | Start `{extension_id, operation, target, raw_request, config}` |
+| `GET /api/v1/extensions/jobs[/:id]` | Job state, logs, exchanges, custom tabs, finding IDs |
+| `POST /api/v1/extensions/jobs/:id/cancel` | Cancel |
+| `GET /api/v1/extensions/logging` | Extension-only flows; filters `limit`, `offset`, `job_id` |
+| `POST /api/v1/extensions/logging/clear` | Clear extension-only evidence |
+| `GET/PUT/DELETE /api/v1/extensions/:id` | Read, validate-override, update or delete local source |
+| `POST /api/v1/extensions/validate` | Validate manifest/source without saving |
+
 ## REST API
 
 ### Base URL, auth, and errors
@@ -578,9 +647,9 @@ Notes:
 | POST | `/api/v1/browsers/{id}/mouse` | Low-level mouse | `{kind,x,y,button?,click_count?,delta_x?,delta_y?}`; kind is `move`, `down`, `up`, or `wheel` |
 | POST | `/api/v1/browsers/{id}/key` | Low-level key | `{kind,key,code,text?,modifiers?}` |
 
-`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `proxy_port`, `cdp_port`, `headless` (always `true`), `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
+`BrowserInfo` fields: `id`, `name`, `executable`, `data_dir`, `runtime_dir`, `isolated`, `proxy_port`, `cdp_port`, `headless` (always `true`), `width`, `height`, `running`, `active_tab?`, `tabs:[{id,title,url,active}]`.
 
-Launch behavior matches MCP: executable auto-detection; every browser is forced headless and rendered only in the Vexor viewport. Every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
+Launch behavior matches MCP: executable auto-detection; every browser is forced headless and rendered only in the Vexor viewport. Every launch allocates a new ID; a single relative `data_dir` is project-local, while absolute or slash-containing paths are used as filesystem paths. Two browsers may request the same `data_dir`: the first uses it directly, while the second receives a temporary profile snapshot in `runtime_dir` with `isolated:true`. This is required because Chromium allows only one writer per user-data-dir; changes made by the isolated browser are discarded when it stops. Snapshot `elements` use `ref`, `selector`, `tag`, `text`, `type?`, `name?`, `href?`, `x`, `y` (and optional `role`/`placeholder`), with coordinates in CSS viewport pixels.
 
 The reload/back/forward/press/scroll/mouse/key routes are intentionally not exposed as MCP tools; use them directly only when necessary.
 

@@ -9,6 +9,22 @@ Vexor is an AI-first intercepting HTTP/WebSocket proxy and a manager for Chromiu
 
 This skill is intentionally operational. Read the sections relevant to the task, then use the linked references for exact tool schemas, workflows, troubleshooting, VQL, and CLI/REST details.
 
+## Install or update this skill
+
+Install the CLI, then install the version-matched skill snapshot embedded in the binary:
+
+```bash
+cargo install vexor-proxy
+vexor skills install
+```
+
+- Project install (default): `./.agents/skills/vexor/`
+- User-wide install: `vexor skills install --global`, under `~/.agents/skills/vexor/`
+- Custom skills root: `vexor skills install --target /path/to/skills`, creating `/path/to/skills/vexor/`
+- Update after a CLI upgrade: `vexor skills install --force`
+
+The installer is self-contained, does not start Vexor, and never reads or writes API tokens. It bundles this `SKILL.md` plus every reference file. Details and troubleshooting: [references/skills-installation.md](references/skills-installation.md).
+
 ## Mandatory rules
 
 These rules override convenient alternatives.
@@ -89,7 +105,7 @@ VexorEngine (one live project at a time)
 
 ## Tool catalog: choose the right surface
 
-Always inspect the live schema with `tools/list` or [references/mcp-tools.md](references/mcp-tools.md). The current 41-tool catalog is grouped below.
+Always inspect the live schema with `tools/list` or [references/mcp-tools.md](references/mcp-tools.md). The current 53-tool catalog is grouped below.
 
 ### Session, projects, proxy
 
@@ -158,6 +174,119 @@ Always inspect the live schema with `tools/list` or [references/mcp-tools.md](re
 | `vexor_compare` | Line diff between responses/payloads |
 
 Detailed arguments, return shapes, and gotchas: [references/mcp-tools.md](references/mcp-tools.md). CLI and REST equivalents: [references/cli-and-api.md](references/cli-and-api.md). VQL: [references/vql.md](references/vql.md). End-to-end playbooks: [references/workflows.md](references/workflows.md).
+
+## Extensions and active scanners
+
+Vexor ships sandboxed JavaScript extensions. They are active: they send real requests through the engine and can change application state. Use them only inside authorized scope and with isolated test accounts/data. Ordinary captured traffic remains passive-only; these scanners run only when explicitly started.
+
+Full manifest schema, hooks, Suite Tabs, context menus, Store workflows, debugging, and trust model: [references/extensions.md](references/extensions.md).
+
+### Extension Logging is separate from HTTP History
+
+Extension requests are persisted for evidence but do **not** appear in ordinary HTTP History. Use the **Extension Logging** desktop tab or `vexor_extension_logging`. Flow IDs from extension evidence are valid for findings and can be opened with `vexor_flow_get`.
+
+Default extensions and operations:
+
+| Extension | Operation | Purpose |
+|---|---|---|
+| `request-smuggler` | `differential` | Fast CL.TE/TE.CL timing differentials with controls |
+| `request-smuggler` | `classic` | CL.TE/TE.CL with repeated confirmation and same-connection proof |
+| `request-smuggler` | `full` | All TE permutations, H2.CL differentials, connection-state checks, pipeline proof and matrix |
+| `authorization-matrix` | `matrix` | Full role × object-variant IDOR/BOLA matrix |
+| `authorization-matrix` | `horizontal` | Cross-user/cross-tenant object replay |
+| `authorization-matrix` | `vertical` | Lower-privilege and unauthenticated role escalation |
+| `authorization-matrix` | `unauthenticated` | Strip cookies/authorization and verify authentication enforcement |
+| `race-condition` | `single-use` | Concurrent one-time action abuse |
+| `race-condition` | `toctou` | Conflicting-object race windows |
+| `race-condition` | `differential` | Explicit race-only response differential |
+
+Discover operations before calling:
+
+```json
+{ "tool": "vexor_extension_get", "arguments": { "id": "request-smuggler" } }
+```
+
+The document's `manifest.operations[]` contains each operation's description, default configuration and schema. Run a named operation:
+
+```json
+{
+  "tool": "vexor_extension_run",
+  "arguments": {
+    "extension_id": "request-smuggler",
+    "operation": "full",
+    "target": { "host": "target.example", "port": 443, "tls": true },
+    "raw_request": "POST /checkout HTTP/1.1\r\nHost: target.example\r\n\r\nx=y",
+    "config": { "timeout_ms": 4000, "confirmations": 2 }
+  }
+}
+```
+
+Poll `vexor_extension_status` with the job ID. The job contains state, logs, raw exchanges, `custom_tabs` and persisted `finding_ids`. Cancellation is immediate through `vexor_extension_cancel`.
+
+The desktop right-click menu also exposes **Extensions → Run Request Smuggler → Differential probes / Full smuggling scan** and **Configure Authorization Matrix**.
+
+### Authorization Matrix
+
+The privileged request you supply is the baseline. Configure roles explicitly; object placeholders are `{{value}}`, `{{index}}`, and `{{role}}`:
+
+```json
+{
+  "extension_id": "authorization-matrix",
+  "operation": "horizontal",
+  "target": { "host": "api.target.example", "port": 443, "tls": true },
+  "raw_request": "GET /accounts/{{value}} HTTP/1.1\r\nHost: api.target.example\r\nCookie: session=ADMIN\r\n\r\n",
+  "config": {
+    "roles": [
+      {
+        "name": "user-b",
+        "expected": "denied",
+        "headers": { "Cookie": "session=USER_B" }
+      },
+      {
+        "name": "tenant-c",
+        "expected": "denied",
+        "headers": { "Authorization": "Bearer TENANT_C_TOKEN" }
+      }
+    ],
+    "variants": ["42", "43"],
+    "confirmations": 2,
+    "similarity_threshold": 90
+  }
+}
+```
+
+Rules:
+
+- Use separate real test users/tenants; never place credentials in findings or chat.
+- `expected: "denied"` is required for bypass findings. `expected: "allowed"` produces matrix context but is not a bypass.
+- Enforcement statuses default to `401/403/404`; customize `success_statuses`, `deny_statuses`, `success_marker` and `failure_marker` when the application uses different authorization semantics.
+- The extension requires the same allowed content (or configured success marker) repeatedly. A 200 login page with low body similarity is not enough to report.
+- Findings link the privileged baseline plus all confirmation flows.
+
+### Request Smuggler
+
+The scanner combines synchronized control requests, malformed controls, repeated timeout differentials, TE permutations, and same-connection CL.TE pipeline proof. The `full` operation also performs connection-state contamination checks. A latency-only result is never enough when pipeline confirmation is enabled.
+
+Rules:
+
+- Prefer `differential` for a quick lead, then `classic`/`full` for confirmation.
+- Shared connections can be affected. Keep concurrency low; do not run against production without explicit authorization.
+- Inspect `Smuggler matrix` under Extension Logging; it shows timing, pipeline proof and verdict per family/permutation.
+- A pipelined follow-up response such as `GPOST`/invalid method is stronger evidence than a timeout alone.
+
+### Managing extensions
+
+```bash
+vexor extension list
+vexor extension operations request-smuggler
+vexor extension run authorization-matrix https://api.target.example request.http \
+  --operation horizontal --config @roles.json --wait
+vexor extension logs --limit 100
+vexor extension logs --job-id <job-id>
+vexor extension logs --clear
+```
+
+Use `vexor_extension_get`, `vexor_extension_validate`, `vexor_extension_save`, `vexor_extension_duplicate`, and `vexor_extension_delete` for local customization. Local definitions override embedded defaults; deleting the override restores the default. Extension JavaScript is sandboxed and can only perform network actions through the Vexor runner. Custom tabs are published through callback `tabs` blocks (`text`, `code`, `key_values`, `table`, `status`).
 
 ## Browser operating procedure
 
@@ -496,6 +625,8 @@ Use `vexor_intruder_start` only for authorized, bounded parameter testing. Provi
 
 ## Project and browser profile model
 
+Profile resolution, concurrent `data_dir` isolation, `runtime_dir`, proxy attribution, and launch-failure diagnostics are covered in depth in [references/browser-profiles.md](references/browser-profiles.md).
+
 - The active project is authoritative for flows, findings, Repeater, scope, and profiles.
 - A project name is a folder under `~/.vexor/projects/<name>/`.
 - `data_dir` relative values resolve inside the active project's `browsers/` directory.
@@ -562,6 +693,10 @@ Use the right playbook rather than improvising:
 - Experimental HTTP/2 and smuggling limits: [references/http2.md](references/http2.md)
 - HTTP/1.1 smuggling and parser differentials: [references/smuggling.md](references/smuggling.md)
 - VQL fields and operators: [references/vql.md](references/vql.md)
+- Browser profiles, isolation, and attribution: [references/browser-profiles.md](references/browser-profiles.md)
+- Extension manifests, hooks, Store, and debugging: [references/extensions.md](references/extensions.md)
+- Install/release/crates.io operations: [references/release-and-installation.md](references/release-and-installation.md)
+- Skill installation and updates: [references/skills-installation.md](references/skills-installation.md)
 - Live diagnostics: [references/troubleshooting.md](references/troubleshooting.md)
 - REST/CLI: [references/cli-and-api.md](references/cli-and-api.md)
 

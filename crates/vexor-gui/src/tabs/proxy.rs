@@ -707,6 +707,7 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut click_select: Option<FlowId> = None;
         let mut to_repeater: Option<FlowId> = None;
         let mut to_intruder: Option<FlowId> = None;
+        let mut to_extension: Option<FlowId> = None;
         let mut to_comparer_l: Option<FlowId> = None;
         let mut to_comparer_r: Option<FlowId> = None;
         let mut to_decoder: Option<FlowId> = None;
@@ -949,6 +950,10 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                             to_intruder = Some(f.id);
                             ui.close_menu();
                         }
+                        if ui.button("Send to Extension").clicked() {
+                            to_extension = Some(f.id);
+                            ui.close_menu();
+                        }
                         ui.menu_button("Send to…", |ui| {
                             if ui.button("Comparer (Left)").clicked() {
                                 to_comparer_l = Some(f.id);
@@ -1070,6 +1075,9 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         }
         if let Some(id) = to_intruder {
             app.send_flow_to_intruder(id);
+        }
+        if let Some(id) = to_extension {
+            app.send_flow_to_extension(id);
         }
         if let Some(id) = to_comparer_l {
             if let Ok(Some(fl)) = app.engine.get_flow(id) {

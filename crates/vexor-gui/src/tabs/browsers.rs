@@ -13,6 +13,17 @@ use vexor_core::VexorEngine;
 use crate::app::VexorApp;
 use crate::theme::{method_color, pill, status_color, ACCENT_CYAN, BG_DARK, GREEN, RED, TEXT_MUTED};
 
+/// Returns true for legacy auto-generated ephemeral profile dirs like `b1-12345-1`.
+fn is_ephemeral_profile_name(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('-').collect();
+    parts.len() == 3
+        && parts[0].starts_with('b')
+        && parts[0][1..].chars().all(|c| c.is_ascii_digit())
+        && !parts[0][1..].is_empty()
+        && parts[1].chars().all(|c| c.is_ascii_digit())
+        && parts[2].chars().all(|c| c.is_ascii_digit())
+}
+
 pub struct BrowsersTabState {
     pub browsers: Vec<BrowserInfo>,
     pub selected: Option<String>,
@@ -22,6 +33,7 @@ pub struct BrowsersTabState {
     pub new_url: String,
     pub new_executable: Option<String>,
     pub new_profile: Option<String>,
+    pub new_profile_name: String,
     pub launching: bool,
     pub detected_browsers: Vec<DetectedBrowser>,
     pub browser_profiles: Vec<String>,
@@ -51,6 +63,19 @@ impl BrowsersTabState {
     pub fn new(engine: &VexorEngine) -> Self {
         let browsers = engine.browsers.list();
         let selected = browsers.first().map(|b| b.id.clone());
+        let browser_profiles = engine.browser_profiles();
+        // Always default to a persistent project profile ("default") so cookies,
+        // logins, and localStorage survive across launches unless the user opts
+        // for another profile or an ephemeral session.
+        let default_profile = if browser_profiles.iter().any(|p| p == "default") {
+            "default".to_string()
+        } else {
+            browser_profiles
+                .iter()
+                .find(|p| !is_ephemeral_profile_name(p))
+                .cloned()
+                .unwrap_or_else(|| "default".to_string())
+        };
         Self {
             browsers,
             selected,
@@ -58,10 +83,11 @@ impl BrowsersTabState {
             new_data_dir: String::new(),
             new_url: "https://example.com".into(),
             new_executable: None,
-            new_profile: None,
+            new_profile: Some(default_profile),
+            new_profile_name: String::new(),
             launching: false,
             detected_browsers: engine.detected_browsers(),
-            browser_profiles: engine.browser_profiles(),
+            browser_profiles,
             address_bar: String::new(),
             focus_address_bar: false,
             change_data_dir_buf: String::new(),
@@ -257,26 +283,95 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 ui.label(RichText::new("No compatible browser detected. Automatic launch will use Settings or report an error.").small().color(TEXT_MUTED));
             }
 
-            ui.label(RichText::new("Project profile (optional):").small());
+            ui.label(RichText::new("Project Profile (persistent user-data-dir):").small().strong());
+            let in_use_dirs: Vec<String> = app.browsers_state.browsers.iter().map(|b| b.data_dir.clone()).collect();
+            let profile_root_snapshot = app.browsers_state.profile_root.clone();
+            let profile_in_use = |name: &str| -> bool {
+                let p = profile_root_snapshot.join(name).display().to_string();
+                in_use_dirs.iter().any(|d| d == &p)
+            };
+
+            let mut profile_choices: Vec<String> = vec!["default".to_string()];
+            for p in &app.browsers_state.browser_profiles {
+                if !is_ephemeral_profile_name(p) && !profile_choices.contains(p) {
+                    profile_choices.push(p.clone());
+                }
+            }
+
             let mut launch_profile = app.browsers_state.new_profile.clone();
+            let selected_label = match launch_profile.as_deref() {
+                Some(p) if profile_in_use(p) => format!("{p} (in use)"),
+                Some("default") => "default (project persistent)".into(),
+                Some(p) => p.to_string(),
+                None => "Ephemeral (fresh temporary session)".into(),
+            };
             egui::ComboBox::from_id_salt("launch_browser_profile")
-                .selected_text(launch_profile.as_deref().unwrap_or("Automatic (unique browser profile)"))
+                .selected_text(selected_label)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut launch_profile, None, "Automatic (unique browser profile)");
-                    for profile in &app.browsers_state.browser_profiles {
-                        ui.selectable_value(&mut launch_profile, Some(profile.clone()), profile.as_str());
+                    for profile in &profile_choices {
+                        let label = if profile_in_use(profile) {
+                            format!("{profile} (in use)")
+                        } else if profile == "default" {
+                            "default (project persistent)".to_string()
+                        } else {
+                            profile.clone()
+                        };
+                        ui.selectable_value(&mut launch_profile, Some(profile.clone()), label);
                     }
+                    ui.separator();
+                    ui.selectable_value(&mut launch_profile, None, "Ephemeral (fresh temporary session)");
                 });
-            app.browsers_state.new_profile = launch_profile;
+            app.browsers_state.new_profile = launch_profile.clone();
 
-            ui.label(RichText::new("Custom user-data-dir (optional):").small());
+            // Quick inline "+ Create Profile" so users can maintain multiple named profiles per project
+            ui.horizontal(|ui| {
+                let name_resp = ui.add(
+                    TextEdit::singleline(&mut app.browsers_state.new_profile_name)
+                        .hint_text("new profile (e.g. admin, user-b)")
+                        .desired_width((ui.available_width() - 62.0).max(90.0)),
+                );
+                let enter_pressed = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.small_button("+ Create").clicked() || enter_pressed {
+                    let clean: String = app
+                        .browsers_state
+                        .new_profile_name
+                        .trim()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                        .collect();
+                    if !clean.is_empty() {
+                        let dir = app.browsers_state.profile_root.join(&clean);
+                        if std::fs::create_dir_all(&dir).is_ok() {
+                            app.browsers_state.browser_profiles = app.engine.browser_profiles();
+                            app.browsers_state.new_profile = Some(clean.clone());
+                            app.browsers_state.new_data_dir.clear();
+                            app.browsers_state.new_profile_name.clear();
+                            app.notify(format!("Created project browser profile '{clean}'."));
+                        }
+                    }
+                }
+            });
+
+            if let Some(ref prof) = app.browsers_state.new_profile {
+                if app.browsers_state.new_data_dir.trim().is_empty() && profile_in_use(prof) {
+                    ui.label(
+                        RichText::new(format!(
+                            "Profile '{prof}' is already open in another browser. Select or create another profile to run a second instance."
+                        ))
+                        .small()
+                        .color(crate::theme::AMBER),
+                    );
+                }
+            }
+
+            ui.label(RichText::new("Custom user-data-dir (optional override):").small());
             let custom_dir = ui.add(
                 TextEdit::singleline(&mut app.browsers_state.new_data_dir)
-                    .hint_text("Overrides the project profile")
+                    .hint_text("Leave empty to use project profile")
                     .font(egui::TextStyle::Monospace),
             );
-            if custom_dir.changed() {
+            if custom_dir.changed() && !app.browsers_state.new_data_dir.trim().is_empty() {
                 app.browsers_state.new_profile = None;
             }
 

@@ -11,18 +11,43 @@ use vexor_core::http_raw::Target;
 use vexor_core::VexorEngine;
 
 use crate::app::{MainTab, VexorApp};
-use crate::icons::{inline_icon, Icon};
+use crate::icons::{icon_button, icon_nav_tab, icon_only_button, inline_icon, Icon};
 use crate::theme::{
     accent, is_dark, mini_badge, pill, status_color_for, text_muted, ACCENT_CYAN, AMBER, GREEN, RED,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionFilter {
+    All,
+    Builtin,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionSubTab {
+    Scanner,
+    Jobs,
+    SdkDocs,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExtensionTemplate {
+    Blank,
+    HeaderDiff,
+    RaceBurst,
+}
 
 pub struct ExtensionsTabState {
     pub extensions: Vec<ExtensionInfo>,
     pub errors: Vec<String>,
     pub jobs: Vec<ExtensionJobSnapshot>,
     pub selected_extension: Option<String>,
+    pub selected_operation: Option<String>,
     pub selected_job: Option<String>,
     pub selected_exchange: Option<String>,
+    pub search: String,
+    pub filter: ExtensionFilter,
+    pub subtab: ExtensionSubTab,
     pub target: String,
     pub raw_request: String,
     pub config: Value,
@@ -44,8 +69,12 @@ impl ExtensionsTabState {
             errors: Vec::new(),
             jobs: Vec::new(),
             selected_extension: None,
+            selected_operation: None,
             selected_job: None,
             selected_exchange: None,
+            search: String::new(),
+            filter: ExtensionFilter::All,
+            subtab: ExtensionSubTab::Scanner,
             target: "https://example.com".into(),
             raw_request: "POST / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Vexor/0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nx=y".into(),
             config: Value::Object(Map::new()),
@@ -63,17 +92,26 @@ impl ExtensionsTabState {
         state
     }
 
+    pub fn load_target_and_request(&mut self, target: String, raw_request: String) {
+        self.target = target;
+        self.raw_request = raw_request;
+        self.subtab = ExtensionSubTab::Scanner;
+    }
+
     fn reset_config(&mut self) {
-        self.config = self
-            .selected_extension
-            .as_ref()
-            .and_then(|id| {
-                self.extensions
-                    .iter()
-                    .find(|extension| &extension.manifest.id == id)
-            })
+        let extension = self.selected_extension.as_ref().and_then(|id| {
+            self.extensions
+                .iter()
+                .find(|extension| &extension.manifest.id == id)
+        });
+        self.config = extension
             .map(|extension| extension.manifest.default_config.clone())
             .unwrap_or_else(|| Value::Object(Map::new()));
+        if let Some(operation) = self.selected_operation.as_ref().and_then(|id| {
+            extension.and_then(|extension| extension.manifest.operations.iter().find(|operation| &operation.id == id))
+        }) {
+            merge_json_values(&mut self.config, operation.default_config.clone());
+        }
         self.config_json =
             serde_json::to_string_pretty(&self.config).unwrap_or_else(|_| "{}".into());
         self.config_json_error = None;
@@ -99,6 +137,11 @@ impl ExtensionsTabState {
                 .extensions
                 .first()
                 .map(|extension| extension.manifest.id.clone());
+            self.selected_operation = self
+                .extensions
+                .first()
+                .and_then(|extension| extension.manifest.operations.first())
+                .map(|operation| operation.id.clone());
             self.reset_config();
         }
         if self
@@ -116,29 +159,29 @@ impl ExtensionsTabState {
             return;
         }
         self.selected_extension = Some(id.into());
+        self.selected_operation = self
+            .extensions
+            .iter()
+            .find(|extension| extension.manifest.id == id)
+            .and_then(|extension| extension.manifest.operations.first())
+            .map(|operation| operation.id.clone());
         self.reset_config();
     }
 
-    fn new_extension(&mut self) {
-        let manifest = ExtensionManifest {
-            id: "custom-extension".into(),
-            name: "Custom Extension".into(),
-            version: "1.0.0".into(),
-            description: "Custom active Vexor extension".into(),
-            entry: "extension.js".into(),
-            author: String::new(),
-            default_config: serde_json::json!({"timeout_ms": 5000}),
-            config_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "timeout_ms": {"type": "integer", "minimum": 500, "maximum": 30000}
-                }
-            }),
-        };
-        self.editor_original = None;
-        self.editor_can_delete = false;
-        self.manifest_draft = serde_json::to_string_pretty(&manifest).unwrap();
-        self.source_draft = r#"globalThis.VexorExtension = {
+    fn new_extension_from_template(&mut self, template: ExtensionTemplate) {
+        let (id, name, desc, default_cfg, schema, source) = match template {
+            ExtensionTemplate::Blank => (
+                "custom-extension",
+                "Custom Extension",
+                "Custom active Vexor extension",
+                serde_json::json!({"timeout_ms": 5000}),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "timeout_ms": {"type": "integer", "minimum": 500, "maximum": 30000}
+                    }
+                }),
+                r#"globalThis.VexorExtension = {
   start({ context }) {
     return {
       state: { done: false },
@@ -160,8 +203,123 @@ impl ExtensionsTabState {
     };
   }
 };
-"#
-        .into();
+"#,
+            ),
+            ExtensionTemplate::HeaderDiff => (
+                "header-differential-probe",
+                "Header Differential Probe",
+                "Compares baseline response against a custom header mutation (Burp/Caido differential style)",
+                serde_json::json!({
+                    "header_name": "X-Forwarded-For",
+                    "header_value": "127.0.0.1",
+                    "timeout_ms": 6000
+                }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "header_name": {"type": "string"},
+                        "header_value": {"type": "string"},
+                        "timeout_ms": {"type": "integer", "minimum": 500, "maximum": 30000}
+                    }
+                }),
+                r#"globalThis.VexorExtension = {
+  start({ context }) {
+    const { header_name, header_value, timeout_ms } = context.config;
+    const mutated = context.raw_request.replace(/\r?\n\r?\n/, `\r\n${header_name}: ${header_value}\r\n\r\n`);
+    return {
+      state: { baselineStatus: null, baselineLen: null },
+      actions: [
+        { id: 'baseline', label: 'Baseline', mode: 'single', request: context.raw_request, options: { timeout_ms } },
+        { id: 'mutated', label: `Mutated (${header_name})`, mode: 'single', request: mutated, options: { timeout_ms } }
+      ]
+    };
+  },
+  onResult({ state, result, context }) {
+    const ex = result.exchanges[0];
+    if (result.action_id === 'baseline') {
+      return {
+        state: {
+          baselineStatus: ex.response ? ex.response.status : null,
+          baselineLen: ex.response ? ex.response.body_len : null
+        },
+        actions: [],
+        logs: [{ level: 'info', message: `Baseline: status=${ex.response?.status} len=${ex.response?.body_len}` }]
+      };
+    }
+    const status = ex.response ? ex.response.status : null;
+    const len = ex.response ? ex.response.body_len : null;
+    const findings = [];
+    if (status !== state.baselineStatus || Math.abs((len || 0) - (state.baselineLen || 0)) > 64) {
+      findings.push({
+        title: `Header differential on ${context.config.header_name}`,
+        severity: 'info',
+        description: `Baseline (${state.baselineStatus}, ${state.baselineLen}B) differed from mutated (${status}, ${len}B).`
+      });
+    }
+    return {
+      state,
+      actions: [],
+      findings,
+      logs: [{ level: 'info', message: `Mutated: status=${status} len=${len}` }]
+    };
+  }
+};
+"#,
+            ),
+            ExtensionTemplate::RaceBurst => (
+                "race-burst-probe",
+                "Race Condition Burst",
+                "Sends a synchronized parallel burst of identical requests to test concurrency handling",
+                serde_json::json!({ "parallel_requests": 8, "timeout_ms": 8000 }),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "parallel_requests": {"type": "integer", "minimum": 2, "maximum": 32},
+                        "timeout_ms": {"type": "integer", "minimum": 500, "maximum": 30000}
+                    }
+                }),
+                r#"globalThis.VexorExtension = {
+  start({ context }) {
+    const n = context.config.parallel_requests || 8;
+    const requests = Array.from({ length: n }, () => context.raw_request);
+    return {
+      state: {},
+      actions: [{
+        id: 'burst',
+        label: `Parallel Burst (${n}x)`,
+        mode: 'race',
+        requests,
+        options: { timeout_ms: context.config.timeout_ms }
+      }]
+    };
+  },
+  onResult({ state, result }) {
+    const okCount = result.exchanges.filter(e => e.response && e.response.status >= 200 && e.response.status < 300).length;
+    return {
+      state,
+      actions: [],
+      logs: [{ level: 'info', message: `Burst complete: ${okCount}/${result.exchanges.length} succeeded (2xx)` }]
+    };
+  }
+};
+"#,
+            ),
+        };
+        let manifest = ExtensionManifest {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            description: desc.into(),
+            entry: "extension.js".into(),
+            author: String::new(),
+            default_config: default_cfg,
+            config_schema: schema,
+            operations: vec![],
+        };
+        self.editor_original = None;
+        self.editor_can_delete = false;
+        self.manifest_draft = serde_json::to_string_pretty(&manifest).unwrap();
+        self.source_draft = source.into();
         self.editor_message = None;
         self.editor_open = true;
     }
@@ -208,57 +366,172 @@ impl ExtensionsTabState {
 
 pub fn show(app: &mut VexorApp, ctx: &Context) {
     let mut reload = false;
+    let running_count = app
+        .extensions_state
+        .jobs
+        .iter()
+        .filter(|j| j.state == ExtensionJobState::Running)
+        .count();
+
     egui::SidePanel::left("extensions_catalog")
-        .default_width(265.0)
-        .min_width(220.0)
+        .default_width(290.0)
+        .min_width(240.0)
+        .frame(
+            egui::Frame::none()
+                .fill(ctx.style().visuals.window_fill)
+                .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+                .stroke(egui::Stroke::new(1.0_f32, ctx.style().visuals.widgets.noninteractive.bg_stroke.color)),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
+                inline_icon(ui, Icon::Sparkles, 16.0, accent(ui));
                 ui.heading("Extensions");
-                if ui.small_button("Reload").clicked() {
-                    reload = true;
-                }
-                if ui.small_button("New").clicked() {
-                    app.extensions_state.new_extension();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.small_button("Edit").clicked() {
-                    app.extensions_state.edit_selected(&app.engine);
-                }
-                if ui.small_button("Duplicate").clicked() {
-                    app.extensions_state.duplicate_selected(&app.engine);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_only_button(ui, Icon::Refresh, ui.visuals().text_color(), "Reload extensions from disk").clicked() {
+                        reload = true;
+                    }
+                    ui.menu_button("+ New", |ui| {
+                        ui.label(RichText::new("Extension Templates").small().strong().color(text_muted(ui)));
+                        ui.separator();
+                        if ui.button("Blank Active Scanner").clicked() {
+                            app.extensions_state.new_extension_from_template(ExtensionTemplate::Blank);
+                            ui.close_menu();
+                        }
+                        if ui.button("Header Differential Probe").clicked() {
+                            app.extensions_state.new_extension_from_template(ExtensionTemplate::HeaderDiff);
+                            ui.close_menu();
+                        }
+                        if ui.button("Race Condition Burst").clicked() {
+                            app.extensions_state.new_extension_from_template(ExtensionTemplate::RaceBurst);
+                            ui.close_menu();
+                        }
+                    });
+                });
             });
             ui.label(
-                RichText::new("Sandboxed JavaScript · active requests through Vexor")
+                RichText::new("Sandboxed JS plugins · Burp/Caido-style active scanners")
                     .small()
                     .color(text_muted(ui)),
             );
+            ui.add_space(6.0);
+
+            // Search bar + filter chips
+            ui.horizontal(|ui| {
+                inline_icon(ui, Icon::Search, 13.0, text_muted(ui));
+                ui.add(
+                    TextEdit::singleline(&mut app.extensions_state.search)
+                        .hint_text("Filter extensions…")
+                        .desired_width(ui.available_width()),
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut app.extensions_state.filter, ExtensionFilter::All, "All");
+                ui.selectable_value(&mut app.extensions_state.filter, ExtensionFilter::Builtin, "Built-in");
+                ui.selectable_value(&mut app.extensions_state.filter, ExtensionFilter::Local, "Local");
+            });
             ui.separator();
+
+            let q = app.extensions_state.search.trim().to_ascii_lowercase();
+            let filter = app.extensions_state.filter;
+            let accent_col = accent(ui);
+            let border_col = ui.visuals().widgets.noninteractive.bg_stroke.color;
+
             ScrollArea::vertical().show(ui, |ui| {
+                let mut shown = 0usize;
                 for extension in app.extensions_state.extensions.clone() {
+                    let matches_filter = match filter {
+                        ExtensionFilter::All => true,
+                        ExtensionFilter::Builtin => extension.builtin,
+                        ExtensionFilter::Local => !extension.builtin,
+                    };
+                    let matches_query = q.is_empty()
+                        || extension.manifest.name.to_ascii_lowercase().contains(&q)
+                        || extension.manifest.id.to_ascii_lowercase().contains(&q)
+                        || extension.manifest.description.to_ascii_lowercase().contains(&q);
+                    if !matches_filter || !matches_query {
+                        continue;
+                    }
+                    shown += 1;
                     let selected = app.extensions_state.selected_extension.as_deref()
                         == Some(extension.manifest.id.as_str());
-                    if ui
-                        .selectable_label(
-                            selected,
-                            RichText::new(&extension.manifest.name).strong(),
-                        )
-                        .on_hover_text(&extension.manifest.description)
-                        .clicked()
-                    {
-                        app.extensions_state
-                            .select_extension(&extension.manifest.id);
+                    let ext_running = app
+                        .extensions_state
+                        .jobs
+                        .iter()
+                        .filter(|j| j.extension_id == extension.manifest.id && j.state == ExtensionJobState::Running)
+                        .count();
+
+                    let card_bg = if selected {
+                        Color32::from_rgba_unmultiplied(accent_col.r(), accent_col.g(), accent_col.b(), 24)
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    };
+                    let card_stroke = if selected { accent_col } else { border_col };
+
+                    let frame_resp = egui::Frame::none()
+                        .fill(card_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, card_stroke))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&extension.manifest.name)
+                                        .strong()
+                                        .color(if selected { accent_col } else { ui.visuals().text_color() }),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ext_running > 0 {
+                                        mini_badge(ui, &format!("{ext_running} RUN"), ACCENT_CYAN);
+                                    }
+                                    mini_badge(ui, &format!("v{}", extension.manifest.version), text_muted(ui));
+                                });
+                            });
+                            if !extension.manifest.description.is_empty() {
+                                let short_desc = if extension.manifest.description.chars().count() > 84 {
+                                    let s: String = extension.manifest.description.chars().take(83).collect();
+                                    format!("{s}…")
+                                } else {
+                                    extension.manifest.description.clone()
+                                };
+                                ui.label(RichText::new(short_desc).small().color(text_muted(ui)));
+                            }
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if extension.builtin {
+                                    mini_badge(ui, "BUILT-IN", GREEN);
+                                } else {
+                                    mini_badge(ui, "LOCAL", AMBER);
+                                }
+                                mini_badge(ui, "ACTIVE JS", ACCENT_CYAN);
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+
+                    if frame_resp.clicked() {
+                        app.extensions_state.select_extension(&extension.manifest.id);
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        mini_badge(ui, &extension.manifest.version, ACCENT_CYAN);
-                        if extension.builtin {
-                            mini_badge(ui, "DEFAULT", GREEN);
-                        } else {
-                            mini_badge(ui, "LOCAL", AMBER);
+                    frame_resp.context_menu(|ui| {
+                        if ui.button("Edit Source & Manifest").clicked() {
+                            app.extensions_state.select_extension(&extension.manifest.id);
+                            app.extensions_state.edit_selected(&app.engine);
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicate Extension").clicked() {
+                            app.extensions_state.select_extension(&extension.manifest.id);
+                            app.extensions_state.duplicate_selected(&app.engine);
+                            ui.close_menu();
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
+                }
+
+                if shown == 0 {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("No extensions match this filter.").small().color(text_muted(ui)));
                 }
                 for error in &app.extensions_state.errors {
                     ui.colored_label(RED, RichText::new(error).small());
@@ -270,6 +543,74 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         app.extensions_state.refresh(&app.engine);
     }
 
+    // Sub-tab navigation bar (Burp Extender / Caido style)
+    let jobs_badge = (!app.extensions_state.jobs.is_empty()).then(|| {
+        if running_count > 0 {
+            format!("{running_count} active")
+        } else {
+            app.extensions_state.jobs.len().to_string()
+        }
+    });
+    egui::TopBottomPanel::top("extensions_subtabs")
+        .frame(
+            egui::Frame::none()
+                .fill(ctx.style().visuals.window_fill)
+                .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                .stroke(egui::Stroke::new(1.0_f32, ctx.style().visuals.widgets.noninteractive.bg_stroke.color)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if icon_nav_tab(
+                    ui,
+                    app.extensions_state.subtab == ExtensionSubTab::Scanner,
+                    false,
+                    Icon::Sparkles,
+                    "Scanner & Config",
+                    None,
+                    "Configure target, base request, and schema options",
+                )
+                .clicked()
+                {
+                    app.extensions_state.subtab = ExtensionSubTab::Scanner;
+                }
+                if icon_nav_tab(
+                    ui,
+                    app.extensions_state.subtab == ExtensionSubTab::Jobs,
+                    false,
+                    Icon::History,
+                    "Jobs & Results",
+                    jobs_badge.as_deref().map(|s| (s, if running_count > 0 { ACCENT_CYAN } else { GREEN })),
+                    "Inspect running/completed scans, exchanges, and live logs",
+                )
+                .clicked()
+                {
+                    app.extensions_state.subtab = ExtensionSubTab::Jobs;
+                }
+                if icon_nav_tab(
+                    ui,
+                    app.extensions_state.subtab == ExtensionSubTab::SdkDocs,
+                    false,
+                    Icon::Decoder,
+                    "API & SDK Docs",
+                    None,
+                    "JavaScript Extension SDK reference and quickstart",
+                )
+                .clicked()
+                {
+                    app.extensions_state.subtab = ExtensionSubTab::SdkDocs;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, Icon::Copy, "Duplicate", None, ui.visuals().text_color(), "Clone selected extension").clicked() {
+                        app.extensions_state.duplicate_selected(&app.engine);
+                    }
+                    if icon_button(ui, Icon::Settings, "Edit Source", None, ui.visuals().text_color(), "Open manifest & JavaScript editor").clicked() {
+                        app.extensions_state.edit_selected(&app.engine);
+                    }
+                });
+            });
+        });
+
     let selected_extension = app
         .extensions_state
         .extensions
@@ -278,61 +619,142 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             Some(&extension.manifest.id) == app.extensions_state.selected_extension.as_ref()
         })
         .cloned();
+
     let mut start = false;
-    egui::TopBottomPanel::top("extension_setup")
-        .resizable(true)
-        .default_height(330.0)
-        .max_height(520.0)
-        .show(ctx, |ui| {
-            let Some(extension) = selected_extension else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Add an extension under ./extensions/<name>/ with manifest.json and extension.js.");
-                });
-                return;
-            };
-            ui.horizontal(|ui| {
-                ui.heading(&extension.manifest.name);
-                mini_badge(ui, &extension.manifest.id, ACCENT_CYAN);
-            });
-            ui.label(RichText::new(&extension.manifest.description).color(text_muted(ui)));
-            if let Some(path) = &extension.source_path {
-                ui.label(RichText::new(path).small().monospace().color(text_muted(ui)));
-            }
-            ui.separator();
-            ui.columns(2, |columns| {
-                ScrollArea::vertical().id_salt("extension_request_editor").show(&mut columns[0], |ui| {
-                    ui.strong("Target");
-                    ui.add(TextEdit::singleline(&mut app.extensions_state.target).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                    ui.add_space(6.0);
-                    ui.strong("Base raw request");
-                    ui.add(
-                        TextEdit::multiline(&mut app.extensions_state.raw_request)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(10)
-                            .font(egui::TextStyle::Monospace)
-                            .code_editor(),
-                    );
-                    ui.label(RichText::new("Active testing sends real requests and can change remote state. Use only on authorized targets.").small().color(AMBER));
-                    if crate::icons::icon_button(
-                        ui,
-                        crate::icons::Icon::Sparkles,
-                        "Start active scan",
-                        Some(accent(ui)),
-                        Color32::WHITE,
-                        "Run this extension against the selected target",
-                    )
-                    .clicked()
-                    {
-                        start = true;
+    let mut import_from_proxy = false;
+
+    if app.extensions_state.subtab == ExtensionSubTab::SdkDocs {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Vexor JavaScript Extension SDK");
+                ui.label(
+                    RichText::new("Write lightweight, sandboxed active scanners & differential probes (inspired by Burp Extender & Caido Workflows).")
+                        .color(text_muted(ui)),
+                );
+                ui.add_space(10.0);
+                ui.strong("1. Lifecycle Hooks");
+                ui.label(RichText::new("Export globalThis.VexorExtension with start({ context }) and onResult({ state, result, context }).").color(text_muted(ui)));
+                ui.add_space(6.0);
+                ui.strong("2. Action Modes");
+                ui.label(RichText::new("• mode: 'single' — sends one raw HTTP request with full control over line endings & Content-Length.").small());
+                ui.label(RichText::new("• mode: 'race'   — fires a synchronized parallel burst of requests (requests: string[]).").small());
+                ui.add_space(6.0);
+                ui.strong("3. Findings & Logs");
+                ui.label(RichText::new("Return findings: [{ title, severity, description, evidence }] to persist directly into the Findings tab, and logs: [{ level, message }] for live output.").small());
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if icon_button(ui, Icon::Plus, "Create Blank Extension", Some(accent(ui)), Color32::WHITE, "").clicked() {
+                        app.extensions_state.new_extension_from_template(ExtensionTemplate::Blank);
                     }
-                });
-                ScrollArea::vertical().id_salt("extension_config_editor").show(&mut columns[1], |ui| {
-                    ui.strong("Configuration");
-                    show_config_schema(ui, &extension.manifest.config_schema, &mut app.extensions_state.config);
-                    show_advanced_config(ui, &mut app.extensions_state);
+                    if icon_button(ui, Icon::Sparkles, "Header Differential Template", None, ui.visuals().text_color(), "").clicked() {
+                        app.extensions_state.new_extension_from_template(ExtensionTemplate::HeaderDiff);
+                    }
+                    if icon_button(ui, Icon::Play, "Race Burst Template", None, ui.visuals().text_color(), "").clicked() {
+                        app.extensions_state.new_extension_from_template(ExtensionTemplate::RaceBurst);
+                    }
                 });
             });
         });
+        show_editor(app, ctx);
+        return;
+    }
+
+    if app.extensions_state.subtab == ExtensionSubTab::Scanner {
+        egui::TopBottomPanel::top("extension_setup")
+            .resizable(true)
+            .default_height(350.0)
+            .max_height(560.0)
+            .show(ctx, |ui| {
+                let Some(extension) = selected_extension else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label("Add an extension under ./extensions/<name>/ with manifest.json and extension.js.");
+                    });
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.heading(&extension.manifest.name);
+                    mini_badge(ui, &extension.manifest.id, ACCENT_CYAN);
+                    if !extension.manifest.author.is_empty() {
+                        ui.label(RichText::new(format!("by {}", extension.manifest.author)).small().color(text_muted(ui)));
+                    }
+                });
+                ui.label(RichText::new(&extension.manifest.description).color(text_muted(ui)));
+                if let Some(path) = &extension.source_path {
+                    ui.label(RichText::new(path).small().monospace().color(text_muted(ui)));
+                }
+                ui.separator();
+                ui.columns(2, |columns| {
+                    ScrollArea::vertical().id_salt("extension_request_editor").show(&mut columns[0], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("Target");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button("Import from Proxy")
+                                    .on_hover_text("Load the currently selected flow from Proxy HTTP History")
+                                    .clicked()
+                                {
+                                    import_from_proxy = true;
+                                }
+                            });
+                        });
+                        ui.add(TextEdit::singleline(&mut app.extensions_state.target).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                        ui.add_space(6.0);
+                        ui.strong("Base raw request");
+                        ui.add(
+                            TextEdit::multiline(&mut app.extensions_state.raw_request)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10)
+                                .font(egui::TextStyle::Monospace)
+                                .code_editor(),
+                        );
+                        ui.label(RichText::new("Active testing sends real requests and can change remote state. Use only on authorized targets.").small().color(AMBER));
+                        ui.add_space(4.0);
+                        if icon_button(
+                            ui,
+                            Icon::Sparkles,
+                            "Start active scan",
+                            Some(accent(ui)),
+                            Color32::WHITE,
+                            "Run this extension against the selected target",
+                        )
+                        .clicked()
+                        {
+                            start = true;
+                        }
+                    });
+                    ScrollArea::vertical().id_salt("extension_config_editor").show(&mut columns[1], |ui| {
+                        ui.strong("Configuration");
+                        if !extension.manifest.operations.is_empty() {
+                            let mut operation = app.extensions_state.selected_operation.clone().or_else(|| extension.manifest.operations.first().map(|operation| operation.id.clone()));
+                            egui::ComboBox::from_id_salt("extension_operation")
+                                .selected_text(operation.as_deref().unwrap_or("Default"))
+                                .width(ui.available_width())
+                                .show_ui(ui, |ui| {
+                                    for available in &extension.manifest.operations {
+                                        if ui.selectable_label(operation.as_deref() == Some(available.id.as_str()), &available.id).on_hover_text(&available.description).clicked() {
+                                            operation = Some(available.id.clone());
+                                        }
+                                    }
+                                });
+                            if operation != app.extensions_state.selected_operation {
+                                app.extensions_state.selected_operation = operation;
+                                app.extensions_state.reset_config();
+                            }
+                        }
+                        show_config_schema(ui, &extension.manifest.config_schema, &mut app.extensions_state.config);
+                        show_advanced_config(ui, &mut app.extensions_state);
+                    });
+                });
+            });
+    }
+
+    if import_from_proxy {
+        if let Some(flow_id) = app.proxy_state.selected_flow_id {
+            app.send_flow_to_extension(flow_id);
+        } else {
+            app.notify("Select a flow in Proxy HTTP History first.");
+        }
+    }
 
     if start && app.extensions_state.config_json_error.is_some() {
         app.toast = Some("Fix the advanced JSON configuration before starting.".into());
@@ -349,6 +771,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         .unwrap_or_default(),
                     target,
                     raw_request: app.extensions_state.raw_request.clone(),
+                    operation: app.extensions_state.selected_operation.clone(),
                     config: app.extensions_state.config.clone(),
                 };
                 match app.engine.extension_start(request) {
@@ -356,6 +779,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         app.extensions_state.selected_job = Some(job.id);
                         app.extensions_state.selected_exchange = None;
                         app.extensions_state.refresh(&app.engine);
+                        app.notify("Active extension scan started.");
                     }
                     Err(error) => app.toast = Some(format!("Could not start extension: {error:#}")),
                 }
@@ -410,10 +834,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 };
                 pill(ui, label, color);
                 if job.state == ExtensionJobState::Running {
-                    if inline_icon(ui, Icon::Stop, 24.0, RED)
-                        .on_hover_text("Cancel job")
-                        .clicked()
-                    {
+                    if icon_only_button(ui, Icon::Stop, RED, "Cancel running job").clicked() {
                         app.engine.extension_cancel(&job.id);
                     }
                 }
@@ -800,6 +1221,17 @@ fn schema_title(key: &str, schema: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or(key)
         .into()
+}
+
+fn merge_json_values(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                merge_json_values(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, overlay) => *base = overlay,
+    }
 }
 
 fn show_config_schema(ui: &mut egui::Ui, schema: &Value, config: &mut Value) {

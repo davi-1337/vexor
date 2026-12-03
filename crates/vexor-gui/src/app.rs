@@ -299,6 +299,21 @@ impl VexorApp {
         }
     }
 
+    pub fn send_flow_to_extension(&mut self, flow_id: FlowId) {
+        if let Ok(Some(flow)) = self.engine.get_flow(flow_id) {
+            let target = vexor_core::http_raw::Target::from_request(&flow.request).url_base();
+            let raw = String::from_utf8_lossy(&flow.request.to_raw()).into_owned();
+            self.send_raw_to_extension(target, raw);
+        }
+    }
+
+    pub fn send_raw_to_extension(&mut self, target: String, raw_request: String) {
+        self.extensions_state.refresh(&self.engine);
+        self.extensions_state.load_target_and_request(target, raw_request);
+        self.tab = MainTab::Extensions;
+        self.notify("Loaded request into Extensions scanner.");
+    }
+
     pub fn handle_inspector_action(&mut self, action: Option<InspectorAction>) {
         let Some(action) = action else { return };
         match action {

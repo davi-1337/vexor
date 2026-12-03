@@ -709,6 +709,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
 
                 let mut to_comp_l = false;
                 let mut to_comp_r = false;
+                let mut to_extension = false;
                 let mut duplicate_tab = false;
                 let mut toast_msg: Option<String> = None;
 
@@ -816,6 +817,10 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                         to_intruder = true;
                                         ui.close_menu();
                                     }
+                                    if ui.button("Send to Extension").clicked() {
+                                        to_extension = true;
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Send to Decoder").clicked() {
                                         to_decoder = true;
                                         ui.close_menu();
@@ -883,6 +888,12 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     app.intruder_state.target = tab.target.clone();
                     app.intruder_state.template = tab.request_raw.clone();
                     app.tab = crate::app::MainTab::Intruder;
+                }
+                if to_extension {
+                    let tab = &app.repeater_state.tabs[tab_idx];
+                    let target = tab.target.url_base();
+                    let raw = tab.request_raw.clone();
+                    app.send_raw_to_extension(target, raw);
                 }
                 if to_decoder {
                     inspector_act = Some(crate::widgets::InspectorAction::SendToDecoder(

@@ -56,13 +56,16 @@ const SKILL_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct InstallOptions {
     /// Skills root. The `vexor` directory is created inside it.
+    #[arg(long, value_name = "SKILLS_DIR")]
     pub target: Option<PathBuf>,
     /// Install under `~/.agents/skills` instead of the current project.
+    #[arg(long, conflicts_with = "target")]
     pub global: bool,
     /// Replace an existing `vexor` skill directory.
+    #[arg(long)]
     pub force: bool,
 }
 

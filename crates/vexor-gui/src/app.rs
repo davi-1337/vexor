@@ -207,6 +207,7 @@ pub struct VexorApp {
     project_switching: bool,
     theme_editor_open: bool,
     shortcuts_open: bool,
+    proxy_setup_open: bool,
     pub focus_filter: bool,
     pub browser_textures: HashMap<String, LiveTexture>,
     decoded_frames: Arc<Mutex<HashMap<String, DecodedFrame>>>,
@@ -311,6 +312,7 @@ impl VexorApp {
             project_switching: false,
             theme_editor_open: false,
             shortcuts_open: false,
+            proxy_setup_open: false,
             focus_filter: false,
             browser_textures: HashMap::new(),
             decoded_frames,
@@ -658,6 +660,64 @@ impl VexorApp {
         self.shortcuts_open = true;
     }
 
+    pub fn open_proxy_setup(&mut self) {
+        self.proxy_setup_open = true;
+    }
+
+    pub fn toggle_history_split_layout(&mut self) {
+        self.theme_settings.history_split_right = !self.theme_settings.history_split_right;
+        let _ = self.theme_settings.save(&self.engine.paths().home);
+        self.notify(if self.theme_settings.history_split_right {
+            "History layout: Side-by-side split (Right)."
+        } else {
+            "History layout: Horizontal split (Bottom)."
+        });
+    }
+
+    pub fn create_finding_from_flow(&mut self, flow_id: FlowId) {
+        if let Ok(Some(flow)) = self.engine.get_flow(flow_id) {
+            self.tools.open_draft_from_flow(&self.engine, &flow);
+            self.tab = MainTab::Findings;
+            self.notify(format!("Drafting report from flow #{flow_id}."));
+        }
+    }
+
+    pub fn export_visible_flows_har(&mut self, ctx: &Context, copy_only: bool) {
+        let mut full_flows = Vec::with_capacity(self.proxy_state.flows.len());
+        for summary in &self.proxy_state.flows {
+            if let Ok(Some(f)) = self.engine.get_flow(summary.id) {
+                full_flows.push(f);
+            }
+        }
+        if full_flows.is_empty() {
+            self.notify("No visible flows to export.");
+            return;
+        }
+        let har = match crate::request_actions::flows_to_har(&full_flows) {
+            Ok(har) => har,
+            Err(error) => {
+                self.notify(format!("HAR export error: {error}"));
+                return;
+            }
+        };
+        if copy_only {
+            ctx.copy_text(har);
+            self.notify(format!("Copied {} flow(s) as HAR 1.2 JSON.", full_flows.len()));
+            return;
+        }
+        let exports_dir = self.engine.paths().project_dir.join("exports");
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let out_path = exports_dir.join(format!("vexor-history-{ts}.har"));
+        match std::fs::create_dir_all(&exports_dir).and_then(|_| std::fs::write(&out_path, har)) {
+            Ok(()) => {
+                let p = out_path.display().to_string();
+                ctx.copy_text(p.clone());
+                self.notify(format!("Exported {} flow(s) to {p} (path copied).", full_flows.len()));
+            }
+            Err(e) => self.notify(format!("HAR export error: {e}")),
+        }
+    }
+
     pub fn switch_project_public(&mut self, name: String) {
         self.switch_project(name);
     }
@@ -736,7 +796,9 @@ impl VexorApp {
             self.shortcuts_open = !self.shortcuts_open;
         }
         if escape {
-            if self.shortcuts_open {
+            if self.proxy_setup_open {
+                self.proxy_setup_open = false;
+            } else if self.shortcuts_open {
                 self.shortcuts_open = false;
             } else if self.tab == MainTab::Repeater && self.repeater_state.close_find() {
                 // Find closed; keep the Repeater tab and request focused.
@@ -1092,41 +1154,82 @@ impl eframe::App for VexorApp {
                     ui.separator();
 
                     inline_icon(ui, Icon::Project, 14.0, accent_color);
-                    ui.label(RichText::new("PROJECT").small().strong().color(text_muted(ui)));
                     let mut selected_project = None;
-                    egui::ComboBox::from_id_salt("active_project")
-                        .selected_text(RichText::new(self.engine.project_name()).strong())
-                        .width(170.0)
-                        .show_ui(ui, |ui| {
+                    let mut create_new_project = None;
+                    let active_project = self.engine.project_name().to_string();
+                    ui.menu_button(
+                        RichText::new(format!("{active_project} ▾")).strong().size(13.0),
+                        |ui| {
+                            ui.set_min_width(230.0);
+                            ui.label(RichText::new("SWITCH PROJECT").small().strong().color(text_muted(ui)));
+                            ui.separator();
                             for project in &self.projects {
-                                let active = project.name == self.engine.project_name();
-                                if ui.selectable_label(active, &project.name).clicked() && !active {
+                                let active = project.name == active_project;
+                                let label = if active {
+                                    RichText::new(format!("●  {}", project.name)).strong().color(accent_color)
+                                } else {
+                                    RichText::new(format!("    {}", project.name))
+                                };
+                                if ui.selectable_label(active, label).clicked() && !active {
                                     selected_project = Some(project.name.clone());
+                                    ui.close_menu();
                                 }
                             }
-                        });
-                    if let Some(name) = selected_project {
+                            ui.separator();
+                            ui.label(RichText::new("CREATE NEW PROJECT").small().strong().color(text_muted(ui)));
+                            ui.horizontal(|ui| {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_project)
+                                        .hint_text("project-name...")
+                                        .desired_width(145.0),
+                                );
+                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.button("Create").clicked() || enter {
+                                    let name = self.new_project.trim().to_string();
+                                    if !name.is_empty() {
+                                        create_new_project = Some(name);
+                                        self.new_project.clear();
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        },
+                    )
+                    .response
+                    .on_hover_text("Switch or create an isolated Vexor project");
+                    if let Some(name) = selected_project.or(create_new_project) {
                         self.switch_project(name);
                     }
                     if self.project_switching {
                         ui.spinner();
                     }
 
-                    let create_response = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_project)
-                            .hint_text("new project...")
-                            .desired_width(115.0),
-                    );
-                    let create_enter = create_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("+ New").clicked() || create_enter {
-                        let name = self.new_project.trim().to_string();
-                        if !name.is_empty() {
-                            self.switch_project(name);
-                            self.new_project.clear();
-                        }
+                    ui.separator();
+                    let browsers_now = self.browsers_state.browsers.len();
+                    if icon_button(
+                        ui,
+                        Icon::Globe,
+                        if browsers_now > 0 { "Open Browser" } else { "+ Browser" },
+                        None,
+                        if browsers_now > 0 { ACCENT_CYAN } else { ui.visuals().text_color() },
+                        "Open or launch a proxied Vexor browser session",
+                    )
+                    .clicked()
+                    {
+                        self.tab = MainTab::Browsers;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_only_button(
+                            ui,
+                            Icon::Shield,
+                            text_muted(ui),
+                            "Proxy Setup Guide (HTTP_PROXY, cURL, CA Cert)",
+                        )
+                        .clicked()
+                        {
+                            self.proxy_setup_open = !self.proxy_setup_open;
+                        }
                         if self.proxy_status.running {
                             if icon_button(ui, Icon::Stop, "Stop", None, ui.visuals().text_color(), "Stop proxy listener").clicked() {
                                 let eng = self.engine.clone();
@@ -1171,9 +1274,9 @@ impl eframe::App for VexorApp {
                         let mut selected_theme = None;
                         egui::ComboBox::from_id_salt("theme_preset")
                             .selected_text(self.theme_settings.preset.label())
-                            .width(86.0)
+                            .width(88.0)
                             .show_ui(ui, |ui| {
-                                for preset in [ThemePreset::Light, ThemePreset::Dark, ThemePreset::Midnight, ThemePreset::Custom] {
+                                for &preset in ThemePreset::ALL {
                                     if ui.selectable_value(&mut self.theme_settings.preset, preset, preset.label()).changed() {
                                         selected_theme = Some(preset);
                                     }
@@ -1411,6 +1514,11 @@ impl eframe::App for VexorApp {
             });
 
         let ca_path = self.engine.paths().ca_cert().display().to_string();
+        let active_settings = self.engine.settings();
+        let scope_count = active_settings.scope.include.len();
+        let mr_active_count = active_settings.match_replace.iter().filter(|r| r.enabled).count();
+        let pat_active_count = active_settings.pattern_rules.iter().filter(|r| r.enabled).count();
+
         egui::TopBottomPanel::bottom("vexor_status_bar")
             .frame(
                 egui::Frame::none()
@@ -1424,13 +1532,60 @@ impl eframe::App for VexorApp {
                     ui.label(RichText::new(self.engine.project_name()).color(accent(ui)).small().strong());
                     ui.separator();
                     if self.proxy_status.running {
-                        crate::theme::pill(ui, &self.proxy_status.listen, GREEN);
+                        if crate::theme::clickable_pill(
+                            ui,
+                            &self.proxy_status.listen,
+                            GREEN,
+                            "Proxy running · Click for Setup Guide",
+                        )
+                        .clicked()
+                        {
+                            self.open_proxy_setup();
+                        }
                     } else {
                         crate::theme::pill(ui, "proxy offline", RED);
                     }
+                    if scope_count > 0 {
+                        if crate::theme::clickable_pill(
+                            ui,
+                            &format!("Scope: {scope_count}"),
+                            ACCENT_CYAN,
+                            "Click to manage Target Scope",
+                        )
+                        .clicked()
+                        {
+                            self.tab = MainTab::Settings;
+                        }
+                    }
+                    if mr_active_count > 0 {
+                        if crate::theme::clickable_pill(
+                            ui,
+                            &format!("M&R: {mr_active_count}"),
+                            PURPLE,
+                            "Active Match & Replace rules · Click to edit",
+                        )
+                        .clicked()
+                        {
+                            self.tab = MainTab::Proxy;
+                            self.proxy_state.subtab = ProxySubTab::MatchReplace;
+                        }
+                    }
+                    if pat_active_count > 0 {
+                        if crate::theme::clickable_pill(
+                            ui,
+                            &format!("Patterns: {pat_active_count}"),
+                            AMBER,
+                            "Active auto-highlight pattern rules · Click to edit",
+                        )
+                        .clicked()
+                        {
+                            self.tab = MainTab::Proxy;
+                            self.proxy_state.subtab = ProxySubTab::Patterns;
+                        }
+                    }
                     ui.label(
                         RichText::new(format!(
-                            "{} visible · {} findings · {} browsers",
+                            "{} flows · {} findings · {} browsers",
                             self.proxy_state.total_flows,
                             self.tools.findings.len(),
                             self.browsers_state.browsers.len()
@@ -1444,16 +1599,19 @@ impl eframe::App for VexorApp {
                             self.shortcuts_open = true;
                         }
                         ui.separator();
+                        if ui.small_button("Proxy Setup").clicked() {
+                            self.open_proxy_setup();
+                        }
+                        if ui.small_button("Copy CA").on_hover_text(&ca_path).clicked() {
+                            ctx.copy_text(ca_path.clone());
+                            self.notify("CA certificate path copied.");
+                        }
+                        ui.separator();
                         ui.label(
                             RichText::new(format!("{modifier}+K commands · {modifier}+F filter · {modifier}+R repeater"))
                                 .small()
                                 .color(text_muted(ui)),
                         );
-                        ui.separator();
-                        if ui.small_button("Copy CA").on_hover_text(&ca_path).clicked() {
-                            ctx.copy_text(ca_path.clone());
-                            self.notify("CA certificate path copied.");
-                        }
                         let scale_pct = (self.theme_settings.ui_scale * 100.0).round() as i32;
                         if scale_pct != 100 {
                             if ui
@@ -1464,14 +1622,6 @@ impl eframe::App for VexorApp {
                                 self.reset_ui_scale(ctx);
                             }
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                self.loaded_fonts.ui_name, self.loaded_fonts.mono_name
-                            ))
-                            .small()
-                            .color(text_muted(ui)),
-                        );
                     });
                 });
             });
@@ -1645,6 +1795,100 @@ impl eframe::App for VexorApp {
         self.theme_editor_open = theme_open;
         if theme_changed {
             self.apply_theme(ctx);
+        }
+
+        // Proxy Setup & Quick Connect Guide Modal
+        let mut setup_open = self.proxy_setup_open;
+        let mut go_browsers = false;
+        let mut toast_after_setup: Option<String> = None;
+        let listen = self.proxy_status.listen.clone();
+        let env_cmd = format!("export HTTP_PROXY=http://{listen} HTTPS_PROXY=http://{listen} NODE_TLS_REJECT_UNAUTHORIZED=0");
+        let curl_cmd = format!("curl -x http://{listen} --cacert \"{ca_path}\" https://example.com");
+        egui::Window::new("Proxy Setup & Quick Connect")
+            .id(egui::Id::new("vexor_proxy_setup"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .open(&mut setup_open)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if self.proxy_status.running {
+                        crate::theme::pill(ui, &format!("LISTENING ON {listen}"), GREEN);
+                    } else {
+                        crate::theme::pill(ui, "PROXY OFFLINE", RED);
+                    }
+                    ui.label(RichText::new("Route browsers, CLI tools, or mobile devices through Vexor.").small().color(text_muted(ui)));
+                });
+                ui.add_space(8.0);
+
+                crate::theme::section_card(ui).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        inline_icon(ui, Icon::Globe, 15.0, ACCENT_CYAN);
+                        ui.strong("Zero-Config Managed Browser (Recommended)");
+                    });
+                    ui.label(
+                        RichText::new("Launch an isolated Chromium session pre-configured with Vexor's proxy and CA trust — no OS proxy settings required.")
+                            .small()
+                            .color(text_muted(ui)),
+                    );
+                    ui.add_space(4.0);
+                    if icon_button(
+                        ui,
+                        Icon::Play,
+                        "Open Browsers Workspace",
+                        Some(accent(ui)),
+                        egui::Color32::WHITE,
+                        "Jump to the Managed Browsers tab",
+                    )
+                    .clicked()
+                    {
+                        go_browsers = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                crate::theme::section_card(ui).show(ui, |ui| {
+                    ui.strong("Terminal / Shell Proxy Variables");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&env_cmd).monospace().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy").clicked() {
+                                ctx.copy_text(env_cmd.clone());
+                                toast_after_setup = Some("Copied shell proxy export command.".into());
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.strong("Test Request with cURL");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&curl_cmd).monospace().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy").clicked() {
+                                ctx.copy_text(curl_cmd.clone());
+                                toast_after_setup = Some("Copied cURL proxy test command.".into());
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.strong("TLS Root CA Certificate");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&ca_path).monospace().small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy Path").clicked() {
+                                ctx.copy_text(ca_path.clone());
+                                toast_after_setup = Some("Copied CA certificate path.".into());
+                            }
+                        });
+                    });
+                });
+            });
+        self.proxy_setup_open = setup_open;
+        if go_browsers {
+            self.proxy_setup_open = false;
+            self.tab = MainTab::Browsers;
+        }
+        if let Some(msg) = toast_after_setup {
+            self.notify(msg);
         }
     }
 }

@@ -54,6 +54,9 @@ pub struct RepeaterEntry {
     pub flow_id: Option<FlowId>,
     pub target: Target,
     pub request_raw: String,
+    /// Send settings at the time of the request; absent in older project histories.
+    #[serde(default)]
+    pub options: Option<SendOptions>,
     #[serde(default)]
     pub protocol: WireProtocol,
     pub response: Option<HttpResponse>,
@@ -146,6 +149,19 @@ impl RepeaterState {
         tab.history.reserve(8);
         self.tabs.push(tab);
         self.tabs.last().unwrap()
+    }
+
+    /// Editor saves must not replace history appended since the last UI refresh.
+    pub(crate) fn update_draft(&mut self, draft: &RepeaterTab) -> Result<()> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == draft.id)
+            .ok_or_else(|| anyhow!("tab '{}' not found", draft.id))?;
+        tab.request_raw.clone_from(&draft.request_raw);
+        tab.target.clone_from(&draft.target);
+        tab.options.clone_from(&draft.options);
+        tab.name.clone_from(&draft.name);
+        tab.collection.clone_from(&draft.collection);
+        register_tab_collection(&mut self.collections, &mut tab.collection);
+        Ok(())
     }
 
     pub(crate) fn upsert_tab(&mut self, mut tab: RepeaterTab) {
@@ -244,7 +260,7 @@ pub fn make_entry(
     target: Target,
     request_raw: String,
     flow_id: Option<FlowId>,
-    protocol: WireProtocol,
+    options: SendOptions,
     res: anyhow::Result<crate::http_raw::RawExchange>,
 ) -> RepeaterEntry {
     match res {
@@ -255,6 +271,7 @@ pub fn make_entry(
             target,
             request_raw,
             protocol: ex.protocol,
+            options: Some(options),
             response: Some(ex.response),
             elapsed_ms: Some(ex.elapsed_ms),
             ttfb_ms: Some(ex.ttfb_ms),
@@ -266,7 +283,8 @@ pub fn make_entry(
             flow_id,
             target,
             request_raw,
-            protocol,
+            protocol: if options.http2 { WireProtocol::Http2 } else { WireProtocol::Http1 },
+            options: Some(options),
             response: None,
             elapsed_ms: None,
             ttfb_ms: None,
@@ -289,6 +307,16 @@ mod tests {
         let decoded: RepeaterTab = serde_json::from_value(value).unwrap();
         assert!(decoded.open);
         assert_eq!(decoded.collection, DEFAULT_COLLECTION);
+    }
+
+    #[test]
+    fn legacy_history_entry_has_no_recorded_options() {
+        let entry: RepeaterEntry = serde_json::from_value(serde_json::json!({
+            "id": "past", "ts": 1.0, "target": Target::new("localhost", 80, false),
+            "request_raw": "GET / HTTP/1.1\r\n\r\n", "protocol": "http2"
+        })).unwrap();
+        assert!(entry.options.is_none());
+        assert_eq!(entry.protocol, WireProtocol::Http2);
     }
 
     #[test]

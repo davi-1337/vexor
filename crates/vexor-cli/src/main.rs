@@ -183,6 +183,8 @@ enum Cmd {
     },
     /// Print the mitmproxy CA certificate path
     Ca,
+    /// Install or update the bundled Vexor Agent Skill
+    InstallSkill(skills::InstallOptions),
     /// Install AI agent skills bundled with Vexor
     Skills {
         #[command(subcommand)]
@@ -315,17 +317,7 @@ enum ScopeCmd {
 #[derive(Subcommand)]
 enum SkillsCmd {
     /// Install or update the bundled Vexor Agent Skill
-    Install {
-        /// Install under ~/.agents/skills instead of the current project
-        #[arg(long, conflicts_with = "target")]
-        global: bool,
-        /// Skills root; creates <SKILLS_DIR>/vexor
-        #[arg(long, value_name = "SKILLS_DIR")]
-        target: Option<PathBuf>,
-        /// Replace an existing vexor skill directory
-        #[arg(long)]
-        force: bool,
-    },
+    Install(skills::InstallOptions),
 }
 
 #[tokio::main]
@@ -338,8 +330,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Local installers must not create or modify the active project.
-    if let Cmd::Skills { action } = &cli.cmd {
-        return run_skills(action);
+    if let Cmd::InstallSkill(options) | Cmd::Skills { action: SkillsCmd::Install(options) } = cli.cmd {
+        return run_install_skill(options);
     }
     if let Cmd::Gui { install_app } = cli.cmd {
         return run_gui(install_app, cli.project.as_deref());
@@ -376,7 +368,7 @@ async fn main() -> Result<()> {
         Cmd::Ca => {
             println!("{}", paths.ca_cert().display());
         }
-        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
+        Cmd::InstallSkill(_) | Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Decode { transform, input } => {
             let t = Transform::parse(&transform)
                 .ok_or_else(|| anyhow::anyhow!("unknown transform; try: smart, url_decode, base64_decode, jwt_decode, sha256"))?;
@@ -401,27 +393,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_skills(action: &SkillsCmd) -> Result<()> {
-    match action {
-        SkillsCmd::Install {
-            global,
-            target,
-            force,
-        } => {
-            let report = skills::install(skills::InstallOptions {
-                target: target.clone(),
-                global: *global,
-                force: *force,
-            })?;
-            println!("Installed Vexor skill at {}", report.target.display());
-            println!(
-                "Installed {} files (SKILL.md + {} references).",
-                report.files,
-                report.files.saturating_sub(1)
-            );
-            println!("Restart or reload your agent session if it does not rescan skill directories automatically.");
-        }
-    }
+fn run_install_skill(options: skills::InstallOptions) -> Result<()> {
+    let report = skills::install(options)?;
+    println!("Installed Vexor skill at {}", report.target.display());
+    println!(
+        "Installed {} files (SKILL.md + {} references).",
+        report.files,
+        report.files.saturating_sub(1)
+    );
+    println!("Restart or reload your agent session if it does not rescan skill directories automatically.");
     Ok(())
 }
 
@@ -477,7 +457,7 @@ async fn extension_request_input(
 
 async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
+        Cmd::InstallSkill(_) | Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Status => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/status").await?)?);
         }

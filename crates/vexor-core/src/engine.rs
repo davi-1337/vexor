@@ -857,14 +857,9 @@ impl VexorEngine {
         raw_request: String,
         opts: SendOptions,
     ) -> RepeaterEntry {
-        let protocol = if opts.http2 {
-            crate::http_raw::WireProtocol::Http2
-        } else {
-            crate::http_raw::WireProtocol::Http1
-        };
         let res = raw_send(&target, raw_request.as_bytes(), &opts).await;
         let flow_id = self.record_local_flow(FlowSource::Logger, &target, raw_request.as_bytes(), &res);
-        make_entry(target, raw_request, flow_id, protocol, res)
+        make_entry(target, raw_request, flow_id, opts, res)
     }
 
     // --------------------------------------------------------- Repeater
@@ -986,6 +981,16 @@ impl VexorEngine {
         Ok(tab)
     }
 
+    /// Save the visible editor, optionally opening a copy in the same transaction.
+    pub fn repeater_save_editor(&self, draft: &RepeaterTab, copy: Option<RepeaterTab>) -> Result<()> {
+        let mut state = self.repeater.lock();
+        state.update_draft(draft)?;
+        if let Some(copy) = copy {
+            state.upsert_tab(copy);
+        }
+        self.save_repeater_locked(&state)
+    }
+
     pub fn repeater_update_tab(&self, tab: RepeaterTab) -> Result<()> {
         let mut state = self.repeater.lock();
         state.upsert_tab(tab);
@@ -1035,26 +1040,23 @@ impl VexorEngine {
         raw_request: String,
         opts: SendOptions,
     ) -> RepeaterEntry {
-        let protocol = if opts.http2 {
-            crate::http_raw::WireProtocol::Http2
-        } else {
-            crate::http_raw::WireProtocol::Http1
-        };
         let res = raw_send(&target, raw_request.as_bytes(), &opts).await;
         let flow_id = self.record_local_flow(FlowSource::Repeater, &target, raw_request.as_bytes(), &res);
-        let entry = make_entry(target.clone(), raw_request.clone(), flow_id, protocol, res);
-        if let Some(tid) = tab_id {
-            {
-                let mut st = self.repeater.lock();
-                if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tid) {
-                    t.target = target;
-                    t.request_raw = raw_request;
-                    t.options = opts;
-                }
-                st.push_history(tid, entry.clone());
+        let Some(tid) = tab_id else {
+            return make_entry(target, raw_request, flow_id, opts, res);
+        };
+        let entry = {
+            let mut st = self.repeater.lock();
+            if let Some(t) = st.tabs.iter_mut().find(|t| t.id == tid) {
+                t.target.clone_from(&target);
+                t.request_raw.clone_from(&raw_request);
+                t.options.clone_from(&opts);
             }
-            self.save_repeater();
-        }
+            let entry = make_entry(target, raw_request, flow_id, opts, res);
+            st.push_history(tid, entry.clone());
+            entry
+        };
+        self.save_repeater();
         entry
     }
 
@@ -1601,6 +1603,7 @@ mod tests {
             id: "stored-entry".into(), ts: 1.0, flow_id: Some(7),
             target: closed.target.clone(), request_raw: closed.request_raw.clone(),
             protocol: crate::http_raw::WireProtocol::Http1,
+            options: Some(SendOptions { timeout_ms: 1_234, ..SendOptions::default() }),
             response: Some(crate::model::HttpResponse { status: 200, body: vec![0, 255], ..Default::default() }),
             elapsed_ms: Some(12.0), ttfb_ms: Some(5.0), error: None,
         });

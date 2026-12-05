@@ -1,6 +1,8 @@
 //! Intruder tab: parameterized HTTP batch runner with §payload§ markers,
 //! Regex Grep, Grep-Extract, and clickable column sorting.
 
+use std::sync::Arc;
+
 use egui::{Context, RichText, ScrollArea, TextEdit};
 use egui_extras::{Column, TableBuilder};
 use vexor_core::http_raw::{SendOptions, Target};
@@ -9,7 +11,8 @@ use vexor_core::model::Flow;
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
-use crate::theme::{is_dark, mini_badge, pill, status_color_for, text_muted, ACCENT_CYAN, GREEN, RED};
+use crate::theme::{is_dark, mini_badge, pill, status_color_for, text_muted, ACCENT_CYAN, AMBER, GREEN, RED};
+use crate::widgets::{render_request_viewer, render_response_viewer, BodyView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntruderSort {
@@ -40,6 +43,11 @@ pub struct IntruderTabState {
     pub selected_results: Vec<IntruderResult>,
     pub sort: IntruderSort,
     pub sort_desc: bool,
+    pub result_filter: String,
+    pub grep_only: bool,
+    pub preview_flow: Option<Arc<Flow>>,
+    pub preview_req_view: BodyView,
+    pub preview_resp_view: BodyView,
 }
 
 impl Default for IntruderTabState {
@@ -61,6 +69,11 @@ impl Default for IntruderTabState {
             selected_results: Vec::new(),
             sort: IntruderSort::Index,
             sort_desc: false,
+            result_filter: String::new(),
+            grep_only: false,
+            preview_flow: None,
+            preview_req_view: BodyView::Pretty,
+            preview_resp_view: BodyView::Pretty,
         }
     }
 }
@@ -116,9 +129,80 @@ fn sort_results(res: &mut [IntruderResult], col: IntruderSort, desc: bool) {
     });
 }
 
+fn count_markers(template: &str) -> usize {
+    template.matches('§').count() / 2
+}
+
+fn estimate_requests(attack_type: AttackType, positions: usize, set1_len: usize, set2_len: usize) -> usize {
+    if positions == 0 || set1_len == 0 {
+        return 0;
+    }
+    match attack_type {
+        AttackType::Sniper => positions * set1_len,
+        AttackType::BatteringRam => set1_len,
+        AttackType::Pitchfork => {
+            if positions >= 2 && set2_len > 0 {
+                set1_len.min(set2_len)
+            } else {
+                set1_len
+            }
+        }
+        AttackType::ClusterBomb => {
+            if positions >= 2 && set2_len > 0 {
+                set1_len.saturating_mul(set2_len)
+            } else {
+                set1_len
+            }
+        }
+    }
+}
+
 pub fn show(app: &mut VexorApp, ctx: &Context) {
+    // Inline preview bottom panel when a result flow is selected
+    let mut inspector_act = None;
+    if let Some(preview) = app.intruder_state.preview_flow.clone() {
+        egui::TopBottomPanel::bottom("intruder_flow_preview")
+            .resizable(true)
+            .default_height(280.0)
+            .min_height(150.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("#{} {} {}", preview.id, preview.request.method, preview.request.url()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕ Close").clicked() {
+                            app.intruder_state.preview_flow = None;
+                        }
+                        if ui.small_button("Open in History").clicked() {
+                            app.jump_to_flow(preview.id);
+                        }
+                        if ui.small_button(RichText::new("-> Repeater").color(crate::theme::accent(ui))).clicked() {
+                            app.send_flow_to_repeater(preview.id);
+                        }
+                    });
+                });
+                ui.separator();
+                let h = ui.available_height();
+                let salt = format!("intr_prev_{}", preview.id);
+                ui.columns(2, |cols| {
+                    cols[0].set_min_height(h);
+                    cols[1].set_min_height(h);
+                    if let Some(a) = render_request_viewer(&mut cols[0], &salt, &preview.request, &mut app.intruder_state.preview_req_view) {
+                        inspector_act = Some(a);
+                    }
+                    if let Some(a) = render_response_viewer(&mut cols[1], &salt, preview.response.as_ref(), &mut app.intruder_state.preview_resp_view) {
+                        inspector_act = Some(a);
+                    }
+                });
+            });
+    }
+    app.handle_inspector_action(inspector_act);
+
     egui::CentralPanel::default().show(ctx, |ui| {
         let dark = is_dark(ui);
+        let positions = count_markers(&app.intruder_state.template);
+        let p1_count = app.intruder_state.payloads_1.lines().filter(|l| !l.is_empty()).count();
+        let p2_count = app.intruder_state.payloads_2.lines().filter(|l| !l.is_empty()).count();
+        let est_total = estimate_requests(app.intruder_state.attack_type, positions, p1_count, p2_count);
 
         // Top bar: Attack Config + Launch
         ui.horizontal_wrapped(|ui| {
@@ -186,13 +270,21 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             ui.checkbox(&mut app.intruder_state.grep_regex, "Regex");
             ui.label("Extract:");
             ui.add(TextEdit::singleline(&mut app.intruder_state.grep_extract).hint_text(r#"e.g. "token":"([^"]+)""#).desired_width(145.0).font(egui::TextStyle::Monospace));
+            pill(
+                ui,
+                &format!("{positions} pos · {est_total} reqs"),
+                if est_total > 0 { ACCENT_CYAN } else { AMBER },
+            );
         });
         ui.separator();
 
         // Upper Split: Template Editor + Payloads
         ui.columns(2, |cols| {
-            cols[0].horizontal(|ui| {
+            cols[0].horizontal_wrapped(|ui| {
                 ui.strong("Request Template (mark positions with §value§)");
+                if ui.small_button("Auto-§ Params").on_hover_text("Automatically mark query, form, and JSON parameter values").clicked() {
+                    app.intruder_state.template = crate::request_actions::auto_mark_intruder_params(&app.intruder_state.template);
+                }
                 if ui.small_button("Insert §").clicked() {
                     app.intruder_state.template.push('§');
                 }
@@ -202,18 +294,27 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             });
             ScrollArea::vertical()
                 .id_salt("intruder_tpl")
-                .max_height(200.0)
+                .max_height(190.0)
                 .show(&mut cols[0], |ui| {
                     crate::widgets::http_code_editor(ui, &mut app.intruder_state.template, 10);
                 });
 
-            cols[1].horizontal(|ui| {
-                ui.strong("Payload Set 1 (one per line)");
+            cols[1].horizontal_wrapped(|ui| {
+                ui.strong(format!("Input Set 1 ({p1_count})"));
                 if ui.small_button("1..50").clicked() {
                     app.intruder_state.payloads_1 = (1..=50).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
                 }
+                if ui.small_button("1..200").clicked() {
+                    app.intruder_state.payloads_1 = (1..=200).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+                }
                 if ui.small_button("00..ff").clicked() {
                     app.intruder_state.payloads_1 = (0..=255).map(|n| format!("{n:02x}")).collect::<Vec<_>>().join("\n");
+                }
+                if ui.small_button("Methods").clicked() {
+                    app.intruder_state.payloads_1 = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE"].join("\n");
+                }
+                if ui.small_button("Boundary").clicked() {
+                    app.intruder_state.payloads_1 = ["0", "-1", "1", "999999", "2147483647", "null", "true", "false", "", "admin", "test"].join("\n");
                 }
             });
             cols[1].columns(
@@ -247,8 +348,8 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         });
         ui.separator();
 
-        // Jobs selector & progress bar
-        ui.horizontal(|ui| {
+        // Jobs selector & results filter bar
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Jobs:");
             for j in &app.intruder_state.jobs.clone() {
                 let sel = app.intruder_state.selected_job.as_deref() == Some(j.id.as_str());
@@ -261,6 +362,14 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     app.engine.intruder_cancel(&j.id);
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut app.intruder_state.grep_only, "Grep matches only");
+                ui.add(
+                    TextEdit::singleline(&mut app.intruder_state.result_filter)
+                        .hint_text("Filter results (value, status, extract)…")
+                        .desired_width(210.0),
+                );
+            });
         });
 
         if let Some(sel_id) = &app.intruder_state.selected_job {
@@ -271,11 +380,34 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         }
 
         // Clickable-sort Results Table
+        let mut preview_flow_id = None;
         let mut inspect_flow = None;
         let mut sort_clicked: Option<IntruderSort> = None;
         let active_sort = app.intruder_state.sort;
         let sort_desc = app.intruder_state.sort_desc;
-        let results = &app.intruder_state.selected_results;
+        let filter_q = app.intruder_state.result_filter.trim().to_ascii_lowercase();
+        let grep_only = app.intruder_state.grep_only;
+        let current_preview_id = app.intruder_state.preview_flow.as_ref().map(|f| f.id);
+        let filtered_results: Vec<&IntruderResult> = app
+            .intruder_state
+            .selected_results
+            .iter()
+            .filter(|r| {
+                if grep_only && !r.grep_match {
+                    return false;
+                }
+                if filter_q.is_empty() {
+                    return true;
+                }
+                r.payloads.iter().any(|p| p.to_ascii_lowercase().contains(&filter_q))
+                    || r.status.map(|s| s.to_string()).unwrap_or_default().contains(&filter_q)
+                    || r.grep_extracted
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&filter_q)
+            })
+            .collect();
 
         let cols_spec = [
             ("#", IntruderSort::Index),
@@ -291,6 +423,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .sense(egui::Sense::click())
             .column(Column::initial(48.0))
             .column(Column::initial(190.0))
             .column(Column::initial(68.0))
@@ -320,13 +453,17 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 });
             })
             .body(|body| {
-                body.rows(22.0, results.len(), |mut row| {
-                    let r = &results[row.index()];
+                body.rows(22.0, filtered_results.len(), |mut row| {
+                    let r = filtered_results[row.index()];
+                    let is_sel = r.flow_id.is_some() && r.flow_id == current_preview_id;
+                    row.set_selected(is_sel);
                     row.col(|ui| {
                         ui.label(RichText::new(format!("{}", r.index + 1)).monospace().color(text_muted(ui)));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(r.payloads.join(" | ")).monospace());
+                        if ui.selectable_label(is_sel, RichText::new(r.payloads.join(" | ")).monospace()).clicked() {
+                            preview_flow_id = r.flow_id;
+                        }
                     });
                     row.col(|ui| {
                         if let Some(code) = r.status {
@@ -362,16 +499,29 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         if let Some(err) = &r.error {
                             ui.label(RichText::new(err).color(RED).small());
                         } else if let Some(fid) = r.flow_id {
-                            if ui.small_button(format!("Inspect #{fid}")).clicked() {
-                                inspect_flow = Some(fid);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Preview").clicked() {
+                                    preview_flow_id = Some(fid);
+                                }
+                                if ui.small_button(format!("#{fid}")).on_hover_text("Jump to HTTP History").clicked() {
+                                    inspect_flow = Some(fid);
+                                }
+                            });
                         }
                     });
+                    if row.response().clicked() {
+                        preview_flow_id = r.flow_id;
+                    }
                 });
             });
 
         if let Some(col) = sort_clicked {
             app.intruder_state.toggle_sort(col);
+        }
+        if let Some(fid) = preview_flow_id {
+            if let Ok(Some(f)) = app.engine.get_flow(fid) {
+                app.intruder_state.preview_flow = Some(Arc::new(f));
+            }
         }
         if let Some(fid) = inspect_flow {
             app.jump_to_flow(fid);

@@ -17,7 +17,7 @@ use vexor_server::to_curl;
 use crate::app::VexorApp;
 use crate::icons::{icon_nav_tab, Icon};
 use crate::theme::{
-    highlight_bg, is_dark, method_color, method_color_for, mime_color, mini_badge, pill,
+    highlight_bg, is_dark, method_color_for, mime_color, mini_badge, pill,
     source_color, status_color, status_color_for, text_muted, ACCENT_CYAN, AMBER, GREEN, RED,
     TEXT_MUTED,
 };
@@ -36,6 +36,7 @@ pub enum ProxySubTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailPane {
     Split,
+    Inspector,
     WebSockets,
     Notes,
 }
@@ -67,6 +68,7 @@ pub struct ProxyTabState {
     pub selected_rid: Option<String>,
     pub intercept_raw_edit: String,
     pub intercept_filter_buf: String,
+    pub intercept_auto_cl: bool,
     // History
     pub query: String,
     pub query_err: Option<String>,
@@ -91,6 +93,10 @@ pub struct ProxyTabState {
     // SiteMap
     pub sitemap_roots: Vec<SiteMapNode>,
     pub sitemap_selected_flows: Vec<FlowId>,
+    pub sitemap_filter: String,
+    pub sitemap_preview_flow: Option<Arc<Flow>>,
+    pub sitemap_req_view: BodyView,
+    pub sitemap_resp_view: BodyView,
     // Match & Replace
     pub mr_rules: Vec<MatchReplaceRule>,
     pub new_mr: MatchReplaceRule,
@@ -121,6 +127,7 @@ impl ProxyTabState {
             selected_rid: None,
             intercept_raw_edit: String::new(),
             intercept_filter_buf: s.intercept_filter.clone(),
+            intercept_auto_cl: true,
             query: String::new(),
             query_err: None,
             scope_only: s.history_only_in_scope,
@@ -143,6 +150,10 @@ impl ProxyTabState {
             tags_buf: String::new(),
             sitemap_roots: Vec::new(),
             sitemap_selected_flows: Vec::new(),
+            sitemap_filter: String::new(),
+            sitemap_preview_flow: None,
+            sitemap_req_view: BodyView::Pretty,
+            sitemap_resp_view: BodyView::Pretty,
             mr_rules: s.match_replace.clone(),
             new_mr: MatchReplaceRule {
                 enabled: true,
@@ -425,18 +436,43 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
         });
 
         if settings_dirty {
-            let _ = app.engine.update_settings(settings);
+            let _ = app.engine.update_settings(settings.clone());
         }
         ui.separator();
 
         if app.proxy_state.intercept_items.is_empty() {
+            let intercept_on = settings.intercept_requests || settings.intercept_responses;
             ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
+                ui.add_space(64.0);
+                crate::icons::draw_logo(ui, 38.0);
+                ui.add_space(10.0);
                 ui.heading("No intercepted flows waiting");
                 ui.label(
-                    RichText::new("Enable 'Intercept ON' in the top bar and browse through a Vexor browser or 127.0.0.1:8080.")
-                        .color(TEXT_MUTED),
+                    RichText::new(if intercept_on {
+                        "Intercept is ON — send a request through a Vexor browser or 127.0.0.1:8080 to pause and edit it live."
+                    } else {
+                        "Intercept is currently OFF (Forwarding). Enable it to inspect and modify traffic before it hits the server."
+                    })
+                    .color(TEXT_MUTED),
                 );
+                ui.add_space(12.0);
+                if !intercept_on {
+                    if crate::icons::icon_button(
+                        ui,
+                        Icon::Pause,
+                        "Enable Intercept Requests",
+                        Some(AMBER),
+                        Color32::BLACK,
+                        "Pause live requests in this queue (Cmd/Ctrl+Shift+I)",
+                    )
+                    .clicked()
+                    {
+                        let _ = app.engine.set_intercept(Some(true), None);
+                        app.notify("Intercept ON");
+                    }
+                } else {
+                    pill(ui, "LISTENING FOR LIVE TRAFFIC", AMBER);
+                }
             });
             return;
         }
@@ -472,7 +508,18 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
 
         let Some(item) = current else { return };
 
-        ui.horizontal(|ui| {
+        let (forward_shortcut, drop_shortcut) = ui.input(|i| {
+            let primary = i.modifiers.command || i.modifiers.ctrl;
+            (
+                primary && i.key_pressed(egui::Key::Enter),
+                primary && i.key_pressed(egui::Key::Backspace),
+            )
+        });
+
+        let mut do_forward = forward_shortcut;
+        let mut do_drop = drop_shortcut;
+
+        ui.horizontal_wrapped(|ui| {
             pill(
                 ui,
                 match item.phase {
@@ -484,24 +531,14 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
             if let Some(b) = &item.browser {
                 pill(ui, &format!("Browser {b}"), ACCENT_CYAN);
             }
-            ui.label(RichText::new(item.request.url()).monospace());
+            ui.label(RichText::new(item.request.url()).monospace().strong());
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::icons::icon_button(ui, Icon::Close, "Drop", None, RED, "Drop this intercepted request").clicked() {
-                    app.engine.intercept_resolve(
-                        &item.rid,
-                        InterceptResolution {
-                            action: InterceptAction::Drop,
-                            request: None,
-                            response: None,
-                        },
-                    );
-                    app.proxy_state.sync_intercept(&app.engine);
+                if crate::icons::icon_button(ui, Icon::Close, "Drop", None, RED, "Drop this intercepted request (Cmd/Ctrl+Backspace)").clicked() {
+                    do_drop = true;
                 }
-                if crate::icons::icon_button(ui, Icon::Play, "Forward", Some(GREEN), egui::Color32::WHITE, "Forward request to server").clicked() {
-                    let res = build_edited_resolution(&item, &app.proxy_state.intercept_raw_edit);
-                    app.engine.intercept_resolve(&item.rid, res);
-                    app.proxy_state.sync_intercept(&app.engine);
+                if crate::icons::icon_button(ui, Icon::Play, "Forward", Some(GREEN), egui::Color32::WHITE, "Forward request to server (Cmd/Ctrl+Enter)").clicked() {
+                    do_forward = true;
                 }
                 if ui.button("-> Repeater").clicked() {
                     let tab = vexor_core::repeater::RepeaterTab {
@@ -510,7 +547,7 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
                         collection: vexor_core::repeater::DEFAULT_COLLECTION.to_string(),
                         open: true,
                         target: Target::from_request(&item.request),
-                        request_raw: String::from_utf8_lossy(&item.request.to_raw()).to_string(),
+                        request_raw: app.proxy_state.intercept_raw_edit.clone(),
                         options: Default::default(),
                         history: vec![],
                     };
@@ -520,8 +557,64 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
                     app.repeater_state.selected_tab = Some(tid);
                     app.tab = crate::app::MainTab::Repeater;
                 }
+                if item.phase == InterceptPhase::Request {
+                    ui.menu_button("Transform ▾", |ui| {
+                        let target = Target::from_request(&item.request);
+                        if ui.button("Toggle GET <-> POST").clicked() {
+                            if let Some(next) = crate::request_actions::toggle_get_post(&app.proxy_state.intercept_raw_edit, &target) {
+                                app.proxy_state.intercept_raw_edit = next;
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Convert Form <-> JSON").clicked() {
+                            if let Some(next) = crate::request_actions::toggle_body_form_json(&app.proxy_state.intercept_raw_edit, &target) {
+                                app.proxy_state.intercept_raw_edit = next;
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Beautify JSON Body").clicked() {
+                            if let Some(next) = crate::request_actions::beautify_request_json(&app.proxy_state.intercept_raw_edit, &target) {
+                                app.proxy_state.intercept_raw_edit = next;
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Copy as cURL").clicked() {
+                            if let Ok(req) = parse_request(app.proxy_state.intercept_raw_edit.as_bytes(), &target) {
+                                ctx.copy_text(to_curl(&req));
+                                app.notify("Copied intercepted request as cURL.");
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    ui.checkbox(&mut app.proxy_state.intercept_auto_cl, "Auto CL")
+                        .on_hover_text("Automatically recalculate Content-Length when forwarding edited request");
+                }
             });
         });
+
+        if do_drop {
+            app.engine.intercept_resolve(
+                &item.rid,
+                InterceptResolution {
+                    action: InterceptAction::Drop,
+                    request: None,
+                    response: None,
+                },
+            );
+            app.proxy_state.sync_intercept(&app.engine);
+            return;
+        }
+        if do_forward {
+            let res = build_edited_resolution(
+                &item,
+                &app.proxy_state.intercept_raw_edit,
+                app.proxy_state.intercept_auto_cl,
+            );
+            app.engine.intercept_resolve(&item.rid, res);
+            app.proxy_state.sync_intercept(&app.engine);
+            return;
+        }
 
         ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             http_code_editor(ui, &mut app.proxy_state.intercept_raw_edit, 28);
@@ -529,11 +622,16 @@ fn show_intercept(app: &mut VexorApp, ctx: &Context) {
     });
 }
 
-fn build_edited_resolution(item: &InterceptItem, raw_text: &str) -> InterceptResolution {
+fn build_edited_resolution(item: &InterceptItem, raw_text: &str, auto_cl: bool) -> InterceptResolution {
     match item.phase {
         InterceptPhase::Request => {
             let tgt = Target::from_request(&item.request);
-            let edited_req = parse_request(raw_text.as_bytes(), &tgt).ok();
+            let bytes = if auto_cl {
+                vexor_core::http_raw::prepare(raw_text.as_bytes(), true, true)
+            } else {
+                raw_text.as_bytes().to_vec()
+            };
+            let edited_req = parse_request(&bytes, &tgt).ok();
             InterceptResolution {
                 action: InterceptAction::Forward,
                 request: edited_req,
@@ -587,6 +685,21 @@ fn add_history_filter(app: &mut VexorApp, snippet: &str) {
     }
     query.push_str(snippet);
     set_history_query(app, query);
+}
+
+fn toggle_history_filter(app: &mut VexorApp, snippet: &str) {
+    if app.proxy_state.query.contains(snippet) {
+        let updated = app
+            .proxy_state
+            .query
+            .replace(snippet, "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        set_history_query(app, updated);
+    } else {
+        add_history_filter(app, snippet);
+    }
 }
 
 fn vql_suggestions(query: &str, hosts: &[String], browser_ids: &[String]) -> Vec<(&'static str, String, &'static str)> {
@@ -719,27 +832,41 @@ fn apply_vql_suggestion(query: &mut String, replacement: &str) {
 }
 
 fn show_history(app: &mut VexorApp, ctx: &Context) {
-    // Bottom detail panel when a flow is selected
+    // Detail panel when a flow is selected (Bottom Split or Right Side Split)
     if app.proxy_state.selected_flow.is_some() {
-        egui::TopBottomPanel::bottom("history_detail_panel")
-            .resizable(true)
-            .default_height(350.0)
-            .min_height(180.0)
-            .show(ctx, |ui| {
-                show_flow_detail(app, ui);
-            });
+        if app.theme_settings.history_split_right {
+            egui::SidePanel::right("history_detail_side_panel")
+                .resizable(true)
+                .default_width(580.0)
+                .min_width(360.0)
+                .show(ctx, |ui| {
+                    show_flow_detail(app, ui, true);
+                });
+        } else {
+            egui::TopBottomPanel::bottom("history_detail_panel")
+                .resizable(true)
+                .default_height(350.0)
+                .min_height(180.0)
+                .show(ctx, |ui| {
+                    show_flow_detail(app, ui, false);
+                });
+        }
     }
 
     egui::CentralPanel::default().show(ctx, |ui| {
         let mut vql_input_rect = egui::Rect::NOTHING;
         let mut vql_focused = false;
+        let mut do_export_har_file = false;
+        let mut do_copy_har = false;
+        let mut toggle_split = false;
+
         ui.horizontal(|ui| {
             ui.label(RichText::new("VQL").strong().color(crate::theme::accent(ui)))
                 .on_hover_text("host:api method:POST status:2xx mime:json\nsource:logger browser:b1 has:params ws:true\nresp:\"token\" -ext:png -ext:js\nand / or / not, regex ~, comparisons >=, parentheses");
             let resp = ui.add(
                 TextEdit::singleline(&mut app.proxy_state.query)
                     .hint_text("host:api method:POST status:2xx browser:b1 resp:\"token\" (Tab to autocomplete)")
-                    .desired_width((ui.available_width() - 230.0).max(260.0))
+                    .desired_width((ui.available_width() - 370.0).max(200.0))
                     .font(egui::TextStyle::Monospace),
             );
             vql_input_rect = resp.rect;
@@ -767,8 +894,40 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                     app.proxy_state.offset = 0;
                     app.proxy_state.refresh_flows(&app.engine);
                 }
+                ui.menu_button("Export ▾", |ui| {
+                    if ui.button("Save Visible Flows as HAR 1.2 (.har)").clicked() {
+                        do_export_har_file = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Copy Visible Flows as HAR JSON").clicked() {
+                        do_copy_har = true;
+                        ui.close_menu();
+                    }
+                });
+                let split_label = if app.theme_settings.history_split_right {
+                    "Split: Right"
+                } else {
+                    "Split: Bottom"
+                };
+                if ui
+                    .small_button(split_label)
+                    .on_hover_text("Switch Inspector layout between Bottom Split and Right Side-by-Side Split")
+                    .clicked()
+                {
+                    toggle_split = true;
+                }
             });
         });
+
+        if toggle_split {
+            app.toggle_history_split_layout();
+        }
+        if do_export_har_file {
+            app.export_visible_flows_har(ctx, false);
+        }
+        if do_copy_har {
+            app.export_visible_flows_har(ctx, true);
+        }
 
         // Caido-style VQL Autocomplete popup (toggleable in Settings)
         if app.theme_settings.vql_autocomplete && vql_focused {
@@ -964,18 +1123,31 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
             }
 
             ui.separator();
-            for (label, snippet) in [
-                ("2xx", "status:2xx"),
-                ("4xx / 5xx", "status:>=400"),
-                ("JSON", "mime:json"),
-                ("Params", "has:params"),
-                ("WebSockets", "ws:true"),
-                ("Errors", "error:true"),
-                ("Hide assets", "-ext:png -ext:jpg -ext:jpeg -ext:gif -ext:css -ext:woff -ext:woff2 -ext:svg -ext:ico"),
+            let accent_col = crate::theme::accent(ui);
+            let mut toggled_chip: Option<&'static str> = None;
+            for (label, snippet, chip_col) in [
+                ("2xx", "status:2xx", GREEN),
+                ("4xx / 5xx", "status:>=400", AMBER),
+                ("JSON", "mime:json", accent_col),
+                ("Params", "has:params", ACCENT_CYAN),
+                ("WebSockets", "ws:true", crate::theme::PURPLE),
+                ("Errors", "error:true", RED),
+                ("Hide assets", "-ext:png -ext:jpg -ext:jpeg -ext:gif -ext:css -ext:woff -ext:woff2 -ext:svg -ext:ico", accent_col),
             ] {
-                if ui.small_button(label).clicked() {
-                    add_history_filter(app, snippet);
+                let active = app.proxy_state.query.contains(snippet);
+                if crate::theme::filter_chip(ui, label, active, chip_col)
+                    .on_hover_text(if active {
+                        format!("Active filter ({snippet}) · Click to remove")
+                    } else {
+                        format!("Click to filter: {snippet}")
+                    })
+                    .clicked()
+                {
+                    toggled_chip = Some(snippet);
                 }
+            }
+            if let Some(snippet) = toggled_chip {
+                toggle_history_filter(app, snippet);
             }
             ui.label(RichText::new(format!("{} matching flows", app.proxy_state.total_flows)).small().color(TEXT_MUTED));
         });
@@ -1035,8 +1207,10 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
         let mut copy_curl: Option<FlowId> = None;
         let mut copy_python: Option<FlowId> = None;
         let mut copy_fetch: Option<FlowId> = None;
+        let mut copy_httpie: Option<FlowId> = None;
         let mut copy_raw_req: Option<FlowId> = None;
         let mut copy_raw_resp: Option<FlowId> = None;
+        let mut create_finding: Option<FlowId> = None;
         let mut add_scope_host: Option<String> = None;
         let mut exclude_scope_host: Option<String> = None;
         let mut filter_host: Option<String> = None;
@@ -1392,6 +1566,10 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                                 copy_fetch = Some(f.id);
                                 ui.close_menu();
                             }
+                            if ui.button("Copy as HTTPie").clicked() {
+                                copy_httpie = Some(f.id);
+                                ui.close_menu();
+                            }
                             ui.separator();
                             if ui.button("Copy Raw Request").clicked() {
                                 copy_raw_req = Some(f.id);
@@ -1402,6 +1580,10 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                                 ui.close_menu();
                             }
                         });
+                        if ui.button("Create Report / Finding from Flow…").clicked() {
+                            create_finding = Some(f.id);
+                            ui.close_menu();
+                        }
                         ui.menu_button("Filter & Scope", |ui| {
                             if ui.button(format!("Filter host:{}", f.host)).clicked() {
                                 filter_host = Some(f.host.clone());
@@ -1536,6 +1718,15 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
                 app.toast = Some(format!("Copied flow #{id} as JS fetch()."));
             }
         }
+        if let Some(id) = copy_httpie {
+            if let Ok(Some(fl)) = app.engine.get_flow(id) {
+                ctx.copy_text(crate::request_actions::to_httpie(&fl.request));
+                app.toast = Some(format!("Copied flow #{id} as HTTPie."));
+            }
+        }
+        if let Some(id) = create_finding {
+            app.create_finding_from_flow(id);
+        }
         if let Some(id) = copy_raw_req {
             if let Ok(Some(fl)) = app.engine.get_flow(id) {
                 ctx.copy_text(String::from_utf8_lossy(&fl.request.to_raw()).to_string());
@@ -1633,11 +1824,12 @@ fn show_history(app: &mut VexorApp, ctx: &Context) {
     });
 }
 
-fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
+fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui, stacked: bool) {
     let Some(flow) = app.proxy_state.selected_flow.clone() else { return };
     let mut act = None;
+    let mut create_finding = false;
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if let Some(resp) = &flow.response {
             pill(ui, &format!("{} {}", resp.status, resp.reason), status_color(Some(resp.status)));
         } else if flow.error.is_some() {
@@ -1651,6 +1843,7 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
         }
         ui.separator();
         ui.selectable_value(&mut app.proxy_state.detail_pane, DetailPane::Split, "Request / Response");
+        ui.selectable_value(&mut app.proxy_state.detail_pane, DetailPane::Inspector, "Inspector");
         if flow.is_websocket {
             ui.selectable_value(
                 &mut app.proxy_state.detail_pane,
@@ -1665,8 +1858,12 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
                 app.proxy_state.selected_flow = None;
                 app.proxy_state.selected_flow_id = None;
             }
+            if ui.small_button("+ Finding").on_hover_text("Create a draft report attached to this flow").clicked() {
+                create_finding = true;
+            }
             if ui.small_button("Copy cURL").clicked() {
                 ui.output_mut(|o| o.copied_text = to_curl(&flow.request));
+                app.notify(format!("Copied flow #{} as cURL.", flow.id));
             }
             if ui.small_button("-> Intruder").on_hover_text("Send flow to Intruder · Ctrl/Cmd+I").clicked() {
                 app.send_flow_to_intruder(flow.id);
@@ -1680,6 +1877,10 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
             }
         });
     });
+    if create_finding {
+        app.create_finding_from_flow(flow.id);
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         mini_badge(ui, &flow.request.http_version, text_muted(ui));
         ui.label(RichText::new(format!("req body {} B", flow.request.body.len())).small().color(TEXT_MUTED));
@@ -1716,21 +1917,177 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
     match app.proxy_state.detail_pane {
         DetailPane::Split => {
             let pane_height = ui.available_height();
-            ui.columns(2, |cols| {
-                cols[0].set_min_height(pane_height);
-                cols[1].set_min_height(pane_height);
-                if let Some(a) = render_request_viewer(&mut cols[0], &app.proxy_state.inspector_id, &flow.request, &mut app.proxy_state.req_view) {
-                    act = Some(a);
-                }
-                if let Some(a) = render_response_viewer(
-                    &mut cols[1],
-                    &app.proxy_state.inspector_id,
-                    flow.response.as_ref(),
-                    &mut app.proxy_state.resp_view,
-                ) {
-                    act = Some(a);
-                }
-            });
+            if stacked {
+                let half = ((pane_height - 12.0) * 0.5).max(120.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), half), |ui| {
+                    if let Some(a) = render_request_viewer(ui, &app.proxy_state.inspector_id, &flow.request, &mut app.proxy_state.req_view) {
+                        act = Some(a);
+                    }
+                });
+                ui.separator();
+                ui.allocate_ui(egui::vec2(ui.available_width(), (pane_height - half - 12.0).max(120.0)), |ui| {
+                    if let Some(a) = render_response_viewer(
+                        ui,
+                        &app.proxy_state.inspector_id,
+                        flow.response.as_ref(),
+                        &mut app.proxy_state.resp_view,
+                    ) {
+                        act = Some(a);
+                    }
+                });
+            } else {
+                ui.columns(2, |cols| {
+                    cols[0].set_min_height(pane_height);
+                    cols[1].set_min_height(pane_height);
+                    if let Some(a) = render_request_viewer(&mut cols[0], &app.proxy_state.inspector_id, &flow.request, &mut app.proxy_state.req_view) {
+                        act = Some(a);
+                    }
+                    if let Some(a) = render_response_viewer(
+                        &mut cols[1],
+                        &app.proxy_state.inspector_id,
+                        flow.response.as_ref(),
+                        &mut app.proxy_state.resp_view,
+                    ) {
+                        act = Some(a);
+                    }
+                });
+            }
+        }
+        DetailPane::Inspector => {
+            let info = crate::request_actions::inspect_flow(&flow);
+            ScrollArea::vertical()
+                .id_salt(format!("flow_inspector_scroll_{}", flow.id))
+                .show(ui, |ui| {
+                    // JWT section
+                    if !info.jwts.is_empty() {
+                        crate::theme::section_card(ui).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                pill(ui, "JWT DETECTED", crate::theme::PURPLE);
+                                ui.strong(format!("{} JSON Web Token(s)", info.jwts.len()));
+                            });
+                            ui.add_space(4.0);
+                            for jwt in &info.jwts {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&jwt.source).strong().color(ACCENT_CYAN));
+                                    if ui.small_button("Copy Raw").clicked() {
+                                        ui.ctx().copy_text(jwt.raw.clone());
+                                    }
+                                    if ui.small_button("-> Decoder").clicked() {
+                                        act = Some(crate::widgets::InspectorAction::SendToDecoder(jwt.raw.clone()));
+                                    }
+                                });
+                                ui.label(RichText::new(&jwt.decoded).monospace().small());
+                                ui.separator();
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+
+                    // Set-Cookie section
+                    crate::theme::section_card(ui).show(ui, |ui| {
+                        ui.strong(format!("Response Set-Cookie ({})", info.set_cookies.len()));
+                        if info.set_cookies.is_empty() {
+                            ui.label(RichText::new("No Set-Cookie headers in response.").small().color(text_muted(ui)));
+                        } else {
+                            egui::Grid::new(format!("insp_set_cookies_{}", flow.id))
+                                .striped(true)
+                                .num_columns(4)
+                                .spacing([12.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.strong("Name");
+                                    ui.strong("Attributes");
+                                    ui.strong("Scope");
+                                    ui.strong("Value");
+                                    ui.end_row();
+                                    for sc in &info.set_cookies {
+                                        ui.label(RichText::new(&sc.name).monospace().strong());
+                                        ui.horizontal(|ui| {
+                                            mini_badge(ui, if sc.http_only { "HttpOnly" } else { "No HttpOnly" }, if sc.http_only { GREEN } else { AMBER });
+                                            mini_badge(ui, if sc.secure { "Secure" } else { "No Secure" }, if sc.secure { GREEN } else { AMBER });
+                                            if let Some(ss) = &sc.same_site {
+                                                mini_badge(ui, &format!("SameSite={ss}"), ACCENT_CYAN);
+                                            }
+                                        });
+                                        let scope = format!(
+                                            "{}{}",
+                                            sc.domain.as_deref().unwrap_or(""),
+                                            sc.path.as_deref().unwrap_or("/")
+                                        );
+                                        ui.label(RichText::new(scope).monospace().small().color(text_muted(ui)));
+                                        let preview: String = sc.value.chars().take(48).collect();
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(preview).monospace().small());
+                                            if ui.small_button("Decode").clicked() {
+                                                act = Some(crate::widgets::InspectorAction::SendToDecoder(sc.value.clone()));
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Request Cookies section
+                    crate::theme::section_card(ui).show(ui, |ui| {
+                        ui.strong(format!("Request Cookies ({})", info.request_cookies.len()));
+                        if info.request_cookies.is_empty() {
+                            ui.label(RichText::new("No Cookie header sent with request.").small().color(text_muted(ui)));
+                        } else {
+                            egui::Grid::new(format!("insp_req_cookies_{}", flow.id))
+                                .striped(true)
+                                .num_columns(3)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    for (ck, cv) in &info.request_cookies {
+                                        ui.label(RichText::new(ck).monospace().strong());
+                                        let preview: String = cv.chars().take(72).collect();
+                                        ui.label(RichText::new(preview).monospace().small());
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Copy").clicked() {
+                                                ui.ctx().copy_text(cv.clone());
+                                            }
+                                            if ui.small_button("Decode").clicked() {
+                                                act = Some(crate::widgets::InspectorAction::SendToDecoder(cv.clone()));
+                                            }
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    // Response HTTP Headers Check
+                    if !info.header_checks.is_empty() {
+                        crate::theme::section_card(ui).show(ui, |ui| {
+                            ui.strong("Response Header Overview");
+                            egui::Grid::new(format!("insp_sec_hdrs_{}", flow.id))
+                                .striped(true)
+                                .num_columns(3)
+                                .spacing([12.0, 5.0])
+                                .show(ui, |ui| {
+                                    for item in &info.header_checks {
+                                        let (badge_txt, badge_col) = match item.level {
+                                            crate::request_actions::HeaderAuditLevel::Good => ("OK", GREEN),
+                                            crate::request_actions::HeaderAuditLevel::Warn => ("CHECK", AMBER),
+                                            crate::request_actions::HeaderAuditLevel::Missing => ("MISSING", text_muted(ui)),
+                                        };
+                                        mini_badge(ui, badge_txt, badge_col);
+                                        ui.label(RichText::new(item.name).monospace().strong())
+                                            .on_hover_text(item.note);
+                                        let val_txt = item
+                                            .value
+                                            .as_deref()
+                                            .map(|v| v.chars().take(90).collect::<String>())
+                                            .unwrap_or_else(|| item.note.to_string());
+                                        ui.label(RichText::new(val_txt).small().monospace().color(text_muted(ui)));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                });
         }
         DetailPane::WebSockets => {
             ScrollArea::vertical().show(ui, |ui| {
@@ -1763,11 +2120,12 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
                         .engine
                         .annotate_flow(flow.id, tags, app.proxy_state.notes_buf.clone(), flow.highlight.clone());
                     app.proxy_state.reload_selected_flow(&app.engine, flow.id);
+                    app.notify("Flow annotations saved.");
                 }
             });
             ui.add(
                 TextEdit::multiline(&mut app.proxy_state.notes_buf)
-                    .hint_text("Write bug bounty notes, auth observations, or parameter behavior here...")
+                    .hint_text("Write notes, auth observations, or parameter behavior here...")
                     .desired_width(f32::INFINITY)
                     .desired_rows(8),
             );
@@ -1777,74 +2135,244 @@ fn show_flow_detail(app: &mut VexorApp, ui: &mut Ui) {
     app.handle_inspector_action(act);
 }
 
+#[derive(Clone)]
+enum SiteMapAction {
+    FilterHost(String),
+    AddScope(String),
+    ExcludeScope(String),
+}
+
 fn show_sitemap(app: &mut VexorApp, ctx: &Context) {
+    let mut sm_action: Option<SiteMapAction> = None;
+
     egui::SidePanel::left("sitemap_tree_panel")
         .resizable(true)
-        .default_width(360.0)
+        .default_width(340.0)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Hosts & Endpoints");
-                if ui.small_button("Refresh").clicked() {
-                    app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
-                }
+                ui.strong(format!("Hosts & Endpoints ({})", app.proxy_state.sitemap_roots.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Refresh").clicked() {
+                        app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
+                    }
+                });
             });
+            ui.add(
+                TextEdit::singleline(&mut app.proxy_state.sitemap_filter)
+                    .hint_text("Filter hosts or paths…")
+                    .desired_width(f32::INFINITY),
+            );
             ui.separator();
-            ScrollArea::vertical().show(ui, |ui| {
+            let filter_q = app.proxy_state.sitemap_filter.trim().to_ascii_lowercase();
+            ScrollArea::vertical().id_salt("sitemap_tree_scroll").show(ui, |ui| {
                 let roots = app.proxy_state.sitemap_roots.clone();
-                for root in &roots {
-                    render_sitemap_node(ui, root, &mut app.proxy_state.sitemap_selected_flows);
+                if roots.is_empty() {
+                    ui.label(RichText::new("No hosts captured yet.").small().color(text_muted(ui)));
+                } else {
+                    for root in &roots {
+                        if filter_q.is_empty() || sitemap_node_matches(root, &filter_q) {
+                            render_sitemap_node(
+                                ui,
+                                root,
+                                true,
+                                &filter_q,
+                                &mut app.proxy_state.sitemap_selected_flows,
+                                &mut sm_action,
+                            );
+                        }
+                    }
                 }
             });
         });
 
+    if let Some(act) = sm_action {
+        match act {
+            SiteMapAction::FilterHost(h) => {
+                app.proxy_state.subtab = ProxySubTab::History;
+                set_history_query(app, format!("host:{h}"));
+                return;
+            }
+            SiteMapAction::AddScope(h) => {
+                let mut sc = app.engine.settings().scope;
+                if !sc.include.contains(&h) {
+                    sc.include.push(h.clone());
+                    let _ = app.engine.set_scope(sc);
+                    app.notify(format!("Added {h} to Scope."));
+                }
+            }
+            SiteMapAction::ExcludeScope(h) => {
+                let mut sc = app.engine.settings().scope;
+                if !sc.exclude.contains(&h) {
+                    sc.exclude.push(h.clone());
+                    let _ = app.engine.set_scope(sc);
+                    app.notify(format!("Excluded {h} from Scope."));
+                }
+            }
+        }
+    }
+
+    // Inline Request / Response preview panel when a SiteMap flow is selected
+    let mut inspector_act = None;
+    if let Some(preview) = app.proxy_state.sitemap_preview_flow.clone() {
+        egui::TopBottomPanel::bottom("sitemap_flow_preview")
+            .resizable(true)
+            .default_height(300.0)
+            .min_height(160.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("#{} {} {}", preview.id, preview.request.method, preview.request.url()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✕ Close").clicked() {
+                            app.proxy_state.sitemap_preview_flow = None;
+                        }
+                        if ui.small_button("-> Intruder").clicked() {
+                            app.send_flow_to_intruder(preview.id);
+                        }
+                        if ui.small_button(RichText::new("-> Repeater").color(crate::theme::accent(ui))).clicked() {
+                            app.send_flow_to_repeater(preview.id);
+                        }
+                    });
+                });
+                ui.separator();
+                let h = ui.available_height();
+                let salt = format!("sm_prev_{}", preview.id);
+                ui.columns(2, |cols| {
+                    cols[0].set_min_height(h);
+                    cols[1].set_min_height(h);
+                    if let Some(a) = render_request_viewer(&mut cols[0], &salt, &preview.request, &mut app.proxy_state.sitemap_req_view) {
+                        inspector_act = Some(a);
+                    }
+                    if let Some(a) = render_response_viewer(&mut cols[1], &salt, preview.response.as_ref(), &mut app.proxy_state.sitemap_resp_view) {
+                        inspector_act = Some(a);
+                    }
+                });
+            });
+    }
+    app.handle_inspector_action(inspector_act);
+
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.strong(format!("Selected Endpoint Flows ({})", app.proxy_state.sitemap_selected_flows.len()));
+        ui.horizontal(|ui| {
+            ui.strong(format!("Endpoint Flows ({})", app.proxy_state.sitemap_selected_flows.len()));
+            ui.label(RichText::new("Click any row to preview inline, or send directly to Repeater / Intruder.").small().color(text_muted(ui)));
+        });
         ui.separator();
         let mut jump = None;
-        ScrollArea::vertical().show(ui, |ui| {
+        let mut to_repeater = None;
+        let mut to_intruder = None;
+        let mut select_preview: Option<Flow> = None;
+        let preview_id = app.proxy_state.sitemap_preview_flow.as_ref().map(|f| f.id);
+        let dark = is_dark(ui);
+
+        ScrollArea::vertical().id_salt("sitemap_flows_scroll").show(ui, |ui| {
+            if app.proxy_state.sitemap_selected_flows.is_empty() {
+                ui.add_space(24.0);
+                ui.label(RichText::new("Select an endpoint in the Site Map tree on the left.").color(text_muted(ui)));
+            }
             for fid in &app.proxy_state.sitemap_selected_flows {
                 if let Ok(Some(f)) = app.engine.get_flow(*fid) {
+                    let is_sel = preview_id == Some(f.id);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("#{}", f.id)).monospace().color(TEXT_MUTED));
-                        ui.label(RichText::new(&f.request.method).color(method_color(&f.request.method)).strong().monospace());
+                        mini_badge(ui, &f.request.method, method_color_for(&f.request.method, dark));
                         if let Some(r) = &f.response {
-                            pill(ui, &r.status.to_string(), status_color(Some(r.status)));
+                            mini_badge(ui, &r.status.to_string(), status_color_for(Some(r.status), dark));
                         }
-                        ui.label(RichText::new(f.request.url()).monospace());
-                        if ui.small_button("Inspect in History").clicked() {
-                            jump = Some(f.id);
+                        if ui
+                            .selectable_label(is_sel, RichText::new(format!("#{} {}", f.id, f.request.url())).monospace())
+                            .clicked()
+                        {
+                            select_preview = Some(f.clone());
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("History").clicked() {
+                                jump = Some(f.id);
+                            }
+                            if ui.small_button("Intruder").clicked() {
+                                to_intruder = Some(f.id);
+                            }
+                            if ui.small_button(RichText::new("Repeater").color(crate::theme::accent(ui))).clicked() {
+                                to_repeater = Some(f.id);
+                            }
+                        });
                     });
                 }
             }
         });
+        if let Some(f) = select_preview {
+            app.proxy_state.sitemap_preview_flow = Some(Arc::new(f));
+        }
         if let Some(id) = jump {
             app.jump_to_flow(id);
+        }
+        if let Some(id) = to_repeater {
+            app.send_flow_to_repeater(id);
+        }
+        if let Some(id) = to_intruder {
+            app.send_flow_to_intruder(id);
         }
     });
 }
 
-fn render_sitemap_node(ui: &mut Ui, node: &SiteMapNode, selected: &mut Vec<FlowId>) {
+fn sitemap_node_matches(node: &SiteMapNode, q: &str) -> bool {
+    if node.name.to_ascii_lowercase().contains(q) || node.path.to_ascii_lowercase().contains(q) {
+        return true;
+    }
+    node.children.values().any(|child| sitemap_node_matches(child, q))
+}
+
+fn render_sitemap_node(
+    ui: &mut Ui,
+    node: &SiteMapNode,
+    is_root: bool,
+    filter_q: &str,
+    selected: &mut Vec<FlowId>,
+    action: &mut Option<SiteMapAction>,
+) {
     let methods: Vec<&str> = node.methods.iter().map(|s| s.as_str()).collect();
     let badge = if methods.is_empty() {
         format!("{} ({})", node.name, node.count)
     } else {
         format!("{} [{}] ({})", node.name, methods.join(","), node.count)
     };
+    let add_host_menu = |resp: &egui::Response, action: &mut Option<SiteMapAction>| {
+        if is_root {
+            let host = &node.name;
+            resp.context_menu(|ui| {
+                ui.label(RichText::new(host).strong().monospace());
+                ui.separator();
+                if ui.button(format!("Filter host:{host} in History")).clicked() {
+                    *action = Some(SiteMapAction::FilterHost(host.clone()));
+                    ui.close_menu();
+                }
+                if ui.button(format!("Add {host} to Scope")).clicked() {
+                    *action = Some(SiteMapAction::AddScope(host.clone()));
+                    ui.close_menu();
+                }
+                if ui.button(format!("Exclude {host} from Scope")).clicked() {
+                    *action = Some(SiteMapAction::ExcludeScope(host.clone()));
+                    ui.close_menu();
+                }
+            });
+        }
+    };
     if node.children.is_empty() {
-        if ui.selectable_label(!node.flow_ids.is_empty() && *selected == node.flow_ids, badge).clicked() {
+        let resp = ui.selectable_label(!node.flow_ids.is_empty() && *selected == node.flow_ids, badge);
+        if resp.clicked() {
             *selected = node.flow_ids.clone();
         }
+        add_host_menu(&resp, action);
     } else {
-        let header = egui::CollapsingHeader::new(badge).default_open(node.path == "/");
+        let header = egui::CollapsingHeader::new(badge).default_open(node.path == "/" || !filter_q.is_empty());
         let resp = header.show(ui, |ui| {
             for child in node.children.values() {
-                render_sitemap_node(ui, child, selected);
+                if filter_q.is_empty() || sitemap_node_matches(child, filter_q) {
+                    render_sitemap_node(ui, child, false, filter_q, selected, action);
+                }
             }
         });
         if resp.header_response.clicked() && !node.flow_ids.is_empty() {
             *selected = node.flow_ids.clone();
         }
+        add_host_menu(&resp.header_response, action);
     }
 }
 
@@ -1855,10 +2383,11 @@ fn show_match_replace(app: &mut VexorApp, ctx: &Context) {
         ui.separator();
 
         // Preset buttons
-        ui.horizontal(|ui| {
-            ui.label("Presets:");
+        let mut added_preset: Option<MatchReplaceRule> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Quick Presets:").small().strong().color(text_muted(ui)));
             if ui.small_button("+ Strip CSP").clicked() {
-                app.proxy_state.mr_rules.push(MatchReplaceRule {
+                added_preset = Some(MatchReplaceRule {
                     enabled: true,
                     target: "resp_header".into(),
                     pattern: "^(?i)content-security-policy:.*$".into(),
@@ -1866,10 +2395,39 @@ fn show_match_replace(app: &mut VexorApp, ctx: &Context) {
                     regex: true,
                     comment: "Remove Content-Security-Policy response header".into(),
                 });
-                let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            }
+            if ui.small_button("+ Remove HSTS").clicked() {
+                added_preset = Some(MatchReplaceRule {
+                    enabled: true,
+                    target: "resp_header".into(),
+                    pattern: "^(?i)strict-transport-security:.*$".into(),
+                    replace: String::new(),
+                    regex: true,
+                    comment: "Remove Strict-Transport-Security header".into(),
+                });
+            }
+            if ui.small_button("+ Force CORS *").clicked() {
+                added_preset = Some(MatchReplaceRule {
+                    enabled: true,
+                    target: "resp_header".into(),
+                    pattern: String::new(),
+                    replace: "Access-Control-Allow-Origin: *".into(),
+                    regex: false,
+                    comment: "Append permissive CORS response header".into(),
+                });
+            }
+            if ui.small_button("+ Disable Cache").clicked() {
+                added_preset = Some(MatchReplaceRule {
+                    enabled: true,
+                    target: "req_header".into(),
+                    pattern: "^(?i)(if-none-match|if-modified-since):.*$".into(),
+                    replace: String::new(),
+                    regex: true,
+                    comment: "Strip conditional caching headers from requests".into(),
+                });
             }
             if ui.small_button("+ X-Forwarded-For: 127.0.0.1").clicked() {
-                app.proxy_state.mr_rules.push(MatchReplaceRule {
+                added_preset = Some(MatchReplaceRule {
                     enabled: true,
                     target: "req_header".into(),
                     pattern: String::new(),
@@ -1877,9 +2435,24 @@ fn show_match_replace(app: &mut VexorApp, ctx: &Context) {
                     regex: false,
                     comment: "Append X-Forwarded-For header".into(),
                 });
-                let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            }
+            if ui.small_button("+ Mobile User-Agent").clicked() {
+                added_preset = Some(MatchReplaceRule {
+                    enabled: true,
+                    target: "req_header".into(),
+                    pattern: "^(?i)user-agent:.*$".into(),
+                    replace: "User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15".into(),
+                    regex: true,
+                    comment: "Emulate iOS Safari mobile User-Agent".into(),
+                });
             }
         });
+        if let Some(rule) = added_preset {
+            let comment = rule.comment.clone();
+            app.proxy_state.mr_rules.push(rule);
+            let _ = app.engine.set_match_replace(app.proxy_state.mr_rules.clone());
+            app.notify(format!("Added rule: {comment}"));
+        }
         ui.separator();
 
         // Add rule form

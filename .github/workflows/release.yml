@@ -161,6 +161,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            dpkg-dev desktop-file-utils libglib2.0-bin \
             libxkbcommon-dev \
             libwayland-dev \
             libgl1-mesa-dev \
@@ -198,6 +199,38 @@ jobs:
           if (Test-Path README.md) { Copy-Item README.md "$stage\" }
           if (Test-Path LICENSE) { Copy-Item LICENSE "$stage\" }
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\$stage.zip"
+
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release"
+          bash packaging/macos/package.sh "$bin/vexor-gui" "$bin/vexor" "${RELEASE_TAG#v}" \
+            "dist/vexor-${RELEASE_TAG}-${{ matrix.target }}.app.zip"
+          if [[ "${{ matrix.target }}" == "$(rustc -vV | sed -n 's/^host: //p')" ]]; then
+            bash packaging/macos/smoke.sh "$bin/vexor-gui" "$bin/vexor" "${RELEASE_TAG#v}"
+          fi
+
+      - name: Package and verify Debian desktop application
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release"
+          bash packaging/linux/build-deb.sh "$RELEASE_TAG" "$bin" "$PWD/dist"
+          bash packaging/linux/smoke.sh "$bin" dist/*.deb
+
+      - name: Package and verify Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --tool-path "$env:RUNNER_TEMP\vexor-wix" wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msi = "dist/vexor-$env:RELEASE_TAG-${{ matrix.target }}.msi"
+          $previous = "$env:RUNNER_TEMP\previous-vexor.msi"
+          $build = @{ BinDir = "target/${{ matrix.target }}/release"; Wix = "$env:RUNNER_TEMP\vexor-wix\wix.exe" }
+          ./packaging/windows/build-msi.ps1 @build -Version "0.0.0-beta.0" -Output $previous
+          ./packaging/windows/build-msi.ps1 @build -Version ($env:RELEASE_TAG.Substring(1)) -Output $msi
+          ./packaging/windows/test-msi.ps1 -Msi $msi -PreviousMsi $previous
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

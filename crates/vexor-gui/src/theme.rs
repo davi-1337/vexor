@@ -20,16 +20,29 @@ pub const TEXT_MUTED: Color32 = Color32::from_rgb(122, 134, 158);
 pub enum ThemePreset {
     Light,
     Dark,
+    Carbon,
     Midnight,
+    Nord,
     Custom,
 }
 
 impl ThemePreset {
+    pub const ALL: &'static [ThemePreset] = &[
+        Self::Light,
+        Self::Dark,
+        Self::Carbon,
+        Self::Midnight,
+        Self::Nord,
+        Self::Custom,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
+            Self::Carbon => "Carbon",
             Self::Midnight => "Midnight",
+            Self::Nord => "Nord",
             Self::Custom => "Custom",
         }
     }
@@ -101,6 +114,8 @@ pub struct ThemeSettings {
     pub vql_autocomplete: bool,
     #[serde(default = "default_search_presets")]
     pub search_presets: Vec<SearchPreset>,
+    #[serde(default)]
+    pub history_split_right: bool,
 }
 
 impl Default for ThemeSettings {
@@ -112,6 +127,7 @@ impl Default for ThemeSettings {
             tab_order: Vec::new(),
             vql_autocomplete: true,
             search_presets: default_search_presets(),
+            history_split_right: false,
         }
     }
 }
@@ -159,6 +175,15 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
                 text: [232, 237, 246],
             },
         ),
+        ThemePreset::Carbon => (
+            true,
+            CustomTheme {
+                accent: [255, 114, 76],
+                background: [17, 18, 20],
+                panel: [24, 25, 29],
+                text: [238, 240, 244],
+            },
+        ),
         ThemePreset::Midnight => (
             true,
             CustomTheme {
@@ -166,6 +191,15 @@ pub fn apply_theme(ctx: &Context, settings: &ThemeSettings) {
                 background: [12, 17, 30],
                 panel: [18, 25, 43],
                 text: [226, 236, 250],
+            },
+        ),
+        ThemePreset::Nord => (
+            true,
+            CustomTheme {
+                accent: [136, 192, 208],
+                background: [36, 41, 51],
+                panel: [46, 52, 64],
+                text: [236, 239, 244],
             },
         ),
         ThemePreset::Custom => {
@@ -386,4 +420,57 @@ pub fn mini_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(color).size(11.0).monospace().strong());
         });
+}
+
+/// Interactive toggleable filter chip with active accent styling.
+pub fn filter_chip(ui: &mut egui::Ui, label: &str, active: bool, color: Color32) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 48 } else { 32 })
+    } else {
+        ui.visuals().widgets.inactive.bg_fill
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, color)
+    } else {
+        Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color)
+    };
+    let txt_col = if active { color } else { ui.visuals().text_color() };
+    let btn = egui::Button::new(egui::RichText::new(label).size(11.5).color(txt_col).strong())
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(12.0))
+        .min_size(egui::vec2(0.0, 22.0));
+    ui.add(btn)
+}
+
+/// Clickable status/action pill (e.g. for status bar shortcuts or inspector actions).
+pub fn clickable_pill(ui: &mut egui::Ui, text: &str, color: Color32, tooltip: &str) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 34 } else { 24 });
+    let stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 120 } else { 100 }),
+    );
+    let resp = ui.add(
+        egui::Button::new(egui::RichText::new(text).size(11.0).color(color).strong())
+            .fill(fill)
+            .stroke(stroke)
+            .rounding(Rounding::same(6.0))
+            .min_size(egui::vec2(0.0, 20.0)),
+    );
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+/// Elevated subtle card container for structured inspector views, setup dialogs, and summaries.
+pub fn section_card(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::none()
+        .fill(ui.visuals().window_fill)
+        .stroke(Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
 }

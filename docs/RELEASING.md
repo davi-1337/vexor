@@ -8,15 +8,16 @@ Vexor uses **branch-driven releases**: pushing any commit to a branch matching `
      - macOS Intel (`x86_64-apple-darwin`)
      - Linux (`x86_64-unknown-linux-gnu`)
      - Windows (`x86_64-pc-windows-msvc`)
-   - Packages `.tar.gz` / `.zip` archives + `SHA256SUMS.txt`.
+   - Packages native desktop assets (`.app.zip` for each Mac architecture, `.deb` for Debian/Ubuntu x64 and a per-user `.msi` for Windows x64) alongside portable archives. `SHA256SUMS.txt` covers all assets.
    - Creates or updates the GitHub Release named `Vexor <branch-name>` pointing to the latest commit on that branch.
    - Any branch containing `alpha`, `beta`, or `rc` (e.g. `v1.0.0-beta.1`) is automatically marked as a **Pre-release**.
 
 2. **crates.io Package Publish (`cargo install vexor-proxy`)** (`.github/workflows/publish-crate.yml`)
    - Runs workspace tests (`cargo test --workspace --exclude vexor-gui`).
-   - If the `CARGO_REGISTRY_TOKEN` GitHub Actions secret is configured, publishes `vexor-core`, `vexor-server`, and `vexor-proxy` in dependency order so users can install via:
+   - If the `CARGO_REGISTRY_TOKEN` GitHub Actions secret is configured, publishes `vexor-core`, `vexor-server`, `vexor-gui` and `vexor-proxy` in dependency order. For releases with desktop support:
      ```bash
-     cargo install vexor-proxy
+     cargo install --locked vexor-proxy vexor-gui --version <release-version>
+     vexor gui --install-app
      ```
    - If `CARGO_REGISTRY_TOKEN` is not configured yet, runs a safe `--dry-run` check without breaking the release.
 

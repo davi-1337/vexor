@@ -32,6 +32,8 @@ A complete tour of Vexor's desktop and proxy capabilities.
 ## 2. Repeater (`Ctrl/Cmd + 2`)
 
 - **Browser-style draggable open tab strip** with color-coded HTTP methods, middle-click to close, and `+` button (`Ctrl/Cmd+T`).
+- **Duplicate tab** (`Ctrl/Cmd+R`) opens the current request, including unsent edits, in the same collection with a fresh history. Nothing is sent.
+- **History → Previous / Next** shows each sent request alongside its response. **Back to draft** keeps unsent edits. **Edit as new tab** keeps both versions; **Restore in this tab…** asks before replacing the draft. Neither sends traffic. Both restore the target and send options; entries saved by older versions use defaults for their recorded protocol.
 - **Persistent Collections** sidebar so closed tabs remain organized and reopenable.
 - **Raw / Escaped / Hex** wire byte views with optional exact line-ending preservation, `Content-Length` toggle, and HTTP/2 support.
 - **Right-click Request Editor** transforms:

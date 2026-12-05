@@ -110,7 +110,7 @@ fn apply_search_selection(ui: &Ui, id: Id, text: &str, active: Option<(usize, us
 
 fn http_code_editor_impl(
     ui: &mut Ui,
-    text: &mut String,
+    text: &mut dyn egui::TextBuffer,
     rows: usize,
     editor_id: Option<Id>,
     search: Option<&regex::Regex>,
@@ -118,10 +118,10 @@ fn http_code_editor_impl(
     focus_active: bool,
 ) -> egui::Response {
     let dark = is_dark(ui);
-    let desired_width = code_content_width(ui, text).max(finite_available_width(ui));
+    let desired_width = code_content_width(ui, text.as_str()).max(finite_available_width(ui));
     if focus_active {
         if let Some(id) = editor_id {
-            apply_search_selection(ui, id, text, active);
+            apply_search_selection(ui, id, text.as_str(), active);
         }
     }
     let mut layouter = move |ui: &Ui, string: &str, wrap_width: f32| {
@@ -153,7 +153,7 @@ pub fn http_code_editor(ui: &mut Ui, text: &mut String, rows: usize) -> egui::Re
 /// of the active match.
 pub fn http_code_editor_searched(
     ui: &mut Ui,
-    text: &mut String,
+    text: &mut dyn egui::TextBuffer,
     rows: usize,
     editor_id: Id,
     search: Option<&regex::Regex>,

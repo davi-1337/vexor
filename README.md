@@ -1,158 +1,170 @@
-# Vexor
+<p align="center"><img src="docs/images/vexor-mark.svg" width="72" height="72" alt="Vexor logo"></p>
+<h1 align="center">Vexor</h1>
+<p align="center">AI-native intercepting web proxy &amp; shared browser workspace in Rust — Burp/Caido ergonomics meets MCP automation.</p>
 
-**Vexor** is a high-performance, AI-native intercepting web proxy and browser controller built in **Rust** on top of **mitmproxy**, featuring a cross-platform **Burp Suite / Caido-style Desktop UI (`egui`)** for macOS, Linux, and Windows, a full **CLI**, and a built-in **MCP Server**.
+<p align="center">
+  <a href="https://github.com/davi-1337/vexor/releases"><img alt="GitHub release, including pre-releases" src="https://img.shields.io/github/v/release/davi-1337/vexor?include_prereleases&amp;label=release"></a>
+  <a href="https://crates.io/crates/vexor-proxy"><img alt="vexor-proxy on crates.io" src="https://img.shields.io/crates/v/vexor-proxy?include_prereleases&amp;label=crates.io"></a>
+  <a href="Cargo.toml"><img alt="Rust 2021 edition" src="https://img.shields.io/badge/Rust-2021-b85b27"></a>
+  <a href="#quickstart"><img alt="macOS, Linux and Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-486581"></a>
+  <a href="https://spdx.org/licenses/MIT.html"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-487b58"></a>
+</p>
 
----
+[![Watch the Vexor product tour in Atlas Notes, a fictional project](docs/media/vexor-tour-preview.webp)](docs/media/vexor-tour.mp4?raw=true)
 
-## Highlights
+<p align="center"><strong><a href="https://github.com/davi-1337/vexor/releases">Download Vexor</a></strong> · <a href="docs/media/vexor-tour.mp4?raw=true">Watch or download the tour (MP4)</a></p>
+<p align="center"><a href="#quickstart">Quickstart</a> · <a href="#features">Features</a> · <a href="#mcp-setup">MCP Setup</a> · <a href="#extensions">Extensions</a> · <a href="#docs">Docs</a></p>
 
-- **MITM HTTP/1.1, HTTP/2 & WebSocket Proxy**: Powered by an embedded `mitmproxy` bridge addon (`vexor_addon.py`) streaming flows over NDJSON with live request/response interception, editing, dropping, wire-level Match & Replace rules, and runtime dynamic ports.
-- **Multiple Isolated Projects**: Switch the live engine between projects from the desktop dropdown or MCP/CLI. Each project has its own SQLite history, scope, findings, Repeater tabs, and `browsers/<profile>/` user-data-dirs.
-- **AI-First Findings**: Findings are concise, operator/AI-authored security reports with Summary, Steps to Reproduce, Impact, and one or more captured reproduction flows. Reports are created only after verification, never generated automatically from traffic.
-- **Shared Human + AI Browser Control**:
-  - Launch multiple isolated **always-headless** Chrome/Chromium instances (`b1`, `b2`, …), rendered only inside Vexor; humans and AI can drive the same browsers simultaneously, without mode handovers.
-  - **Automatic Browser Detection**: Detects Chrome, Chromium, Brave, Edge, Vivaldi, Arc, Opera, and other Chromium-family executables on macOS, Linux, and Windows.
-  - **Per-Project Profiles**: Every browser opens with a project-scoped `user-data-dir`; switch to another saved profile or any custom directory at runtime while keeping dedicated proxy routing.
-  - **Per-Browser Attribution**: Each browser gets its own ephemeral proxy port so every captured request is tagged (`browser:b1`).
-  - **Interactive Live Viewport in Desktop UI**: Watch live CDP screencasts and use mouse, keyboard, scroll, tabs, DOM snapshots, and JS evaluation alongside MCP automation.
-- **VQL (Vexor Query Language)**: Slice HTTP history with host/method/status/source/browser-aware filters (`host:api method:POST source:logger browser:b1 -ext:png`).
-- **Burp-Class Tooling**:
-  - **Proxy**: Filterable, paginated virtualized HTTP history, Intercept Queue, hierarchical Site Map, and Match & Replace rules.
-  - **Repeater & Logger**: Multi-tab byte-exact raw HTTP/1.x replay with Raw, Escaped and Hex byte views, independent CRLF/Content-Length controls, and Safe/Exact Wire modes for request-smuggling and malformed-request testing. `Ctrl/Cmd+F` opens a per-tab find bar across request and response, with case/regex toggles, highlighted active match, `Enter`/`F3` next and `Shift+Enter`/`Shift+F3` previous navigation. Tabs are organized in a searchable, vertically scrollable collection sidebar; closing a tab keeps it saved in its collection. Optional experimental HTTP/2 (ALPN h2 / h2c prior knowledge) is off by default. AI probes can be sent through the Logger without creating tabs; persistent Repeater tabs are reserved for important workflows.
-  - **Intruder**: `Sniper`, `BatteringRam`, `Pitchfork`, and `ClusterBomb` attacks using `§payload§` markers, concurrency controls, and response grep matching.
-  - **Customizable Active Extensions**: Sandboxed JavaScript scanners with editable manifests/source, named AI operations, custom result tabs, and a dedicated **Extension Logging** view isolated from HTTP History. Bundled scanners include **Request Smuggler** (CL.TE/TE.CL/TE.TE, H2.CL differentials, pipeline proof, connection-state checks), **Authorization Matrix** for IDOR/BOLA across roles and object variants, and last-byte synchronized **Race Condition + TOCTOU** testing.
-  - **Decoder & Comparer**: Smart multi-layer decoder (JWT, URL, Base64, Hex, HTML, Unicode, MD5/SHA hashes) and line-level response diffing.
-  - **Themes**: Light theme by default, dark theme, and a persisted custom palette editor.
-- **AI-First Integration**:
-  - **MCP Server** (`vexor mcp`): Attaches automatically to your running Desktop UI or daemon via `~/.vexor/api.json`; exposes projects, browser control, Logger sends, Repeater tabs, findings CRUD, extension operations/jobs, and extension-only logging.
-  - **Agent Skill**: Version-matched operator skill with deep references for browsers, extensions, VQL, MCP, CLI/REST, releases and troubleshooting. Install it from the binary with `vexor skills install`; source copies live in [`skill/SKILL.md`](skill/SKILL.md) and [`.agents/skills/vexor/SKILL.md`](.agents/skills/vexor/SKILL.md).
+## Quickstart
 
----
+**Download the desktop app and CLI.** Choose your platform below. Each [v1.2.0-beta.1 archive](https://github.com/davi-1337/vexor/releases/tag/v1.2.0-beta.1) contains both executables; no Rust toolchain is required.
 
-## Screenshots
+| macOS · Apple Silicon | macOS · Intel | Linux · x86-64 (GNU) | Windows · x64 |
+|:---:|:---:|:---:|:---:|
+| [Download `.tar.gz`][mac-arm] | [Download `.tar.gz`][mac-intel] | [Download `.tar.gz`][linux] | [Download `.zip`][windows] |
 
-### Repeater, collections, and workspace tabs
+[mac-arm]: https://github.com/davi-1337/vexor/releases/download/v1.2.0-beta.1/vexor-v1.2.0-beta.1-aarch64-apple-darwin.tar.gz
+[mac-intel]: https://github.com/davi-1337/vexor/releases/download/v1.2.0-beta.1/vexor-v1.2.0-beta.1-x86_64-apple-darwin.tar.gz
+[linux]: https://github.com/davi-1337/vexor/releases/download/v1.2.0-beta.1/vexor-v1.2.0-beta.1-x86_64-unknown-linux-gnu.tar.gz
+[windows]: https://github.com/davi-1337/vexor/releases/download/v1.2.0-beta.1/vexor-v1.2.0-beta.1-x86_64-pc-windows-msvc.zip
 
-Create empty collections with **+ Collection**. Use the collection header to collapse it, **+** to add a request, or right-click to rename or delete it. Deleting a collection moves its requests, including closed tabs and their histories, to **Default**.
+Before extracting, compare your archive's SHA-256 with [SHA256SUMS.txt](https://github.com/davi-1337/vexor/releases/download/v1.2.0-beta.1/SHA256SUMS.txt). For live capture, install [mitmproxy](https://mitmproxy.org/) so Vexor can find `mitmdump`. Install a Chromium-family browser if you want the managed viewport or offline HTML preview.
 
-**Send** sends only the current request. The menu beside it can select the next open request in the same collection after a successful send; it does not send that request. The response shows the total elapsed time and time to first byte (TTFB) for the selected history entry.
+**macOS / Linux:** Run the first command in the extracted folder. Run the next two in your project directory to give your agent the matching skill and open the desktop app.
 
-In Repeater and HTTP History, scroll **Raw**, **Pretty**, or **Hex** to inspect the entire captured message. **Pretty** formats HTML; **Render** shows the static page in an isolated Chromium preview. Preview does not run page scripts, fetch external assets, or reuse login sessions. The viewer cannot recover bytes beyond the configured capture limit.
-
-![Vexor Repeater workspace with collections and workspace tabs](docs/images/repeater.png)
-
-### Managed browsers with live proxy traffic
-
-A shared human + AI headless browser session with its own proxy port, project profile, live viewport, and browser-attributed flows.
-
-![Vexor managed browser viewport and live proxy traffic](docs/images/browsers.png)
-
----
-
-## Requirements
-
-- **Rust** 1.80+
-- **mitmproxy** (`mitmdump` on `PATH` or `~/.local/bin/mitmdump`, e.g. `uv tool install mitmproxy` or `brew install mitmproxy`)
-- **Chrome / Chromium / Brave / Edge** (for managed browsers and offline HTML Render; not needed for Raw or Pretty)
-
----
-
-## Build & Run
-
-```bash
-# Build release binaries
-cargo build --release
-
-# Launch the cross-platform Desktop UI (starts proxy + local API automatically)
-./target/release/vexor-gui
-# or via the CLI:
-./target/release/vexor gui
-
-# Or run headless as a daemon:
-./target/release/vexor serve --project bugbounty --listen 127.0.0.1:8080
+```sh
+sudo install -m 755 vexor vexor-gui /usr/local/bin/
+vexor skills install
+vexor gui
 ```
 
----
+**Windows:** Extract the ZIP and keep `vexor.exe` and `vexor-gui.exe` together. Open `vexor-gui.exe` to start. To use the CLI and agent skill, add the extracted folder to your user `PATH`, then run `vexor skills install` in your project from a new terminal.
 
-## CLI Usage
+<details>
+<summary>Runtime setup, CLI-only install and building from source</summary>
 
-```bash
-vexor status
-vexor project list
-vexor project switch bugbounty-beta
-vexor flows 'host:example.com status:2xx source:logger -ext:png' --limit 50
-vexor flow 1
-vexor flow 1 --curl
-vexor browser detect
-vexor browser launch --name "UserA" --data-dir user-a --url https://example.com
-vexor browser launch --name "UserB" --data-dir /tmp/user-b --url https://example.com
-vexor browser snapshot b1
-vexor browser data-dir b1 user-b
-vexor http https://api.example.com probe.http
-vexor http https://api.example.com malformed.http --exact
-vexor repeater https://api.example.com req.http --save --name "IDOR check"
-vexor repeater https://api.example.com malformed.http --exact
-vexor repeater https://api.example.com request.http --http2
-vexor logs
-vexor decode smart "JTNDc2NyaXB0JTNFYWxlcnQoMSklM0Mvc2NyaXB0JTNF"
-vexor findings
+**Native desktop packages:** For releases that include a native installer, pick the asset from [GitHub Releases](https://github.com/davi-1337/vexor/releases). The **Vexor** icon opens the GUI.
+
+- **Windows x64:** double-click the `.msi`, then open **Vexor** from Start.
+- **macOS:** extract the `.app.zip` for Apple Silicon (`aarch64`) or Intel (`x86_64`), drag **Vexor.app** to Applications, then double-click it.
+- **Debian / Ubuntu x64:** run `sudo apt install ./<downloaded-file>.deb` with the actual filename, then open **Vexor** from the applications menu.
+
+**Desktop install from this checkout:** run `cargo install --locked --path crates/vexor-gui`, then `vexor-gui --install-app` to register the GUI for your user. Cargo has no post-install hook. Rerun the second command if you move the binary. For releases that publish the desktop crate, replace `--path crates/vexor-gui` with `vexor-gui --version <release-version>`. Install `vexor-proxy` separately for the CLI.
+
+- **Debian / Ubuntu:** `sudo apt update && sudo apt install pipx`, then `pipx install mitmproxy`. Vexor finds `mitmdump` in `~/.local/bin` or on `PATH`.
+- **macOS:** `brew install mitmproxy`. **Windows:** use the [mitmproxy installer](https://mitmproxy.org/). On any platform, set `VEXOR_MITMDUMP` to the full executable path if it isn't detected.
+- **CLI only:** `cargo install vexor-proxy --version 1.2.0-beta.1` installs `vexor` for the CLI, daemon and MCP server, **not** `vexor-gui`. Use `vexor serve` instead of `vexor gui` for a headless session.
+- **From a checkout:** `cargo build --locked --release -p vexor-proxy -p vexor-gui` builds both binaries in `target/release/`. See [build prerequisites](docs/CONTRIBUTING.md) for the stable Rust toolchain and Linux GUI libraries.
+- **Skill location:** `vexor install-skill` (also spelled `vexor skills install`) writes to `.agents/skills/vexor/` in the current directory. Use `--global` to install under `~/.agents/skills/`, or `--target <SKILLS_DIR>` to install under a custom skills root. Add `--force` to replace an existing `vexor/` skill directory.
+
+</details>
+
+## Why Vexor?
+
+You can sign in through the desktop viewport and ask your agent to find the request that followed. It sees the same browser and the same history, without exporting traffic, copying cookies or handing over control.
+
+```text
+You · Desktop ───┐                     ┌─ Managed Chromium: shared tabs and session
+                 ├── One live project ─┤
+Agent · MCP ─────┘                     └─ SQLite: HTTP history, saved requests and findings
 ```
 
----
+Each browser gets its own proxy port, so `browser:b1 status:2xx` shows just that browser's successful requests. Separate projects keep their history, scope and browser profiles apart.
 
-## MCP Configuration
+## Features
 
-Add Vexor to your MCP client configuration (`claude_desktop_config.json`, Cursor, Antigravity, etc.):
+| Module | What you can do |
+| --- | --- |
+| Proxy & HTTP History | Capture HTTP/1.1, HTTP/2 and WebSockets via mitmproxy; filter by host, browser or status with [VQL](skill/references/vql.md). |
+| Intercept | Pause a request or response to edit, forward or drop it. Use Match & Replace for recurring edits. |
+| Repeater & Logger | Keep a request in a named collection to compare successive responses, or send it once through Logger without opening a tab. |
+| Intruder | Vary marked request parameters across a bounded set of inputs and compare the results. |
+| Managed Browsers | Open isolated Chromium profiles in a live viewport. See each browser's traffic alongside the page. |
+| Extensions | Add JavaScript tools, context-menu actions and custom tabs without rebuilding the app. |
+| Decoder & Comparer | Unwrap layered encodings and diff two messages side by side. |
+| Findings | Attach captured flows to a report; jump from a finding back to its request and response. |
+| MCP | Give an agent access to the browser, history and saved requests in the project you already have open. |
+
+### Gallery
+
+These captures follow **Atlas Notes**, a fictional notebook app running in an isolated Vexor project. The token and export data are test fixtures. In the last image, two views show the extension match and the report linked back to flow **#10**.
+
+| HTTP History & Flow Inspector | Managed Browser & live traffic |
+|:---:|:---:|
+| [![VQL-filtered Atlas Notes traffic, decoded JWT and cookie attributes](docs/images/history-inspector.png)](docs/images/history-inspector.png) | [![Atlas Notes in the shared browser with its notebook requests in live traffic](docs/images/atlas-browser.png)](docs/images/atlas-browser.png) |
+| **Repeater: collections & Find** | **Extensions & findings** |
+| [![Repeater collection with Find open in the request editor](docs/images/repeater-find.png)](docs/images/repeater-find.png) | [![Extension workspace and finding with captured evidence](docs/images/extensions-findings.png)](docs/images/extensions-findings.png) |
+
+<details>
+<summary>Inside the request editors</summary>
+
+- Repeater collections keep closed tabs and their histories. **Send** sends only the current request. The menu beside it can select the next open request after a successful send without sending that request.
+- Use **Raw**, **Escaped** or **Hex** to examine request bytes. `Ctrl/Cmd+F` searches the request and response; `F3` and `Shift+F3` move between matches. The response shows elapsed time and time to first byte.
+- Raw replay uses HTTP/1.x by default. Safe and Exact Wire modes control line endings and Content-Length; [experimental HTTP/2](skill/references/http2.md) is opt-in.
+- **Pretty** formats captured content. **Render** previews static HTML in isolated Chromium without running page scripts, fetching external assets or reusing your login. Neither view can recover content beyond the capture limit.
+
+</details>
+
+## MCP setup
+
+Start Vexor first and run `vexor status` to confirm the project you want to share. Add this stdio server to your MCP client. If the client doesn't inherit your shell's `PATH`, use the absolute path to `vexor` (or `vexor.exe`) for `command`.
 
 ```json
 {
   "mcpServers": {
     "vexor": {
-      "command": "/path/to/vexor",
-      "args": ["mcp", "--project", "default"]
+      "command": "vexor",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
----
+The server uses `~/.vexor/api.json` to attach to the running desktop app or daemon. If it can't reach one, it starts a separate embedded engine. To check you're sharing the right session, open a page in a managed browser and ask: *“Which project is open, and what were the last five requests from this browser?”*
 
-## Workspace Layout
+## Extensions
 
-```text
-crates/
-  vexor-core/     Core engine, mitmproxy bridge, SQLite store, VQL, raw HTTP, shared CDP browsers, AI reports
-  vexor-server/   Local REST + WebSocket API server, HTTP client, and MCP stdio server
-  vexor-cli/      `vexor-proxy` crate (`vexor` CLI, headless daemon, and MCP launcher)
-  vexor-gui/      Cross-platform `egui`/`eframe` desktop application (`vexor-gui`)
-docs/             Release & contributor documentation (`docs/RELEASING.md`)
-extensions/       Default JavaScript extensions, manifests and API documentation
-skill/            Portable AI skill & VQL reference
-.agents/skills/   Workspace-discovered AI skill
+Install a tool from the **Extensions** tab or edit a local JavaScript extension. A tool can add a tab, annotate a flow or publish a result. Requests made by extensions appear in **Extension Logging**, separate from ordinary HTTP History, and can be linked as evidence. See the [extension SDK](docs/EXTENSIONS.md) and [bundled extensions](extensions/).
+
+<details>
+<summary>CLI examples</summary>
+
+With the desktop app or `vexor serve` running:
+
+```sh
+vexor status
+vexor project list
+vexor browser list
+vexor flows 'host:example.com status:2xx -ext:png' --limit 10
+vexor flow 1 --curl
+vexor findings
 ```
 
-## Installing via Cargo
+Substitute a flow ID from your own results for `1`. See the [CLI & API reference](skill/references/cli-and-api.md) for the command tree.
 
-Install this pre-release once it is published:
+</details>
 
-```bash
-cargo install vexor-proxy --version 1.0.7-beta.1
-```
+<details>
+<summary>Workspace layout</summary>
 
-After a stable release is published, the version flag is optional:
+| Path | What's there |
+| --- | --- |
+| `crates/vexor-core/` | Proxy bridge, managed browsers, VQL, SQLite storage and extension runtime |
+| `crates/vexor-server/` | Local REST/WebSocket API and MCP stdio server |
+| `crates/vexor-cli/` | The `vexor-proxy` crate; builds the `vexor` executable |
+| `crates/vexor-gui/` | The native `egui` desktop app |
+| `extensions/` | Extension manifests and scripts |
+| `skill/` | Agent skill and operator references |
 
-```bash
-cargo install vexor-proxy
-```
+</details>
 
-Install the version-matched AI skill into the current project:
+## Docs
 
-```bash
-vexor skills install
-```
-
-Use `vexor skills install --global` for `~/.agents/skills`, or `vexor skills install --target /path/to/skills` for an agent-specific skills root. Re-run with `--force` after upgrading the CLI. The installer is self-contained and never reads API tokens.
-
-## Releasing a New Version
-
-Push a new branch matching `v*` (e.g. `v1.0.0-beta.1` or `v1.0.0`) — every commit on a `v*` branch automatically builds cross-platform binaries, creates/updates the GitHub Release, and publishes `vexor-proxy` to crates.io. See [docs/RELEASING.md](docs/RELEASING.md) and [AGENTS.md](AGENTS.md).
+| Guide | Start here to… |
+| --- | --- |
+| [Desktop guide](docs/FEATURES.md) · [VQL reference](skill/references/vql.md) | Learn the workspaces, filters and keyboard shortcuts. |
+| [Browser profiles](skill/references/browser-profiles.md) | Isolate sessions and trace a request to its browser. |
+| [CLI, API & MCP](docs/CLI_API_MCP.md) · [Agent skill](skill/SKILL.md) | Connect a client or work with an agent. |
+| [Extension SDK](docs/EXTENSIONS.md) | Write a plugin or add a custom tab. |
+| [Architecture](docs/ARCHITECTURE.md) · [Tern integration](docs/TERN.md) | Understand the engine or use it from a Tern terminal. |
+| [Contributing](docs/CONTRIBUTING.md) · [Releases](docs/RELEASING.md) · [Troubleshooting](skill/references/troubleshooting.md) | Build from source, package a release or diagnose a connection. |

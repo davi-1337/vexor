@@ -19,6 +19,25 @@ use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 mod skills;
 mod tern;
 
+fn run_gui(install_app: bool, project: Option<&str>) -> Result<()> {
+    let gui_name = format!("vexor-gui{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()?.with_file_name(&gui_name);
+    let mut gui = std::process::Command::new(if sibling.is_file() { sibling } else { gui_name.into() });
+    if install_app {
+        gui.arg("--install-app");
+    } else if let Some(project) = project {
+        gui.arg("--").arg(project);
+    }
+    let status = gui.status().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "vexor-gui not found; install the vexor-gui crate or use a Vexor desktop release"
+        ),
+        _ => err.into(),
+    })?;
+    anyhow::ensure!(status.success(), "vexor-gui exited with {status}");
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]
 struct Cli {
@@ -33,7 +52,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Launch the Vexor desktop GUI application
-    Gui,
+    Gui {
+        /// Register the installed GUI in the current user's applications menu, then exit
+        #[arg(long, conflicts_with = "project")]
+        install_app: bool,
+    },
     /// Open native Vexor dashboard inside Tern (Tern Surface Protocol) with plain-text fallback
     Tern {
         /// Optional initial VQL query for the History tab
@@ -160,6 +183,8 @@ enum Cmd {
     },
     /// Print the mitmproxy CA certificate path
     Ca,
+    /// Install or update the bundled Vexor Agent Skill
+    InstallSkill(skills::InstallOptions),
     /// Install AI agent skills bundled with Vexor
     Skills {
         #[command(subcommand)]
@@ -292,17 +317,7 @@ enum ScopeCmd {
 #[derive(Subcommand)]
 enum SkillsCmd {
     /// Install or update the bundled Vexor Agent Skill
-    Install {
-        /// Install under ~/.agents/skills instead of the current project
-        #[arg(long, conflicts_with = "target")]
-        global: bool,
-        /// Skills root; creates <SKILLS_DIR>/vexor
-        #[arg(long, value_name = "SKILLS_DIR")]
-        target: Option<PathBuf>,
-        /// Replace an existing vexor skill directory
-        #[arg(long)]
-        force: bool,
-    },
+    Install(skills::InstallOptions),
 }
 
 #[tokio::main]
@@ -314,29 +329,18 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    // Skill installation is local-only and must not create or modify Vexor
-    // engine state, so handle it before resolving the active project.
-    if let Cmd::Skills { action } = &cli.cmd {
-        return run_skills(action);
+    // Local installers must not create or modify the active project.
+    if let Cmd::InstallSkill(options) | Cmd::Skills { action: SkillsCmd::Install(options) } = cli.cmd {
+        return run_install_skill(options);
+    }
+    if let Cmd::Gui { install_app } = cli.cmd {
+        return run_gui(install_app, cli.project.as_deref());
     }
 
     let paths = Paths::resolve(None, cli.project.as_deref());
 
     match cli.cmd {
-        Cmd::Gui => {
-            let sibling = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "vexor-gui.exe" } else { "vexor-gui" })));
-            let bin = sibling.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("vexor-gui"));
-            let mut command = std::process::Command::new(bin);
-            if let Some(project) = &cli.project {
-                command.arg(project);
-            }
-            let status = command.status()?;
-            if !status.success() {
-                anyhow::bail!("vexor-gui exited with {status}");
-            }
-        }
+        Cmd::Gui { .. } => unreachable!("gui is handled before engine path resolution"),
         Cmd::Serve { listen, api, no_proxy } => {
             let engine = VexorEngine::open(paths)?;
             if let Some(addr) = listen {
@@ -364,7 +368,7 @@ async fn main() -> Result<()> {
         Cmd::Ca => {
             println!("{}", paths.ca_cert().display());
         }
-        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
+        Cmd::InstallSkill(_) | Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Decode { transform, input } => {
             let t = Transform::parse(&transform)
                 .ok_or_else(|| anyhow::anyhow!("unknown transform; try: smart, url_decode, base64_decode, jwt_decode, sha256"))?;
@@ -389,27 +393,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn run_skills(action: &SkillsCmd) -> Result<()> {
-    match action {
-        SkillsCmd::Install {
-            global,
-            target,
-            force,
-        } => {
-            let report = skills::install(skills::InstallOptions {
-                target: target.clone(),
-                global: *global,
-                force: *force,
-            })?;
-            println!("Installed Vexor skill at {}", report.target.display());
-            println!(
-                "Installed {} files (SKILL.md + {} references).",
-                report.files,
-                report.files.saturating_sub(1)
-            );
-            println!("Restart or reload your agent session if it does not rescan skill directories automatically.");
-        }
-    }
+fn run_install_skill(options: skills::InstallOptions) -> Result<()> {
+    let report = skills::install(options)?;
+    println!("Installed Vexor skill at {}", report.target.display());
+    println!(
+        "Installed {} files (SKILL.md + {} references).",
+        report.files,
+        report.files.saturating_sub(1)
+    );
+    println!("Restart or reload your agent session if it does not rescan skill directories automatically.");
     Ok(())
 }
 
@@ -465,7 +457,7 @@ async fn extension_request_input(
 
 async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
+        Cmd::InstallSkill(_) | Cmd::Skills { .. } => unreachable!("skills are handled before engine path resolution"),
         Cmd::Status => {
             println!("{}", serde_json::to_string_pretty(&c.get("/api/v1/status").await?)?);
         }
@@ -805,7 +797,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Gui | Cmd::Tern { .. } | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
+        Cmd::Gui { .. } | Cmd::Tern { .. } | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
     }
     Ok(())
 }

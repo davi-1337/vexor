@@ -1,7 +1,9 @@
 //! Vexor Desktop App entry point (macOS, Linux, Windows).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod autorepeater;
+mod desktop;
 mod fonts;
 mod html_preview;
 mod icons;
@@ -20,19 +22,33 @@ use vexor_core::VexorEngine;
 use vexor_server::start_api_server;
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let project = match first.as_deref() {
+        Some(arg) if arg == "--install-app" => {
+            anyhow::ensure!(args.next().is_none(), "--install-app takes no arguments");
+            return desktop::install();
+        }
+        Some(arg) if arg == "--" => args.next(),
+        _ => first,
+    };
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
 
-    let project = std::env::args().nth(1);
+    let project = project
+        .as_deref()
+        .map(|name| name.to_str().ok_or_else(|| anyhow::anyhow!("project name must be UTF-8")))
+        .transpose()?;
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?,
     );
 
-    let paths = Paths::resolve(None, project.as_deref());
+    let paths = Paths::resolve(None, project);
     let engine = VexorEngine::open(paths)?;
 
     let (api_handle, startup_err) = rt.block_on(async {
@@ -45,6 +61,7 @@ fn main() -> Result<()> {
     });
 
     let viewport = egui::ViewportBuilder::default()
+        .with_app_id("vexor")
         .with_title(format!("Vexor — [{}]", engine.paths().project))
         .with_icon(icons::window_icon())
         .with_inner_size([1440.0, 900.0])

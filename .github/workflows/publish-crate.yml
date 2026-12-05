@@ -27,7 +27,7 @@ env:
 
 jobs:
   publish:
-    name: Publish vexor-core, vexor-server, and vexor-proxy to crates.io
+    name: Publish CLI and desktop crates to crates.io
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -154,6 +154,10 @@ jobs:
 
           publish_if_needed vexor-server
           wait_for_crate_version vexor-server
+
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+          publish_if_needed vexor-gui
 
           publish_if_needed vexor-proxy
           wait_for_crate_version vexor-proxy

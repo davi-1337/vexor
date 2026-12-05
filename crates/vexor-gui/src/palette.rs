@@ -35,11 +35,16 @@ impl PaletteState {
 #[derive(Clone)]
 enum PaletteAction {
     SwitchTab(MainTab),
+    SwitchProxySubTab(ProxySubTab),
     FocusFilter,
     OpenPatterns,
     ToggleIntercept,
     ToggleProxy,
     NewRepeaterTab,
+    ImportCurl,
+    ExportHar,
+    ToggleHistorySplit,
+    OpenProxySetup,
     RefreshAll,
     SetTheme(ThemePreset),
     ZoomDelta(f32),
@@ -113,6 +118,54 @@ fn build_items(app: &VexorApp) -> Vec<PaletteItem> {
     });
     items.push(PaletteItem {
         category: "Action",
+        title: "Import cURL Command into Repeater".into(),
+        shortcut: String::new(),
+        action: PaletteAction::ImportCurl,
+    });
+    items.push(PaletteItem {
+        category: "Action",
+        title: "Export Visible HTTP History as HAR 1.2".into(),
+        shortcut: String::new(),
+        action: PaletteAction::ExportHar,
+    });
+    items.push(PaletteItem {
+        category: "Action",
+        title: "Open Proxy Setup & Quick Connect Guide".into(),
+        shortcut: String::new(),
+        action: PaletteAction::OpenProxySetup,
+    });
+    items.push(PaletteItem {
+        category: "Proxy",
+        title: "Go to Proxy -> Intercept Queue".into(),
+        shortcut: String::new(),
+        action: PaletteAction::SwitchProxySubTab(ProxySubTab::Intercept),
+    });
+    items.push(PaletteItem {
+        category: "Proxy",
+        title: "Go to Proxy -> HTTP History".into(),
+        shortcut: String::new(),
+        action: PaletteAction::SwitchProxySubTab(ProxySubTab::History),
+    });
+    items.push(PaletteItem {
+        category: "Proxy",
+        title: "Go to Proxy -> Site Map".into(),
+        shortcut: String::new(),
+        action: PaletteAction::SwitchProxySubTab(ProxySubTab::SiteMap),
+    });
+    items.push(PaletteItem {
+        category: "Proxy",
+        title: "Go to Proxy -> Match & Replace".into(),
+        shortcut: String::new(),
+        action: PaletteAction::SwitchProxySubTab(ProxySubTab::MatchReplace),
+    });
+    items.push(PaletteItem {
+        category: "Proxy",
+        title: "Go to Proxy -> AutoRepeater".into(),
+        shortcut: String::new(),
+        action: PaletteAction::SwitchProxySubTab(ProxySubTab::AutoRepeater),
+    });
+    items.push(PaletteItem {
+        category: "Action",
         title: "Refresh History & Findings".into(),
         shortcut: format!("{mod_key}⇧R"),
         action: PaletteAction::RefreshAll,
@@ -138,7 +191,7 @@ fn build_items(app: &VexorApp) -> Vec<PaletteItem> {
     }
 
     // Themes & View
-    for preset in [ThemePreset::Light, ThemePreset::Dark, ThemePreset::Midnight, ThemePreset::Custom] {
+    for &preset in ThemePreset::ALL {
         items.push(PaletteItem {
             category: "Theme",
             title: format!("Switch Theme: {}", preset.label()),
@@ -146,6 +199,16 @@ fn build_items(app: &VexorApp) -> Vec<PaletteItem> {
             action: PaletteAction::SetTheme(preset),
         });
     }
+    items.push(PaletteItem {
+        category: "View",
+        title: if app.theme_settings.history_split_right {
+            "Switch History Layout to Bottom Split".into()
+        } else {
+            "Switch History Layout to Right Side Split".into()
+        },
+        shortcut: String::new(),
+        action: PaletteAction::ToggleHistorySplit,
+    });
     items.push(PaletteItem {
         category: "View",
         title: "Zoom In (Larger UI)".into(),
@@ -407,6 +470,30 @@ fn execute_action(app: &mut VexorApp, ctx: &Context, action: PaletteAction) {
             if is_extensions {
                 app.extensions_state.refresh(&app.engine);
             }
+        }
+        PaletteAction::SwitchProxySubTab(subtab) => {
+            app.tab = MainTab::Proxy;
+            app.proxy_state.subtab = subtab;
+            if subtab == ProxySubTab::SiteMap {
+                app.proxy_state.sitemap_roots = app.engine.sitemap(app.proxy_state.scope_only);
+            } else if subtab == ProxySubTab::Intercept {
+                app.proxy_state.sync_intercept(&app.engine);
+            } else if subtab == ProxySubTab::History {
+                app.proxy_state.refresh_flows(&app.engine);
+            }
+        }
+        PaletteAction::ImportCurl => {
+            app.tab = MainTab::Repeater;
+            app.repeater_state.curl_import_open = true;
+        }
+        PaletteAction::ExportHar => {
+            app.export_visible_flows_har(ctx, false);
+        }
+        PaletteAction::ToggleHistorySplit => {
+            app.toggle_history_split_layout();
+        }
+        PaletteAction::OpenProxySetup => {
+            app.open_proxy_setup();
         }
         PaletteAction::FocusFilter => {
             app.tab = MainTab::Proxy;

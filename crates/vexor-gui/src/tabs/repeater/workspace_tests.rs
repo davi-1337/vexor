@@ -67,6 +67,7 @@ fn collapsed_collection_reveals_filtered_tab_without_reopening_the_group() {
 fn entry(id: &str, body: &str, total: f64, ttfb: Option<f64>) -> RepeaterEntry {
     RepeaterEntry {
         id: id.into(), ts: 0.0, flow_id: None, protocol: WireProtocol::Http1,
+        options: None,
         target: Target::new("127.0.0.1", 80, false), request_raw: String::new(), error: None,
         response: Some(HttpResponse {
             status: 200, reason: "OK".into(), http_version: "HTTP/1.1".into(),
@@ -74,6 +75,68 @@ fn entry(id: &str, body: &str, total: f64, ttfb: Option<f64>) -> RepeaterEntry {
         }),
         elapsed_ms: Some(total), ttfb_ms: ttfb,
     }
+}
+
+fn click(app: &mut VexorApp, ctx: &Context, label: &str) {
+    let output = frame(app, ctx, vec![]);
+    let pos = text_rect(&output, label, false).unwrap_or_else(|| panic!("missing {label}")).center();
+    for pressed in [true, false] {
+        frame(app, ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }]);
+    }
+}
+
+#[test]
+fn shortcut_and_history_keep_drafts_and_sent_versions_independent() {
+    let (_tmp, ctx, mut app) = workspace();
+    let mut tab = app.engine.repeater_tabs().remove(0);
+    let source = tab.id.clone();
+    tab.collection = "Examples".into();
+    let mut sent = entry("record", "saved response", 12.0, None);
+    sent.request_raw = "GET /old HTTP/1.1\r\nHost: localhost\r\n\r\n".into();
+    sent.options = Some(vexor_core::http_raw::SendOptions { timeout_ms: 1234, ..Default::default() });
+    tab.history.push(sent);
+    app.engine.repeater_update_tab(tab).unwrap();
+    app.repeater_state.sync_from_engine(&app.engine);
+    frame(&mut app, &ctx, vec![]);
+    app.repeater_state.tabs[0].request_raw = "unsent edit".into();
+    let shortcut = Event::Key { key: Key::R, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL };
+    frame(&mut app, &ctx, vec![shortcut]);
+    let tabs = app.engine.repeater_tabs();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs[0].request_raw, "unsent edit");
+    assert_eq!(tabs[1].request_raw, "unsent edit");
+    assert_eq!(tabs[1].collection, "Examples");
+    assert_eq!(app.repeater_state.selected_tab.as_ref(), Some(&tabs[1].id));
+    assert!(tabs[1].history.is_empty());
+    app.repeater_state.select(&source);
+    click(&mut app, &ctx, "Previous");
+    let view = frame(&mut app, &ctx, vec![]);
+    for text in ["/old", "saved response", "Send 1 of 1"] {
+        assert!(text_rect(&view, text, false).is_some(), "{text}");
+    }
+    click(&mut app, &ctx, "Next");
+    assert!(app.repeater_state.history_cursor.is_none());
+    assert_eq!(app.repeater_state.tabs[0].request_raw, "unsent edit");
+    click(&mut app, &ctx, "Previous");
+    click(&mut app, &ctx, "Edit as new tab");
+    let tabs = app.engine.repeater_tabs();
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(tabs[0].request_raw, "unsent edit");
+    assert_eq!(tabs[2].request_raw, tabs[0].history[0].request_raw);
+    assert_eq!(tabs[2].target.port, 80);
+    assert_eq!(tabs[2].options.timeout_ms, 1234);
+    assert!(tabs[2].history.is_empty());
+    app.repeater_state.select(&source);
+    click(&mut app, &ctx, "Previous");
+    click(&mut app, &ctx, "Restore in this tab");
+    click(&mut app, &ctx, "Replace draft");
+    let restored = &app.engine.repeater_tabs()[0];
+    assert_eq!(restored.request_raw, tabs[2].request_raw);
+    assert_eq!(restored.options.timeout_ms, 1234);
+    assert_eq!(restored.history.len(), 1);
+    assert!(app.repeater_state.history_cursor.is_none());
 }
 
 #[test]

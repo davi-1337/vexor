@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Vexor">
+  <defs>
+    <linearGradient id="accent" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#f57622"/>
+      <stop offset="1" stop-color="#df5416"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="96" height="96" rx="18" fill="url(#accent)"/>
+  <path d="m25 29 25 45 25-45" fill="none" stroke="white" stroke-width="13.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

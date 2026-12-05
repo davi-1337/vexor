@@ -5,7 +5,7 @@ use egui_extras::{Column, TableBuilder};
 use vexor_core::codec::{smart_decode, Transform};
 use vexor_core::comparer::{diff_lines, DiffKind, DiffSummary};
 use vexor_core::config::Settings;
-use vexor_core::model::{Finding, FlowId, FlowSummary, Severity};
+use vexor_core::model::{Finding, Flow, FlowId, FlowSummary, Severity};
 use vexor_core::VexorEngine;
 
 use crate::app::VexorApp;
@@ -73,10 +73,13 @@ pub struct ToolsState {
     pub decoder_output: String,
     pub decoder_steps: String,
     pub decoder_transform: Transform,
+    pub decoder_chain: Vec<Transform>,
     // Comparer
     pub comp_left: String,
     pub comp_right: String,
     pub comp_diff: Option<DiffSummary>,
+    pub comp_side_by_side: bool,
+    pub comp_only_diffs: bool,
     // Findings
     pub findings: Vec<Finding>,
     pub selected_finding: Option<usize>,
@@ -99,9 +102,12 @@ impl ToolsState {
             decoder_output: String::new(),
             decoder_steps: String::new(),
             decoder_transform: Transform::Smart,
+            decoder_chain: Vec::new(),
             comp_left: String::new(),
             comp_right: String::new(),
             comp_diff: None,
+            comp_side_by_side: false,
+            comp_only_diffs: false,
             findings,
             selected_finding: None,
             findings_min_sev: None,
@@ -132,7 +138,40 @@ impl ToolsState {
             .and_then(|id| self.findings.iter().position(|finding| finding.id == id));
     }
 
+    pub fn open_draft_from_flow(&mut self, engine: &VexorEngine, flow: &Flow) {
+        let mut editor = FindingEditor::draft(engine);
+        editor.host = flow.request.host.clone();
+        editor.path = flow.request.path_only().to_string();
+        editor.title = format!("{} {} {}", flow.request.method, flow.request.host, flow.request.path_only());
+        editor.flow_ids = vec![flow.id];
+        self.finding_editor = Some(editor);
+        self.selected_finding = None;
+    }
+
     pub fn run_decoder(&mut self) {
+        if !self.decoder_chain.is_empty() {
+            let mut cur = self.decoder_input.clone();
+            let mut labels = Vec::with_capacity(self.decoder_chain.len());
+            for step in &self.decoder_chain {
+                labels.push(step.label());
+                if *step == Transform::Smart {
+                    let (_, out) = smart_decode(&cur);
+                    cur = out;
+                } else {
+                    match step.apply(&cur) {
+                        Ok(out) => cur = out,
+                        Err(e) => {
+                            self.decoder_steps = format!("Chain failed at {}: {e}", step.label());
+                            self.decoder_output = format!("Error at {}: {e}", step.label());
+                            return;
+                        }
+                    }
+                }
+            }
+            self.decoder_steps = format!("Pipeline: {}", labels.join(" → "));
+            self.decoder_output = cur;
+            return;
+        }
         if self.decoder_transform == Transform::Smart {
             let (steps, out) = smart_decode(&self.decoder_input);
             self.decoder_steps = if steps.is_empty() {
@@ -159,22 +198,83 @@ pub fn show_decoder(app: &mut VexorApp, ctx: &Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             for t in Transform::ALL {
-                let selected = app.tools.decoder_transform == *t;
+                let selected = app.tools.decoder_chain.is_empty() && app.tools.decoder_transform == *t;
                 if ui.selectable_label(selected, t.label()).clicked() {
                     app.tools.decoder_transform = *t;
+                    app.tools.decoder_chain.clear();
                     app.tools.run_decoder();
                 }
             }
+            ui.separator();
+            ui.menu_button("+ Add Pipeline Step ▾", |ui| {
+                for t in Transform::ALL {
+                    if ui.button(t.label()).clicked() {
+                        app.tools.decoder_chain.push(*t);
+                        app.tools.run_decoder();
+                        ui.close_menu();
+                    }
+                }
+            });
         });
+
+        // Active multi-step transform pipeline strip
+        if !app.tools.decoder_chain.is_empty() {
+            let mut remove_idx = None;
+            let mut clear_chain = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Pipeline:").small().strong().color(crate::theme::accent(ui)));
+                let len = app.tools.decoder_chain.len();
+                for (i, step) in app.tools.decoder_chain.iter().enumerate() {
+                    if ui
+                        .small_button(format!("{} ×", step.label()))
+                        .on_hover_text("Click to remove this step from the pipeline")
+                        .clicked()
+                    {
+                        remove_idx = Some(i);
+                    }
+                    if i + 1 < len {
+                        ui.label(RichText::new("→").color(TEXT_MUTED));
+                    }
+                }
+                if ui.small_button("Clear Pipeline").clicked() {
+                    clear_chain = true;
+                }
+            });
+            if let Some(i) = remove_idx {
+                app.tools.decoder_chain.remove(i);
+                app.tools.run_decoder();
+            } else if clear_chain {
+                app.tools.decoder_chain.clear();
+                app.tools.run_decoder();
+            }
+        }
         ui.separator();
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if !app.tools.decoder_steps.is_empty() {
                 pill(ui, &app.tools.decoder_steps, crate::theme::accent(ui));
             }
+            ui.label(
+                RichText::new(format!(
+                    "In: {} B ({} chars) · Out: {} B ({} chars)",
+                    app.tools.decoder_input.len(),
+                    app.tools.decoder_input.chars().count(),
+                    app.tools.decoder_output.len(),
+                    app.tools.decoder_output.chars().count(),
+                ))
+                .small()
+                .monospace()
+                .color(TEXT_MUTED),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    app.tools.decoder_input.clear();
+                    app.tools.decoder_output.clear();
+                    app.tools.decoder_steps.clear();
+                }
                 if ui.button("Copy Output").clicked() {
                     ui.output_mut(|o| o.copied_text = app.tools.decoder_output.clone());
+                    app.notify("Decoder output copied.");
                 }
                 if crate::icons::icon_button(
                     ui,
@@ -222,10 +322,13 @@ pub fn show_decoder(app: &mut VexorApp, ctx: &Context) {
 
 pub fn show_comparer(app: &mut VexorApp, ctx: &Context) {
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.horizontal(|ui| {
+        let mut load_left_flow: Option<FlowId> = None;
+        let mut load_right_flow: Option<FlowId> = None;
+
+        ui.horizontal_wrapped(|ui| {
             ui.strong("Response / Payload Comparer");
             if ui
-                .add(egui::Button::new(RichText::new("Compare").color(Color32::BLACK).strong()).fill(crate::theme::accent(ui)))
+                .add(egui::Button::new(RichText::new("Compare").color(Color32::WHITE).strong()).fill(crate::theme::accent(ui)))
                 .clicked()
             {
                 app.tools.recompute_diff();
@@ -234,55 +337,183 @@ pub fn show_comparer(app: &mut VexorApp, ctx: &Context) {
                 std::mem::swap(&mut app.tools.comp_left, &mut app.tools.comp_right);
                 app.tools.recompute_diff();
             }
+            if ui.small_button("Clear").clicked() {
+                app.tools.comp_left.clear();
+                app.tools.comp_right.clear();
+                app.tools.comp_diff = None;
+            }
+            ui.separator();
+            ui.selectable_value(&mut app.tools.comp_side_by_side, false, "Unified");
+            ui.selectable_value(&mut app.tools.comp_side_by_side, true, "Side-by-Side");
+            ui.checkbox(&mut app.tools.comp_only_diffs, "Only differences");
             if let Some(d) = &app.tools.comp_diff {
                 pill(ui, &format!("+{} added", d.added), GREEN);
                 pill(ui, &format!("-{} removed", d.removed), RED);
-                ui.label(RichText::new(format!("{} unchanged", d.unchanged)).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("{} unchanged", d.unchanged)).small().color(TEXT_MUTED));
             }
         });
         ui.separator();
 
+        let recent: Vec<(FlowId, String)> = app
+            .proxy_state
+            .flows
+            .iter()
+            .take(30)
+            .map(|f| (f.id, format!("#{} {} {}{}", f.id, f.method, f.host, f.path)))
+            .collect();
+
         ui.columns(2, |cols| {
-            cols[0].label("Left (Baseline)");
+            cols[0].horizontal(|ui| {
+                ui.strong("Left (Baseline)");
+                ui.label(RichText::new(format!("{} B", app.tools.comp_left.len())).small().monospace().color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !recent.is_empty() {
+                        ui.menu_button("Load Flow ▾", |ui| {
+                            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for (fid, label) in &recent {
+                                    let short: String = label.chars().take(58).collect();
+                                    if ui.button(short).clicked() {
+                                        load_left_flow = Some(*fid);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
             if cols[0]
                 .add(
                     TextEdit::multiline(&mut app.tools.comp_left)
                         .font(egui::TextStyle::Monospace)
                         .code_editor()
                         .desired_width(f32::INFINITY)
-                        .desired_rows(11),
+                        .desired_rows(9),
                 )
                 .changed()
             {
                 app.tools.recompute_diff();
             }
 
-            cols[1].label("Right (Modified)");
+            cols[1].horizontal(|ui| {
+                ui.strong("Right (Modified)");
+                ui.label(RichText::new(format!("{} B", app.tools.comp_right.len())).small().monospace().color(TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !recent.is_empty() {
+                        ui.menu_button("Load Flow ▾", |ui| {
+                            ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for (fid, label) in &recent {
+                                    let short: String = label.chars().take(58).collect();
+                                    if ui.button(short).clicked() {
+                                        load_right_flow = Some(*fid);
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
             if cols[1]
                 .add(
                     TextEdit::multiline(&mut app.tools.comp_right)
                         .font(egui::TextStyle::Monospace)
                         .code_editor()
                         .desired_width(f32::INFINITY)
-                        .desired_rows(11),
+                        .desired_rows(9),
                 )
                 .changed()
             {
                 app.tools.recompute_diff();
             }
         });
+
+        let load_flow_raw = |engine: &VexorEngine, fid: FlowId| -> Option<String> {
+            let f = engine.get_flow(fid).ok()??;
+            Some(
+                f.response
+                    .as_ref()
+                    .map(|r| String::from_utf8_lossy(&r.to_raw_decoded()).into_owned())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&f.request.to_raw()).into_owned()),
+            )
+        };
+        if let Some(fid) = load_left_flow {
+            if let Some(raw) = load_flow_raw(&app.engine, fid) {
+                app.tools.comp_left = raw;
+                app.tools.recompute_diff();
+            }
+        }
+        if let Some(fid) = load_right_flow {
+            if let Some(raw) = load_flow_raw(&app.engine, fid) {
+                app.tools.comp_right = raw;
+                app.tools.recompute_diff();
+            }
+        }
+
         ui.separator();
 
         ScrollArea::vertical().id_salt("comparer_diff_scroll").show(ui, |ui| {
-            if let Some(diff) = &app.tools.comp_diff {
+            let Some(diff) = &app.tools.comp_diff else {
+                ui.label(RichText::new("Paste text above or load two captured flows to view line-by-line differences.").color(TEXT_MUTED));
+                return;
+            };
+            let only_diffs = app.tools.comp_only_diffs;
+            if app.tools.comp_side_by_side {
+                let mut left_no = 0usize;
+                let mut right_no = 0usize;
+                egui::Grid::new("comparer_sbs_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 2.0])
+                    .show(ui, |ui| {
+                        for line in &diff.lines {
+                            match line.kind {
+                                DiffKind::Equal => {
+                                    left_no += 1;
+                                    right_no += 1;
+                                    if only_diffs {
+                                        continue;
+                                    }
+                                    ui.label(RichText::new(format!("{left_no:>4}  {}", line.text)).monospace().color(TEXT_MUTED));
+                                    ui.label(RichText::new(format!("{right_no:>4}  {}", line.text)).monospace().color(TEXT_MUTED));
+                                    ui.end_row();
+                                }
+                                DiffKind::Delete => {
+                                    left_no += 1;
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 34))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(format!("{left_no:>4} - {}", line.text)).monospace().color(RED));
+                                        });
+                                    ui.label("");
+                                    ui.end_row();
+                                }
+                                DiffKind::Insert => {
+                                    right_no += 1;
+                                    ui.label("");
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 34))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(format!("{right_no:>4} + {}", line.text)).monospace().color(GREEN));
+                                        });
+                                    ui.end_row();
+                                }
+                            }
+                        }
+                    });
+            } else {
+                let mut line_no = 0usize;
                 for line in &diff.lines {
+                    line_no += 1;
+                    if only_diffs && line.kind == DiffKind::Equal {
+                        continue;
+                    }
                     let (prefix, bg, fg) = match line.kind {
                         DiffKind::Equal => (" ", Color32::TRANSPARENT, TEXT_MUTED),
                         DiffKind::Insert => ("+", Color32::from_rgba_unmultiplied(34, 197, 94, 34), GREEN),
                         DiffKind::Delete => ("-", Color32::from_rgba_unmultiplied(239, 68, 68, 34), RED),
                     };
                     egui::Frame::none().fill(bg).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{prefix} {}", line.text)).monospace().color(fg));
+                        ui.label(RichText::new(format!("{line_no:>4} {prefix} {}", line.text)).monospace().color(fg));
                     });
                 }
             }

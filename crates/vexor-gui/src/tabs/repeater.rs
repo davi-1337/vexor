@@ -109,6 +109,8 @@ pub struct RepeaterTabState {
     tab_filter: String,
     dragging_tab_id: Option<String>,
     find_states: BTreeMap<String, RepeaterFindState>,
+    pub curl_import_open: bool,
+    pub curl_import_buf: String,
 }
 
 impl RepeaterTabState {
@@ -130,10 +132,18 @@ impl RepeaterTabState {
             tab_filter: String::new(),
             dragging_tab_id: None,
             find_states: BTreeMap::new(),
+            curl_import_open: false,
+            curl_import_buf: String::new(),
         }
     }
 
     pub fn sync_from_engine(&mut self, engine: &VexorEngine) {
+        // A completed send can evict the oldest entry. Keep the same exchange,
+        // not whatever happens to occupy its old index after the refresh.
+        let preview = self.selected_tab.as_ref().and_then(|id| {
+            self.tabs.iter().find(|t| t.id == *id)?.history.get(self.history_cursor?)
+                .map(|e| e.id.clone())
+        });
         self.tabs = engine.repeater_tabs();
         let live_tabs: Vec<&str> = self.tabs.iter().map(|tab| tab.id.as_str()).collect();
         self.find_states
@@ -146,6 +156,10 @@ impl RepeaterTabState {
         if !selected_open {
             self.selected_tab = self.tabs.iter().find(|tab| tab.open).map(|tab| tab.id.clone());
         }
+        self.history_cursor = preview.and_then(|entry| {
+            self.tabs.iter().find(|t| Some(&t.id) == self.selected_tab.as_ref())?
+                .history.iter().position(|e| e.id == entry)
+        });
         if let Some(id) = self.selected_tab.clone() {
             self.refresh_sni(&id);
         } else {
@@ -253,6 +267,25 @@ fn collect_matches(regex: &Regex, text: &str) -> Vec<(usize, usize)> {
 fn selected_entry(tab: &RepeaterTab, cursor: Option<usize>) -> Option<&RepeaterEntry> {
     let last = tab.history.len().checked_sub(1)?;
     tab.history.get(cursor.unwrap_or(last).min(last))
+}
+
+fn history_options(entry: &RepeaterEntry) -> vexor_core::http_raw::SendOptions {
+    entry.options.clone().unwrap_or_else(|| vexor_core::http_raw::SendOptions {
+        http2: entry.protocol == vexor_core::http_raw::WireProtocol::Http2,
+        ..Default::default()
+    })
+}
+
+fn editable_copy(tab: &RepeaterTab, cursor: Option<usize>) -> RepeaterTab {
+    let (name, target, raw, options) = match cursor.map(|i| (i, &tab.history[i])) {
+        Some((i, e)) => (format!("{} (send {})", tab.name, i + 1), &e.target, &e.request_raw, history_options(e)),
+        None => (format!("{} (copy)", tab.name), &tab.target, &tab.request_raw, tab.options.clone()),
+    };
+    RepeaterTab {
+        id: uuid::Uuid::new_v4().to_string(), name, open: true,
+        collection: tab.collection.clone(), target: target.clone(),
+        request_raw: raw.clone(), options, history: Vec::new(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -617,6 +650,13 @@ fn show_repeater_tab_strip(app: &mut VexorApp, ui: &mut egui::Ui) {
                 if ui.small_button("+").on_hover_text("New Repeater tab · Ctrl/Cmd+T").clicked() {
                     create_new = true;
                 }
+                if ui
+                    .small_button("Import cURL")
+                    .on_hover_text("Paste any curl command to create a new Repeater tab")
+                    .clicked()
+                {
+                    app.repeater_state.curl_import_open = true;
+                }
             });
         });
 
@@ -672,9 +712,66 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         let mut trigger_send = false;
         let mut save_tab = false;
         let mut open_find = false;
+        let mut duplicate_tab = !app.palette.open
+            && app.repeater_state.collection_editor.is_none()
+            && ctx.input(|i| i.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: Key::R, pressed: true, repeat: false, modifiers, .. }
+                    if (modifiers.command || modifiers.ctrl) && !modifiers.shift && !modifiers.alt
+            ))) && !ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Middle));
+        let state = &mut app.repeater_state;
+        let len = state.tabs[tab_idx].history.len();
+        let before = state.history_cursor;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("History");
+            let pos = state.history_cursor.unwrap_or(len);
+            if ui.add_enabled(pos > 0, egui::Button::new("Previous")).on_hover_text("View the previous sent request and response").clicked() {
+                state.history_cursor = pos.checked_sub(1);
+            }
+            if ui.add_enabled(pos < len, egui::Button::new("Next")).on_hover_text("View the next send, or return to the draft").clicked() {
+                state.history_cursor = (pos + 1 < len).then_some(pos + 1);
+            }
+            if let Some(i) = state.history_cursor {
+                ui.label(format!("Send {} of {len}", i + 1));
+                if ui.button("Back to draft").clicked() { state.history_cursor = None; }
+                ui.menu_button("Restore in this tab…", |ui| {
+                    ui.label(format!("Replace the current draft with send {}?", i + 1));
+                    ui.weak("Use “Edit as new tab” to keep both versions.");
+                    if ui.button("Replace draft").clicked() {
+                        let tab = &mut state.tabs[tab_idx];
+                        let entry = &tab.history[i];
+                        tab.request_raw.clone_from(&entry.request_raw);
+                        tab.target.clone_from(&entry.target);
+                        tab.options = history_options(entry);
+                        state.select(&sel_id);
+                        state.wire_view = None;
+                        save_tab = true;
+                        ui.close_menu();
+                    }
+                });
+            } else {
+                ui.weak(format!("Draft · {len} sent"));
+            }
+            let label = if state.history_cursor.is_some() { "Edit as new tab" } else { "Duplicate tab" };
+            if ui.button(label).on_hover_text("Open an editable copy without sending · Ctrl/Cmd+R").clicked() {
+                duplicate_tab = true;
+            }
+        });
+        // The focused editor is not rendered when entering history, so it
+        // cannot emit lost_focus to save the text currently on screen.
+        save_tab |= before.is_none() && state.history_cursor.is_some();
+        let preview = state.history_cursor;
 
         // Target + Send controls
-        {
+        if let Some(index) = preview {
+            let entry = &app.repeater_state.tabs[tab_idx].history[index];
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Sent request");
+                ui.monospace(entry.target.url_base());
+                if entry.options.is_none() {
+                    ui.weak("Legacy entry: restoring uses default options for the recorded protocol.");
+                }
+            });
+        } else {
             let tab = &mut app.repeater_state.tabs[tab_idx];
             ui.horizontal_wrapped(|ui| {
                 let ready = app.repeater_state.pending_send.is_none();
@@ -712,42 +809,12 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 }
 
                 ui.separator();
-                ui.label("Name:");
-                if ui.add(TextEdit::singleline(&mut tab.name).desired_width(110.0)).lost_focus() {
-                    save_tab = true;
-                }
-                ui.label("Collection:");
-                if ui
-                    .add(
-                        TextEdit::singleline(&mut tab.collection)
-                            .desired_width(110.0)
-                            .hint_text(DEFAULT_COLLECTION),
-                    )
-                    .on_hover_text("Type a collection name to create it or move this tab; right-click a tab to move it")
-                    .lost_focus()
-                {
-                    tab.collection = normalize_collection(&tab.collection);
-                    save_tab = true;
-                }
-                ui.menu_button("▾", |ui| {
-                    for group in &app.repeater_state.collections {
-                        let name = &group.name;
-                        if ui.selectable_label(name.as_str() == tab.collection.as_str(), name).clicked() {
-                            tab.collection = name.clone();
-                            save_tab = true;
-                            ui.close_menu();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Choose an existing collection");
                 ui.label("Host:");
-                if ui.add(TextEdit::singleline(&mut tab.target.host).desired_width(180.0).font(egui::TextStyle::Monospace)).lost_focus() {
+                if ui.add(TextEdit::singleline(&mut tab.target.host).desired_width(175.0).font(egui::TextStyle::Monospace)).lost_focus() {
                     save_tab = true;
                 }
-                ui.label("Port:");
                 let mut port_val = tab.target.port as u32;
-                if ui.add(egui::DragValue::new(&mut port_val).range(1..=65535)).changed() {
+                if ui.add(egui::DragValue::new(&mut port_val).range(1..=65535).prefix(":")).changed() {
                     tab.target.port = port_val as u16;
                     save_tab = true;
                 }
@@ -759,77 +826,104 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     }
                     save_tab = true;
                 }
-                ui.separator();
-                if ui
-                    .checkbox(&mut tab.options.http2, "HTTP/2 (experimental)")
-                    .on_hover_text("Use ALPN h2 over TLS or h2c prior knowledge on cleartext. Off by default. HTTP/2 mode converts headers; Exact Wire line-ending controls do not apply.")
-                    .changed()
-                {
-                    save_tab = true;
-                }
-                if tab.options.http2 {
-                    pill(ui, "H2 EXPERIMENTAL", PURPLE);
-                }
-                if ui
-                    .checkbox(&mut tab.options.normalize_line_endings, "Normalize CRLF")
-                    .on_hover_text("HTTP/1.1 only: rebuild request headers with CRLF. Ignored in HTTP/2 mode.")
-                    .changed()
-                {
-                    save_tab = true;
-                }
-                if ui
-                    .checkbox(&mut tab.options.update_content_length, "Recalculate Content-Length")
-                    .on_hover_text("Update Content-Length automatically. Disable to keep a wrong, duplicate, or missing length for wire-level testing.")
-                    .changed()
-                {
-                    save_tab = true;
-                }
-                if ui.small_button("Safe auto").on_hover_text("Normalize CRLF and recalculate Content-Length").clicked() {
-                    tab.options.normalize_line_endings = true;
-                    tab.options.update_content_length = true;
-                    save_tab = true;
-                }
-                if ui
-                    .small_button(RichText::new("Exact wire").color(AMBER))
-                    .on_hover_text("Send exactly the bytes in the editor: no CRLF rewrite, no Content-Length recalculation")
-                    .clicked()
-                {
-                    tab.options.normalize_line_endings = false;
-                    tab.options.update_content_length = false;
-                    save_tab = true;
-                }
-                if !tab.options.normalize_line_endings && !tab.options.update_content_length {
-                    pill(ui, "EXACT BYTES", AMBER);
-                } else if !tab.options.normalize_line_endings || !tab.options.update_content_length {
-                    pill(ui, "MUTATION MODE", AMBER);
-                }
-                ui.label("SNI:");
-                if ui
-                    .add(TextEdit::singleline(&mut app.repeater_state.sni_buf).hint_text("(optional)").desired_width(110.0))
-                    .changed()
-                {
-                    tab.options.sni = if app.repeater_state.sni_buf.trim().is_empty() {
-                        None
-                    } else {
-                        Some(app.repeater_state.sni_buf.trim().to_string())
-                    };
-                    save_tab = true;
-                }
 
-                // History stepper
-                if !tab.history.is_empty() {
-                    let len = tab.history.len();
-                    let cur = app.repeater_state.history_cursor.unwrap_or(len - 1).min(len - 1);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(cur + 1 < len, egui::Button::new("▶")).clicked() {
-                            app.repeater_state.history_cursor = Some(cur + 1);
-                        }
-                        ui.label(RichText::new(format!("{}/{len}", cur + 1)).color(TEXT_MUTED).small());
-                        if ui.add_enabled(cur > 0, egui::Button::new("◀")).clicked() {
-                            app.repeater_state.history_cursor = Some(cur - 1);
+                // Compact Options & Wire Controls popover (keeps toolbar clean & single-row!)
+                ui.menu_button("Options ▾", |ui| {
+                    ui.set_min_width(290.0);
+                    ui.strong("Tab Metadata");
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        if ui.add(TextEdit::singleline(&mut tab.name).desired_width(190.0)).lost_focus() {
+                            save_tab = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Collection:");
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut tab.collection)
+                                    .desired_width(135.0)
+                                    .hint_text(DEFAULT_COLLECTION),
+                            )
+                            .lost_focus()
+                        {
+                            tab.collection = normalize_collection(&tab.collection);
+                            save_tab = true;
+                        }
+                        ui.menu_button("▾", |ui| {
+                            for group in &app.repeater_state.collections {
+                                let name = &group.name;
+                                if ui.selectable_label(name.as_str() == tab.collection.as_str(), name).clicked() {
+                                    tab.collection = name.clone();
+                                    save_tab = true;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.strong("Protocol & Wire Options");
+                    if ui
+                        .checkbox(&mut tab.options.http2, "HTTP/2 (experimental)")
+                        .on_hover_text("Use ALPN h2 over TLS or h2c prior knowledge on cleartext.")
+                        .changed()
+                    {
+                        save_tab = true;
+                    }
+                    if ui
+                        .checkbox(&mut tab.options.normalize_line_endings, "Normalize CRLF")
+                        .on_hover_text("HTTP/1.1 only: rebuild request headers with CRLF.")
+                        .changed()
+                    {
+                        save_tab = true;
+                    }
+                    if ui
+                        .checkbox(&mut tab.options.update_content_length, "Recalculate Content-Length")
+                        .on_hover_text("Update Content-Length automatically. Disable for wire-level tests.")
+                        .changed()
+                    {
+                        save_tab = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Safe auto").clicked() {
+                            tab.options.normalize_line_endings = true;
+                            tab.options.update_content_length = true;
+                            save_tab = true;
+                        }
+                        if ui.small_button(RichText::new("Exact wire").color(AMBER)).clicked() {
+                            tab.options.normalize_line_endings = false;
+                            tab.options.update_content_length = false;
+                            save_tab = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("TLS SNI:");
+                        if ui
+                            .add(TextEdit::singleline(&mut app.repeater_state.sni_buf).hint_text("(optional)").desired_width(160.0))
+                            .changed()
+                        {
+                            tab.options.sni = if app.repeater_state.sni_buf.trim().is_empty() {
+                                None
+                            } else {
+                                Some(app.repeater_state.sni_buf.trim().to_string())
+                            };
+                            save_tab = true;
+                        }
+                    });
+                });
+
+                if tab.options.http2 {
+                    pill(ui, "H2", PURPLE);
                 }
+                if !tab.options.normalize_line_endings && !tab.options.update_content_length {
+                    pill(ui, "EXACT WIRE", AMBER);
+                } else if !tab.options.normalize_line_endings || !tab.options.update_content_length {
+                    pill(ui, "CUSTOM WIRE", AMBER);
+                }
+                if tab.options.sni.is_some() {
+                    pill(ui, "SNI", crate::theme::ACCENT_CYAN);
+                }
+
             });
         }
 
@@ -844,9 +938,13 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
         let state = &mut app.repeater_state;
         let find_view = if let Some(find) = state.find_states.get_mut(&sel_id).filter(|find| find.open) {
             let tab = &state.tabs[tab_idx];
-            let request_text = match state.request_view {
-                RequestByteView::Raw => tab.request_raw.as_str(),
-                view => &WireView::get(&mut state.wire_view, tab, view).text,
+            let request_text = if let Some(index) = preview {
+                tab.history[index].request_raw.as_str()
+            } else {
+                match state.request_view {
+                    RequestByteView::Raw => tab.request_raw.as_str(),
+                    view => &WireView::get(&mut state.wire_view, tab, view).text,
+                }
             };
             let response_text = selected_entry(tab, state.history_cursor).and_then(|entry| {
                 cached_response_text(ctx, &entry.id, entry.response.as_ref()?, state.resp_view)
@@ -871,7 +969,16 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
             cols[0].set_min_height(pane_height);
             cols[1].set_min_height(pane_height);
             // Left: Raw / Escaped / Hex request
-            {
+            if let Some(index) = preview {
+                let entry = &app.repeater_state.tabs[tab_idx].history[index];
+                cols[0].strong("Request at send time · read only");
+                cols[0].separator();
+                ScrollArea::both().id_salt(("sent_request", &entry.id)).show(&mut cols[0], |ui| {
+                    let editor = ui.make_persistent_id(("sent_request_text", &entry.id));
+                    http_code_editor_searched(ui, &mut entry.request_raw.as_str(), 34, editor,
+                        find_regex, active_request, focus_request);
+                });
+            } else {
                 let mut request_view = app.repeater_state.request_view;
                 let mut to_intruder = false;
                 let mut to_decoder = false;
@@ -897,7 +1004,6 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                 let mut to_comp_l = false;
                 let mut to_comp_r = false;
                 let mut to_extension = false;
-                let mut duplicate_tab = false;
                 let mut toast_msg: Option<String> = None;
 
                 match request_view {
@@ -1013,6 +1119,13 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                             }
                                             ui.close_menu();
                                         }
+                                        if ui.button("Copy as HTTPie").clicked() {
+                                            if let Ok(req) = vexor_core::http_raw::parse_request(tab.request_raw.as_bytes(), &tab.target) {
+                                                ui.ctx().copy_text(crate::request_actions::to_httpie(&req));
+                                                toast_msg = Some("Copied as HTTPie.".into());
+                                            }
+                                            ui.close_menu();
+                                        }
                                     });
                                     ui.separator();
                                     if ui.button("Send to Intruder").clicked() {
@@ -1036,7 +1149,7 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    if ui.button("Duplicate Tab").clicked() {
+                                    if ui.button("Duplicate tab    Ctrl/Cmd+R").clicked() {
                                         duplicate_tab = true;
                                         ui.close_menu();
                                     }
@@ -1095,36 +1208,51 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                         app.repeater_state.tabs[tab_idx].request_raw.clone(),
                     ));
                 }
-                if duplicate_tab {
-                    let src = app.repeater_state.tabs[tab_idx].clone();
-                    let mut new_tab = app.engine.repeater_create_custom_tab(
-                        format!("{} (copy)", src.name),
-                        src.target,
-                        src.request_raw,
-                        Some(src.options),
-                    );
-                    if new_tab.collection != src.collection {
-                        new_tab.collection = src.collection;
-                        let _ = app.engine.repeater_update_tab(new_tab.clone());
-                    }
-                    app.repeater_state.sync_from_engine(&app.engine);
-                    app.repeater_state.select(&new_tab.id);
-                }
                 if let Some(msg) = toast_msg {
                     app.toast = Some(msg);
                 }
             }
 
             // Right: Response
+            let mut diff_pair: Option<(String, String)> = None;
             {
                 let tab = &app.repeater_state.tabs[tab_idx];
                 let entry = selected_entry(tab, app.repeater_state.history_cursor);
+                let cur_idx = tab
+                    .history
+                    .len()
+                    .checked_sub(1)
+                    .map(|last| app.repeater_state.history_cursor.unwrap_or(last).min(last));
+                let prev_entry = cur_idx.and_then(|idx| idx.checked_sub(1)).and_then(|p| tab.history.get(p));
                 let response_id = entry.map_or(tab.id.as_str(), |e| &e.id);
                 if let Some(e) = entry {
                     cols[1].horizontal_wrapped(|ui| {
                         pill(ui, e.protocol.as_str(), if e.protocol == vexor_core::http_raw::WireProtocol::Http2 { PURPLE } else { GREEN });
                         if let Some(ms) = e.elapsed_ms { pill(ui, &format!("Total {ms:.1} ms"), GREEN); }
                         if let Some(ms) = e.ttfb_ms { pill(ui, &format!("TTFB {ms:.1} ms"), crate::theme::ACCENT_CYAN); }
+
+                        if let Some(prev) = prev_entry {
+                            if let (Some(cur_r), Some(prev_r)) = (&e.response, &prev.response) {
+                                if cur_r.status != prev_r.status {
+                                    pill(ui, &format!("{} → {}", prev_r.status, cur_r.status), AMBER);
+                                }
+                                let byte_delta = cur_r.body.len() as i64 - prev_r.body.len() as i64;
+                                if byte_delta != 0 {
+                                    let sign = if byte_delta > 0 { "+" } else { "" };
+                                    pill(ui, &format!("Δ {sign}{byte_delta} B"), AMBER);
+                                }
+                                if ui
+                                    .small_button("Diff vs Prev")
+                                    .on_hover_text("Open previous and current responses side-by-side in Comparer")
+                                    .clicked()
+                                {
+                                    diff_pair = Some((
+                                        String::from_utf8_lossy(&prev_r.to_raw_decoded()).into_owned(),
+                                        String::from_utf8_lossy(&cur_r.to_raw_decoded()).into_owned(),
+                                    ));
+                                }
+                            }
+                        }
                     });
                     if let Some(err) = &e.error {
                         cols[1].label(RichText::new(format!("Request error: {err}")).color(RED));
@@ -1152,11 +1280,26 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
                     inspector_act = Some(a);
                 }
             }
+            if let Some((left, right)) = diff_pair {
+                app.tools.comp_left = left;
+                app.tools.comp_right = right;
+                app.tools.recompute_diff();
+                app.tab = crate::app::MainTab::Comparer;
+            }
         });
 
-        if save_tab {
-            let tab = app.repeater_state.tabs[tab_idx].clone();
-            let _ = app.engine.repeater_update_tab(tab);
+        if save_tab || duplicate_tab {
+            let draft = &app.repeater_state.tabs[tab_idx];
+            let copy = duplicate_tab.then(|| editable_copy(draft, preview));
+            let id = copy.as_ref().map(|t| t.id.clone());
+            match app.engine.repeater_save_editor(draft, copy) {
+                Ok(()) => if let Some(id) = id {
+                    app.repeater_state.sync_from_engine(&app.engine);
+                    app.repeater_state.select(&id);
+                    return;
+                },
+                Err(error) => app.notify(error.to_string()),
+            }
         }
 
         if trigger_send && app.repeater_state.pending_send.is_none() {
@@ -1181,6 +1324,73 @@ pub fn show(app: &mut VexorApp, ctx: &Context) {
     });
     if let Some(action) = collection_action {
         action.apply(app);
+    }
+
+    // Import from cURL modal dialog
+    if app.repeater_state.curl_import_open {
+        let mut open = app.repeater_state.curl_import_open;
+        let mut do_import = false;
+        egui::Window::new("Import Request from cURL")
+            .id(egui::Id::new("repeater_curl_import"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Paste any cURL command (from Chrome DevTools, Postman, or terminal) to create a Repeater tab.")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    TextEdit::multiline(&mut app.repeater_state.curl_import_buf)
+                        .hint_text("curl -X POST 'https://api.example.com/v1/items' -H 'Authorization: Bearer ...' -d '{\"id\":1}'")
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(10),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Import into Repeater").color(egui::Color32::WHITE).strong())
+                                .fill(crate::theme::accent(ui)),
+                        )
+                        .clicked()
+                    {
+                        do_import = true;
+                    }
+                    if ui.button("Clear").clicked() {
+                        app.repeater_state.curl_import_buf.clear();
+                    }
+                });
+            });
+        app.repeater_state.curl_import_open = open;
+        if do_import {
+            if let Some((target, raw)) = crate::request_actions::parse_curl(&app.repeater_state.curl_import_buf) {
+                let first_line = raw.lines().next().unwrap_or("cURL Import");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("REQ");
+                let path = parts.next().unwrap_or("/");
+                let short_path: String = path.split('?').next().unwrap_or(path).chars().take(30).collect();
+                let name = format!("{method} {short_path}");
+                let collection = app.repeater_state.active_collection();
+                let mut tab = app.engine.repeater_create_custom_tab(name, target, raw, None);
+                if tab.collection != collection {
+                    tab.collection = collection;
+                    let _ = app.engine.repeater_update_tab(tab.clone());
+                }
+                app.repeater_state.sync_from_engine(&app.engine);
+                app.repeater_state.select(&tab.id);
+                app.repeater_state.curl_import_buf.clear();
+                app.repeater_state.curl_import_open = false;
+                app.notify("Imported cURL command into new Repeater tab.");
+            } else {
+                app.notify("Error: could not parse cURL command (ensure a valid URL is included).");
+            }
+        }
     }
 }
 

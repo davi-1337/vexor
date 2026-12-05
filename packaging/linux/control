@@ -1,0 +1,15 @@
+Source: vexor
+Section: devel
+Priority: optional
+Maintainer: Vexor maintainers <davi-1337@users.noreply.github.com>
+Homepage: https://github.com/davi-1337/vexor
+
+Package: vexor
+Architecture: any
+Depends: ${shlibs:Depends}, hicolor-icon-theme, libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Recommends: libgl1-mesa-dri, mitmproxy
+Suggests: chromium | chromium-browser
+Description: Desktop workspace and CLI for inspecting HTTP traffic
+ Vexor provides a graphical interface for inspecting requests and responses,
+ plus a companion command-line interface. Live interception uses mitmdump
+ from mitmproxy; managed browser sessions require a Chromium-based browser.

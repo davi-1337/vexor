@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vexor
+Comment=Inspect and debug HTTP traffic
+Exec=/usr/bin/vexor-gui
+Icon=vexor
+Terminal=false
+Categories=Development;WebDevelopment;

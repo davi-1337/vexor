@@ -19,6 +19,25 @@ use vexor_server::{mcp::run_mcp_stdio, start_api_server};
 mod skills;
 mod tern;
 
+fn run_gui(install_app: bool, project: Option<&str>) -> Result<()> {
+    let gui_name = format!("vexor-gui{}", std::env::consts::EXE_SUFFIX);
+    let sibling = std::env::current_exe()?.with_file_name(&gui_name);
+    let mut gui = std::process::Command::new(if sibling.is_file() { sibling } else { gui_name.into() });
+    if install_app {
+        gui.arg("--install-app");
+    } else if let Some(project) = project {
+        gui.arg("--").arg(project);
+    }
+    let status = gui.status().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "vexor-gui not found; install the vexor-gui crate or use a Vexor desktop release"
+        ),
+        _ => err.into(),
+    })?;
+    anyhow::ensure!(status.success(), "vexor-gui exited with {status}");
+    Ok(())
+}
+
 #[derive(Parser)]
 #[command(name = "vexor", version, about = "Vexor intercepting web proxy, browser controller, and AI toolkit")]
 struct Cli {
@@ -33,7 +52,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Launch the Vexor desktop GUI application
-    Gui,
+    Gui {
+        /// Register the installed GUI in the current user's applications menu, then exit
+        #[arg(long, conflicts_with = "project")]
+        install_app: bool,
+    },
     /// Open native Vexor dashboard inside Tern (Tern Surface Protocol) with plain-text fallback
     Tern {
         /// Optional initial VQL query for the History tab
@@ -314,29 +337,18 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    // Skill installation is local-only and must not create or modify Vexor
-    // engine state, so handle it before resolving the active project.
+    // Local installers must not create or modify the active project.
     if let Cmd::Skills { action } = &cli.cmd {
         return run_skills(action);
+    }
+    if let Cmd::Gui { install_app } = cli.cmd {
+        return run_gui(install_app, cli.project.as_deref());
     }
 
     let paths = Paths::resolve(None, cli.project.as_deref());
 
     match cli.cmd {
-        Cmd::Gui => {
-            let sibling = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "vexor-gui.exe" } else { "vexor-gui" })));
-            let bin = sibling.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("vexor-gui"));
-            let mut command = std::process::Command::new(bin);
-            if let Some(project) = &cli.project {
-                command.arg(project);
-            }
-            let status = command.status()?;
-            if !status.success() {
-                anyhow::bail!("vexor-gui exited with {status}");
-            }
-        }
+        Cmd::Gui { .. } => unreachable!("gui is handled before engine path resolution"),
         Cmd::Serve { listen, api, no_proxy } => {
             let engine = VexorEngine::open(paths)?;
             if let Some(addr) = listen {
@@ -805,7 +817,7 @@ async fn run_remote(c: &VexorClient, cmd: Cmd) -> Result<()> {
                 }
             }
         }
-        Cmd::Gui | Cmd::Tern { .. } | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
+        Cmd::Gui { .. } | Cmd::Tern { .. } | Cmd::Serve { .. } | Cmd::Mcp | Cmd::Ca | Cmd::Decode { .. } => unreachable!(),
     }
     Ok(())
 }

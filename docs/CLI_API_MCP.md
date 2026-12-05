@@ -6,22 +6,14 @@ Every core feature in Vexor is scriptable and AI-accessible via three synchroniz
 
 ## 1. Installing the CLI (`vexor-proxy`)
 
-Current published pre-release:
+Install `vexor-proxy` for the CLI, daemon and MCP server; install `vexor-gui` for the desktop application. For versions published with desktop support:
 
 ```bash
-cargo install vexor-proxy --version 1.0.3-beta
+cargo install --locked vexor-proxy vexor-gui --version <release-version>
+vexor gui --install-app
 ```
 
-After a stable release, the version flag is optional:
-
-```bash
-cargo install vexor-proxy
-```
-
-Or build both CLI and Desktop GUI from source:
-```bash
-cargo build --release -p vexor-proxy -p vexor-gui
-```
+`vexor gui --install-app` registers a per-user launcher pointing to the GUI; `vexor gui` opens the GUI. To install only the desktop app from this checkout, run `cargo install --locked --path crates/vexor-gui`, then `vexor-gui --install-app`. For installation without Cargo, choose the `.msi` (Windows), `.app.zip` (macOS), or `.deb` (Debian/Ubuntu) from a [release](https://github.com/davi-1337/vexor/releases) that includes native packages.
 
 ---
 

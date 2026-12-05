@@ -1,0 +1,42 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Vexor $(var.ReleaseVersion)" Manufacturer="Vexor" Language="1033"
+           Version="$(var.MsiVersion)" UpgradeCode="858E5D7B-BAFA-427E-ADDC-8C418D4DBD45"
+           Scope="perUser" InstallerVersion="500">
+    <!-- Remove the old payload before copying unversioned Rust binaries, inside the
+         rollback transaction. Rebuilt MSIs for the same release replace one another. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Vexor is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Vexor.exe" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="Vexor.exe" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Vexor">
+          <Component Id="AppFiles" Guid="1258CF98-76EB-49F6-951D-FA2274D08D57">
+            <File Id="GuiExe" Source="$(var.BinDir)\vexor-gui.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Vexor\Installer" Name="Gui" Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveEmptyPrograms" Directory="LocalPrograms" On="uninstall" />
+          </Component>
+          <Component Id="Cli" Guid="3C1B568B-7929-46AA-B4E3-9CEE8315D657">
+            <File Id="CliExe" Source="$(var.BinDir)\vexor.exe" />
+            <RegistryValue Root="HKCU" Key="Software\Vexor\Installer" Name="Cli" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="82FA4D31-0406-4159-8C18-E173D4EFF4A3">
+        <Shortcut Id="OpenVexor" Name="Vexor" Description="Open Vexor" Target="[#GuiExe]"
+                  WorkingDirectory="INSTALLFOLDER" Icon="Vexor.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Vexor\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="Application" Title="Vexor" Level="1">
+      <ComponentRef Id="AppFiles" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>
